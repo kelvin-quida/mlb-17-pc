@@ -3,6 +3,8 @@
 #include "core/orbis_error.h"
 #include "core/platform.h"
 
+#include <stdatomic.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -161,7 +163,18 @@ static PS4_ABI int32_t rtc_parse_rfc3339(uint64_t *out_tick, const char *str) {
 }
 
 /* ---- libSceUserService (7) ---- */
-static PS4_ABI int32_t us_init(const void *p) { (void)p; return ORBIS_OK; }
+typedef struct OrbisUserServiceEvent {
+    int32_t event_type; /* 0 = SCE_USER_SERVICE_EVENT_TYPE_LOGIN */
+    int32_t user_id;
+} OrbisUserServiceEvent;
+
+static _Atomic bool g_us_login_sent = false;
+
+static PS4_ABI int32_t us_init(const void *p) {
+    (void)p;
+    atomic_store_explicit(&g_us_login_sent, false, memory_order_release);
+    return ORBIS_OK;
+}
 static PS4_ABI int32_t us_term(void) { return ORBIS_OK; }
 static PS4_ABI int32_t us_get_initial_user(int32_t *uid) {
     if (!uid) return ORBIS_KERNEL_ERROR_EINVAL;
@@ -188,7 +201,16 @@ static PS4_ABI int32_t us_get_color(int32_t uid, int32_t *color) {
     return ORBIS_OK;
 }
 static PS4_ABI int32_t us_get_event(void *ev) {
-    (void)ev;
+    if (!ev) return ORBIS_KERNEL_ERROR_EINVAL;
+    if (!atomic_exchange_explicit(&g_us_login_sent, true, memory_order_acq_rel)) {
+        OrbisUserServiceEvent out;
+        out.event_type = 0; /* SCE_USER_SERVICE_EVENT_TYPE_LOGIN */
+        out.user_id = ORBIS_USER_SERVICE_INITIAL_USER;
+        memcpy(ev, &out, sizeof(out));
+        LOG_DEBUG_MSG(LOG_CAT_HLE, "sceUserServiceGetEvent -> LOGIN user=0x%x",
+                      (unsigned)ORBIS_USER_SERVICE_INITIAL_USER);
+        return ORBIS_OK;
+    }
     return ORBIS_USER_SERVICE_ERROR_NO_EVENT;
 }
 

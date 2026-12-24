@@ -59,9 +59,15 @@ static PS4_ABI int32_t ao_close(int32_t h) {
     return ORBIS_OK;
 }
 static PS4_ABI int32_t ao_output(int32_t h, const void *ptr) {
-    (void)ptr;
     if (h < 1 || h > (int32_t)AUDIO_MAX_PORTS || !g_ao[h - 1].open) return ORBIS_AUDIO_OUT_ERROR_INVALID_PORT;
-    return (int32_t)g_ao[h - 1].len;
+    uint32_t len = g_ao[h - 1].len;
+    uint32_t freq = g_ao[h - 1].freq;
+    if (ptr != NULL && freq > 0u) {
+        uint64_t grain_ns = ((uint64_t)len * 1000000000ULL) / (uint64_t)freq;
+        if (grain_ns > 50000000ULL) grain_ns = 50000000ULL;
+        plat_sleep_ns(grain_ns);
+    }
+    return (int32_t)len;
 }
 static PS4_ABI int32_t ao_outputs(const void *param, uint32_t num) {
     (void)param;

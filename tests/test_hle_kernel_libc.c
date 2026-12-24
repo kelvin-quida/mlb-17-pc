@@ -44,6 +44,24 @@ int main(void) {
     TEST_CHECK((u1.clock_seq_hi_and_reserved & 0xC0u) == 0x80u);
     TEST_CHECK(memcmp(&u1, &u2, sizeof(u1)) != 0);
 
+    /* Test sceKernelGettimeofday (ejekcaNQNq0) coherence & monotonicity */
+    {
+        typedef struct TestTimeval { int64_t tv_sec; int64_t tv_usec; } TestTimeval;
+        typedef int32_t (PS4_ABI *GtodFn)(TestTimeval *, void *);
+        GtodFn gtod = (GtodFn)nid_registry_resolve(&reg, "libkernel", "libkernel", "ejekcaNQNq0", &rn);
+        TEST_CHECK(gtod != NULL);
+        TestTimeval tv;
+        TEST_CHECK(gtod(&tv, NULL) == ORBIS_OK);
+        int64_t prev_us = tv.tv_sec * 1000000LL + tv.tv_usec;
+        for (int i = 0; i < 500; ++i) {
+            TEST_CHECK(gtod(&tv, NULL) == ORBIS_OK);
+            TEST_CHECK(tv.tv_usec >= 0 && tv.tv_usec < 1000000LL);
+            int64_t cur_us = tv.tv_sec * 1000000LL + tv.tv_usec;
+            TEST_CHECK(cur_us >= prev_us);
+            prev_us = cur_us;
+        }
+    }
+
     /* Test sceKernelLoadStartModule allowlist & refusal */
     typedef int32_t (PS4_ABI *LoadModFn)(const char *, uint64_t, const void *, uint32_t, const void *, int32_t *);
     char lm_nid[12];

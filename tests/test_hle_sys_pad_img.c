@@ -36,6 +36,17 @@ int main(void) {
     TEST_CHECK(set_tick(&dt, &tick) == ORBIS_OK);
     TEST_CHECK(dt.year == 2017 && dt.month == 11 && dt.day == 6 && dt.hour == 11);
 
+    /* UserService initial LOGIN event delivered once after initialize */
+    typedef int32_t (PS4_ABI *UsInitFn)(const void *);
+    typedef int32_t (PS4_ABI *UsGetEventFn)(void *);
+    UsInitFn us_init = (UsInitFn)must_get(&reg, "libSceUserService", "libSceUserService", "j3YMu1MVNNo");
+    UsGetEventFn us_get_ev = (UsGetEventFn)must_get(&reg, "libSceUserService", "libSceUserService", "yH17Q6NWtVg");
+    TEST_CHECK(us_init(NULL) == ORBIS_OK);
+    struct { int32_t event_type; int32_t user_id; } us_ev = { -1, -1 };
+    TEST_CHECK(us_get_ev(&us_ev) == ORBIS_OK);
+    TEST_CHECK(us_ev.event_type == 0 && us_ev.user_id == 0x10000001);
+    TEST_CHECK(us_get_ev(&us_ev) == (int32_t)0x80960007);
+
     /* Pad ABI layout, inject/read, and controller info stack-canary guard */
     TEST_CHECK(sizeof(OrbisPadData) == 0x78u);
     TEST_CHECK(offsetof(OrbisPadData, connected) == 0x4Cu);

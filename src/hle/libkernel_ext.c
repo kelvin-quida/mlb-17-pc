@@ -256,15 +256,34 @@ static PS4_ABI uint64_t k_get_proc_time(void) { return plat_time_ns() / 1000ULL;
 static PS4_ABI uint64_t k_get_proc_time_counter(void) { return plat_time_ns(); }
 static PS4_ABI uint64_t k_get_proc_time_counter_freq(void) { return 1000000000ULL; }
 
+/* Single coherent host wall-clock sample in nanoseconds since Unix epoch.
+ * Avoids stitching time(NULL) with plat_time_ns()%1e9 whose sub-second
+ * boundaries are out of phase and cause ~1s backward jumps (breaking RADTimerRead). */
+static uint64_t host_realtime_ns(void) {
+#ifdef _WIN32
+    FILETIME ft;
+    GetSystemTimePreciseAsFileTime(&ft);
+    ULARGE_INTEGER uli;
+    uli.LowPart = ft.dwLowDateTime;
+    uli.HighPart = ft.dwHighDateTime;
+    const uint64_t epoch_offset_100ns = 116444736000000000ULL;
+    uint64_t t100 = uli.QuadPart;
+    return (t100 > epoch_offset_100ns) ? ((t100 - epoch_offset_100ns) * 100ULL) : 0ULL;
+#else
+    struct timespec rts;
+    clock_gettime(CLOCK_REALTIME, &rts);
+    return (uint64_t)rts.tv_sec * 1000000000ULL + (uint64_t)rts.tv_nsec;
+#endif
+}
+
 static PS4_ABI int32_t k_clock_gettime(int32_t clk, GuestTimespec *ts) {
-    (void)clk;
     if (!ts) return ORBIS_KERNEL_ERROR_EINVAL;
-    uint64_t ns = plat_time_ns();
     if (clk == 0 || clk == 13) { /* CLOCK_REALTIME */
-        time_t now = time(NULL);
-        ts->tv_sec = (int64_t)now;
-        ts->tv_nsec = (int64_t)(ns % 1000000000ULL);
+        uint64_t rt_ns = host_realtime_ns();
+        ts->tv_sec = (int64_t)(rt_ns / 1000000000ULL);
+        ts->tv_nsec = (int64_t)(rt_ns % 1000000000ULL);
     } else {
+        uint64_t ns = plat_time_ns();
         ts->tv_sec = (int64_t)(ns / 1000000000ULL);
         ts->tv_nsec = (int64_t)(ns % 1000000000ULL);
     }
@@ -280,10 +299,9 @@ static PS4_ABI int32_t posix_clock_gettime(int32_t clk, GuestTimespec *ts) {
 static PS4_ABI int32_t k_gettimeofday(GuestTimeval *tv, void *tz) {
     (void)tz;
     if (!tv) return ORBIS_KERNEL_ERROR_EINVAL;
-    time_t now = time(NULL);
-    uint64_t ns = plat_time_ns();
-    tv->tv_sec = (int64_t)now;
-    tv->tv_usec = (int64_t)((ns / 1000ULL) % 1000000ULL);
+    uint64_t rt_ns = host_realtime_ns();
+    tv->tv_sec = (int64_t)(rt_ns / 1000000000ULL);
+    tv->tv_usec = (int64_t)((rt_ns / 1000ULL) % 1000000ULL);
     return ORBIS_OK;
 }
 
