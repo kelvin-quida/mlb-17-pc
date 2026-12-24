@@ -1,0 +1,81 @@
+{
+  "version": 6,
+  "configurePresets": [
+    {
+      "name": "windows-diag",
+      "displayName": "Windows Clang (Diagnostics ON)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/windows-diag",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "CMAKE_C_COMPILER": "clang",
+        "CMAKE_CXX_COMPILER": "clang++",
+        "CMAKE_LINKER": "lld-link",
+        "MLB17_ENABLE_DIAGNOSTICS": "ON",
+        "MLB17_BUILD_TESTS": "ON"
+      }
+    },
+    {
+      "name": "windows-prod",
+      "displayName": "Windows Clang (Production / Low Overhead)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/windows-prod",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_C_COMPILER": "clang",
+        "CMAKE_CXX_COMPILER": "clang++",
+        "CMAKE_LINKER": "lld-link",
+        "MLB17_ENABLE_DIAGNOSTICS": "OFF",
+        "MLB17_BUILD_TESTS": "ON"
+      }
+    },
+    {
+      "name": "linux-diag",
+      "displayName": "Linux Clang (Diagnostics ON)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/linux-diag",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "MLB17_ENABLE_DIAGNOSTICS": "ON",
+        "MLB17_BUILD_TESTS": "ON"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "windows-diag",
+      "configurePreset": "windows-diag"
+    },
+    {
+      "name": "windows-prod",
+      "configurePreset": "windows-prod"
+    },
+    {
+      "name": "linux-diag",
+      "configurePreset": "linux-diag"
+    }
+  ],
+  "testPresets": [
+    {
+      "name": "windows-diag",
+      "configurePreset": "windows-diag",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "windows-prod",
+      "configurePreset": "windows-prod",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "linux-diag",
+      "configurePreset": "linux-diag",
+      "output": {
+        "outputOnFailure": true
+      }
+    }
+  ]
+}

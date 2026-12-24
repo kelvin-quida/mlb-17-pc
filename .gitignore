@@ -1,0 +1,41 @@
+# Build outputs
+build/
+out/
+.vs/
+*.obj
+*.o
+*.a
+*.lib
+*.dll
+*.exe
+*.so
+*.pdb
+*.ilk
+*.exp
+
+# Runtime state, caches, logs
+user/
+logs/
+cache/
+*.log
+*.spv.cache
+*.vkcache
+
+# Proprietary PS4 game files (MUST NEVER BE COMMITTED)
+*.bin
+*.prx
+*.sprx
+*.pkg
+*.sfo
+*.at9
+*.dds
+*.tx4
+*.wad
+*.plt
+*.elf
+*.self
+eboot.bin
+param.sfo
+sce_module/
+sce_sys/
+CUSA*/

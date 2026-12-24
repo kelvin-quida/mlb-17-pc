@@ -1,0 +1,163 @@
+# MLB The Show 17 (CUSA06387) — Technical Audit & Architecture Report
+
+## 1. Executive Summary
+
+This document records the technical audit of eight open-source PS4-to-PC reference repositories, a verified read-only inspection of the legally provided *MLB The Show 17* (`CUSA06387`, v01.13) dump, the selection of `show23-0.2.0` (`f27ab5fc7a0e8a1f8b6026a00ca6161cfba7f090`) as the reference architectural base, and the incremental architecture for this compatibility layer.
+
+Every claim below is explicitly tagged as either **[VERIFIED]** (directly measured or inspected from repository files, APIs, or the local dump) or **[HYPOTHESIS]** (engineering inference to be confirmed during runtime bring-up).
+
+---
+
+## 2. Reference Repository Comparative Audit
+
+| Repository | License | Branch / Tag Audited | Primary Target | Execution & Memory Model | GPU Backend / Notes | Key Reusable Strengths |
+|---|---|---|---|---|---|---|
+| `victorgbd/mlb_pc` | GPL-2.0 | `main` (`v0.4.7`, `fd386a7e`) | MLB The Show 24 (`CUSA43942`) | Direct x86-64 (`sysv_abi`), offline PRX link incl. `PS4/ffmpeg.prx`, SSE4a Zydis patching | Vendored shadPS4 (`b4e7ae77`) + 9 GCN backports + SDS fixes | `v0.4.6` Pascal centroid interp (`d985485e`), `v0.4.7` GPU-written mip retention (`4f8bedaf`) |
+| `ChronoRixun/show24-pc` | GPL-2.0 | `show23-0.2.0` (`f27ab5fc`) & `show24-local` | MLB The Show 24 (`CUSA43942`) | Same engine as `mlb_pc` v0.4.5 at `f27ab5fc`; `show24-local` adds local DD server (24 commits ahead) | Identical GPU core to `mlb_pc` v0.4.5 at `f27ab5fc` | **Selected base**: proven shared baseline across Show 20, 21, 22, and 23 0.2.x |
+| `ChronoRixun/show23-pc` | MIT (repo) / GPL-2.0 (`engine/`) | `main` (`engine/VERSION=0.4.5`) | MLB The Show 23 (`CUSA35521`) | Built on `show23-0.2.0` (`f27ab5fc`) | Adds Show 23-specific compute/surface/PvP features | Validation of shared runtime stability and shader fixes |
+| `ChronoRixun/show20-pc` | MIT / GPL-2.0 patches | `main` (`set-v0.1.5`) | MLB The Show 20 (`CUSA17357`) | Patch series (0001–0020) over `f27ab5fc` | Adds 122 older PS4 imports, `IT_GET_LOD_STATS`, ambient cube-probe fold | Closest older-SDK reference: O(N log N) sweep allocator for `sceKernelMemoryPoolBatch`, per-entry locking, Windows epoll/socket fixes |
+| `ChronoRixun/show21-pc` | MIT / GPL-2.0 patches | `main` (`set-v0.1.1`) | MLB The Show 21 (`CUSA25016`) | Patch series (0001–0029) over `f27ab5fc` | Expands pool backing, 64-bit texture size overflow guard, sweat CAS fix | Memory pool expansion classification, `image-limits-test`, Pascal interp test |
+| `ChronoRixun/show22-pc` | MIT / GPL-2.0 patches | `main` (`set-v0.1.1`) | MLB The Show 22 (`CUSA29733`) | Patch series (0001–0030) over `f27ab5fc` | Pre-DCE constant buffer layout reservation, PersistentDF +128 MiB | Constant-buffer permutation consistency (`-flatbuf2`), 64-bit texture size guard |
+| `deadinside28/bloodborne_pc` | GPL-2.0 | `master` (`0.7`/`0.8-pre1`) | Bloodborne (`CUSA03173`, v1.09) | Native x86-64, single PC in-place host memory + VRAM eviction model | Rewritten custom GPU layer (shadPS4 removed 2026-10-13) | Long-term optimization reference: GPU-executed `WRITE_DATA`/fences, ring dedup, occlusion query batching, shader recipe prewarming |
+| `shadps4-emu/shadPS4` | GPL-2.0 | `main` | General PS4 emulator | Full HLE emulator (Windows/Linux/macOS/FreeBSD) | General Liverpool/Vulkan renderer + GCN→SPIR-V recompiler | Reference for SDK 4.00 HLE contracts, `aerolib` NID database, and upstream GCN recompiler fixes |
+
+### Base Selection Rationale (`show23-0.2.0` / `f27ab5fc7a0e8a1f8b6026a00ca6161cfba7f090`)
+
+- **[VERIFIED]** `f27ab5fc` is explicitly pinned in `engine/BASE` of `show20-pc`, `show21-pc`, and `show22-pc`, and matches `victorgbd/mlb_pc` v0.4.5 prior to Show 24-specific local server divergence.
+- **[VERIFIED]** It keeps a clean separation between a small C11 modular HLE runtime (`src/runtime*.c`, explicit error contracts with *no* blind success stubs), a C interface to the GPU library (`gpu/bbgpu.h`), and the Vulkan/GCN recompiler (`gpu/shadps4/`).
+- **[VERIFIED]** It includes San Diego Studio-specific graphics fixes proven across multiple titles: bindless `T#` table images (crowd rendering), `DB_ALPHA_TO_MASK` (nets), 2-read cube-map flattening, implausible `T#` rejection, and 9 GCN recompiler correctness backports from shadPS4.
+- **Why not `show24-local` or `bloodborne_pc` HEAD directly?**
+  - `show24-local` adds 24 commits of Show 24 Diamond Dynasty server/content logic irrelevant to MLB 17.
+  - `bloodborne_pc` v0.7 removed `gpu/shadps4` and heavily specialized its custom renderer for Bloodborne; its memory/pacing optimizations should be selectively evaluated *after* MLB 17 boots and is profiled.
+- **Selective Backport Policy**: Fixes from `mlb_pc` v0.4.6–0.4.7, `show20/21/22-pc`, and `bloodborne_pc` will only be adopted once verified necessary by real MLB 17 measurements or crash evidence.
+
+---
+
+## 3. Verified Target Dump Metadata (`D:\mlb17\CUSA06387`)
+
+All values below are **[VERIFIED]** via read-only binary inspection:
+
+- **Title**: `MLB® The Show™ 17`
+- **TITLE_ID**: `CUSA06387`
+- **CONTENT_ID**: `UP9000-CUSA06387_00-MLBTHESHOW17SHIP`
+- **APP_VER / VERSION**: `01.00` / `01.13` (`CHANGELIST.TXT`: Change 294139, 2017/11/06)
+- **SYSTEM_VER**: `0x02700000`
+- **PUBTOOLINFO**: `c_date=20180821,sdk_ver=02508000`
+- **ATTRIBUTE / ATTRIBUTE2**: `0x20800002` / `0x00000402`
+- **USB_DIR_LIST**: `MUSIC`
+- **SAVE_DATA_TRANSFER_TITLE_ID_LIST**: `CUSA03018`
+- **PlayGo**: 3 chunks (`0-2`), 1 scenario (`sp`)
+
+### Executables & Bundled PRXs **[VERIFIED]**
+
+| File | Size (bytes) | Format | Encrypted? | SDK Version | Imports | Exports |
+|---|---|---|---|---|---|---|
+| `eboot.bin` | 27,788,692 | PS4 FSELF (`ELF 0xfe10`) | No | `0x04008061` | 730 (57 mods / 59 libs) | — |
+| `PS4\ffmpeg.prx` | 9,150,749 | PS4 FSELF (`ELF 0xfe18`) | No | `0x04008061` | 127 | `ffmpeg` |
+| `sce_module\libc.prx` | 1,073,730 | PS4 FSELF (`ELF 0xfe18`) | No | `0x04008131` | 82 | `libc`, `libc_setjmp` |
+| `sce_module\libSceFios2.prx` | 451,057 | PS4 FSELF (`ELF 0xfe18`) | No | `0x04008131` | 81 | `libSceFios2` |
+| `sce_module\libSceFace.prx` | 297,370 | PS4 FSELF (`ELF 0xfe18`) | No | `0x04008061` | 18 | `libSceFace` |
+| `sce_module\libSceHand.prx` | 25,362 | PS4 FSELF (`ELF 0xfe18`) | No | `0x04008061` | 5 | `libSceHand` |
+| `sce_module\libSceS3DConversion.prx` | 325,722 | PS4 FSELF (`ELF 0xfe18`) | No | `0x04008061` | 115 (94 `libSceGnmDriver`) | `libSceS3DConversion` |
+| `sce_module\libSceSmart.prx` | 1,409,746 | PS4 FSELF (`ELF 0xfe18`) | No | `0x04008061` | 55 | `libSceSmart` |
+| `sce_sys\about\right.sprx` | 16,025 | PS4 SELF (`ELF 0xfe18`) | **Yes** (unused metadata) | — | — | — |
+
+`eboot.bin` layout **[VERIFIED]**:
+- `entry = 0xa0`, `phnum = 11`
+- `PT_LOAD[0]`: `vaddr=0x0`, `memsz=0x18ca28c`, `filesz=0x18ca28c`, `flags=5 (R-X)`
+- `PT_LOAD[2]`: `vaddr=0x1948000`, `memsz=0xb8899c8`, `filesz=0x14378`, `flags=6 (RW-)`
+- `PT_TLS`: `vaddr=0x1948060`, `filesz=0x2`, `memsz=0x970`
+- `PT_DYNAMIC`: embedded inside `PT_SCE_DYNLIBDATA` (`phdr[8]`) at relative offset `0x117a10` (4,240 bytes)
+
+---
+
+## 4. Compatibility Gap Matrix (SDK 4.00 MLB 17 vs `show23-0.2.0`)
+
+Across `eboot.bin`, `libc.prx`, `libSceFios2.prx`, and `PS4\ffmpeg.prx` (excluding self-provided `libc`, `libSceFios2`, `ffmpeg`):
+- **[VERIFIED]** **619 unique system symbols** (604/619 = 97.6% resolved to names via `show24-pc` + `shadPS4` aerolib).
+- **[VERIFIED]** ~351 matched directly in `show23-0.2.0` `src/runtime*.c` (+ `libSceGnmDriver`, `libSceVideoOut`, `libSceJson2`, `libSceLibcInternal`, `libSceSysmodule`, and pthread/sema/equeue across `gpu/shim`), and +48 additional symbols in `show20-pc` patch 0001.
+
+### MLB 17-Specific Gaps Requiring Explicit Contracts **[VERIFIED]**
+
+| Module / Library | Gap Details | Priority |
+|---|---|---|
+| `libSceGnmDriver` (85 total) | SDK 3.50/4.00 entry points (`sceGnmDrawInitToDefaultContextState400`, `sceGnmDrawInitDefaultHardwareState350`, `sceGnmSetPsShader350`, `sceGnmUpdatePsShader350`), mip-stats report APIs (`sceGnmSetupMipStatsReport`, `Disable`, `RequestAndReset`), workload streams (`sceGnm*Workload*`), plus 3 unknown NIDs: `5q95ravnueg`, `URDgJcXhQOs`, `f5QQLp9rzGk` | **Critical (Phase 2)** |
+| `libkernel` (module inspection / signals / mlock) | `sceKernelGetModuleList`, `sceKernelGetModuleInfo`, `sceKernelGetModuleInfoFromAddr`, `sceKernelGetModuleInfoForUnwind`, `sceKernelInternalMemoryGetModuleSegmentInfo`, `sceKernelMlock`, `msync`, `sigreturn`, `_is_signal_return`, unknown `Xjoosiw+XPI` | **High (Phase 2)** |
+| `libSceVideoOut` / `libSceHmd` | `sceVideoOutRegisterStereoBuffers` and 2 `libSceHmd` imports (PS VR queries) | Medium |
+| `libSceNpManager` | Legacy async `"A"` APIs (`sceNpCheckNpAvailabilityA`, `sceNpGetParentalControlInfoA`, `sceNpRegisterStateCallbackA`, `sceNpUnregisterStateCallbackA`, `sceNpCreateRequest`, unknown `a8R9-75u4iM`) | Medium (Offline errors) |
+| `libSceAjm` | `sceAjmDecMp3ParseFrame` (USB custom music support) | Low–Medium |
+| `libSceNet` / `Ssl` / `NpWebApi` / `NpSignaling` | `sceNetGetMacAddress`, `sceNetGetSockInfo`, `sceSslGetSerialNumber`, `sceNpSignalingTerminateConnection`, 4 unknown `libSceNpWebApi` NIDs | Low (Offline errors) |
+| `libSceAppContentUtil` / `libSceUlt` / Misc | `sceAppContentInitialize`, `sceAppContentAppParamGetInt`, 1 `libSceUlt`, plus single unknown NIDs in `libGameCustomDataDialog` (`5TvttyRuU84`), `libSceAudio3d` (`Im+jOoa5WAI`), `libSceContentExport` (`FzEWeYnAFlI`), `libSceDiscMap` (`fJgP+wqifno`), `libSceSystemService` (`tPfQU2pD4-M`), `libSceJson2` (`gLzCc67aTbw`) | Resolve via binary/contract analysis |
+
+**[HYPOTHESIS]** Several of the unknown NIDs (`5q95ravnueg`, `URDgJcXhQOs`, `f5QQLp9rzGk`, `Xjoosiw+XPI`, etc.) are SDK 4.00-specific or deprecated internal helpers that may never be reached in offline Exhibition; they must NOT be stubbed blindly — instead, the loader will halt or explicitly log caller context when invoked.
+
+---
+
+## 5. Proposed Modular Architecture
+
+```
+src/
+  core/       # Orbis/FreeBSD error codes, platform abstraction (Win/POSIX),
+              # structured logger, granular profiler & GPU breadcrumb ring
+  loader/     # param.sfo reader, SHA-1 PS4 NID codec & registry,
+              # FSELF/ELF64 parser, PRX module manager & TLS slots
+  hle/        # Modular HLE runtime: vmem (sorted O(N) sweep), sync (mutex/cond/
+              # rwlock/sema/equeue), threads (PS4_ABI + MXCSR), VFS, HLE registry
+  gpu/        # PM4 packet decoder, GCN (GFX7) decoder & SPIR-V testbed,
+              # Vulkan 1.3/1.4 + SDL3 context & diagnostics
+tools/
+  mlb17_inspect.c  # Read-only CLI audit tool for user-provided PS4 dumps
+tests/
+  test_core_profiler.c
+  test_loader_nid.c
+  test_vmem.c
+  test_sync_thread.c
+  test_vfs.c
+  test_pm4_gpu.c
+```
+
+### Reusable Open-Source Dependencies
+
+| Component | Role | License | Status |
+|---|---|---|---|
+| Vulkan SDK 1.4 (`vulkan-1`, `vma`, `glslang`, `spirv-val`) | Graphics/compute backend & SPIR-V validation | Apache-2.0 / MIT | Integrated / Available |
+| SDL3 | Windowing, surface creation, input, audio | zlib | Integrated / Available |
+| `sirit` + `shadPS4` GCN recompiler | Production GCN→SPIR-V translation | BSD-3 / GPL-2.0+ | Planned (Phase 2) |
+| `Zydis` | x86-64 disassembly for SSE4a instruction patching | MIT | Planned (Phase 2) |
+| `LibAtrac9` | ATRAC9 audio decoding | MIT | Planned (Phase 2) |
+| `stb_image` | `libScePngDec` / `libSceJpegDec` | Public Domain / MIT | Planned (Phase 2) |
+| `miniz` / `xxHash` | Compression & fast shader/resource hashing | MIT / BSD-2 | Planned (Phase 2) |
+
+---
+
+## 6. Profiling & Diagnostics Design
+
+Controlled via CMake option `MLB17_ENABLE_DIAGNOSTICS` (`ON` in `windows-diag`, `OFF` in `windows-prod`):
+
+1. **Frame Timing & Stutters**: 4096-frame circular buffers for CPU and GPU frame times with exact sorted `P50`, `P95`, `P99`, `P99.9` percentiles and stutter detection (configurable threshold or `> 2.5×` rolling median).
+2. **GPU/CPU Counters & Durations**: PM4 packets, draw calls, compute dispatches, shader compilations, pipeline creations, pipeline cache hits/misses, texture/buffer cache hits/misses/evictions, memory allocations & bytes, mutex acquires/contentions/wait time, CPU–GPU syncs, GPU readbacks, descriptor updates, and memory transfers.
+3. **Device-Lost Diagnostics**: Lock-free/ring breadcrumb buffer recording sequence ID, stage/opcode, shader hash, and GPU address, dumped immediately on `VK_ERROR_DEVICE_LOST`.
+4. **Low-Overhead Production Mode**: When `MLB17_ENABLE_DIAGNOSTICS=OFF`, `TRACE`/`DEBUG` logs and fine-grained hot-path timings compile out.
+
+---
+
+## 7. Technical Risks & Mitigations
+
+| Risk | Severity | Mitigation |
+|---|---|---|
+| SDK 4.00 `libSceGnmDriver` / `libSceNpManager` ABI differences vs SDK 8–11 | High | Validate exact struct layouts from `shadPS4` & game disassembly; enforce strict error contracts |
+| AMD vs NVIDIA Vulkan behavior differences (subgroups, workgroup > 1024, Pascal centroid) | High | Host GPU is AMD Radeon RX 6650 XT (Vulkan 1.4.315); keep vendor checks explicit, never assume one vendor's limits |
+| SSE4a instructions (`EXTRQ`/`INSERTQ`) & SysV ABI / 128-byte red zone on Windows | Medium–High | Verify `PS4_ABI` (`__attribute__((sysv_abi))`) in unit tests; add Zydis SSE4a patching in Phase 2 |
+| `sceKernelMemoryPoolBatch` lock contention & texture LOD churn (observed in Show 20/21) | Medium–High | Design `vmem` with sorted intervals (O(N) sweep) from day one; profile mutex contention |
+| `VK_ERROR_DEVICE_LOST` from implausible `T#` / 32-bit texture size overflow | Medium | Validate ranges and sizes in 64 bits; maintain GPU breadcrumb ring & query timestamps |
+| `eboot.bin` relocations / TLS / dynamic `PS4/ffmpeg.prx` initialization order | Medium | Build strict loader tests against synthetic ELF/FSELF + opt-in live `MLB17_GAME_DIR` test |
+
+---
+
+## 8. Phased Implementation Roadmap
+
+1. **Phase 0 — Audit & Architecture (Complete)**: Repo comparison, `show23-0.2.0` selection, MLB 17 static dump audit.
+2. **Phase 1 — Generic Infrastructure & Automated Validation (This Iteration)**: Core platform/logger/profiler, FSELF/ELF/PRX loader + NID resolver, modular HLE (`vmem`, `sync`, `thread`, `vfs`), PM4/GCN decoders + minimal SPIR-V testbed, Vulkan + SDL3 context, `mlb17-inspect` CLI, and full `diag`/`prod` CTest suites.
+3. **Phase 2 — Full Recompiler Integration & Boot Bring-up**: Integrate `shadPS4` GCN→SPIR-V recompiler + `sirit` + `VMA` + `Zydis` SSE4a patcher, implement missing SDK 4.00 `GnmDriver`/`kernel` contracts, link `libc.prx`/`libSceFios2.prx`/`PS4/ffmpeg.prx`, and boot `eboot.bin` incrementally to title screen.
+4. **Phase 3 — Gameplay Stabilization & Measurement-Driven Optimization**: Fix root causes from diagnostic logs/breadcrumbs, implement `IT_GET_LOD_STATS` if triggered, batching/descriptor caching/pipeline prewarming, optimize hot paths proven by profiler percentiles.
+5. **Phase 4 — Future Enhancements (Post-Stabilization Only)**: Internal resolution scale, unlocked FPS with correct timestep, FSR, ultrawide, custom graphics settings, persistent shader cache, cross-vendor GPU validation, native Linux CI/build, and launcher integration.

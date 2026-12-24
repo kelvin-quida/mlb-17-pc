@@ -1,0 +1,171 @@
+cmake_minimum_required(VERSION 3.24)
+project(mlb17_compat VERSION 0.1.0 LANGUAGES C CXX)
+
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+option(MLB17_ENABLE_DIAGNOSTICS "Enable granular profiling and verbose diagnostic logs" ON)
+option(MLB17_BUILD_TESTS "Build automated unit and integration tests" ON)
+
+if(MLB17_ENABLE_DIAGNOSTICS)
+    add_compile_definitions(MLB17_ENABLE_DIAGNOSTICS=1)
+else()
+    add_compile_definitions(MLB17_ENABLE_DIAGNOSTICS=0)
+endif()
+
+if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
+    add_compile_options(
+        -Wall -Wextra -Wshadow -Wformat=2
+        -Wno-unused-parameter
+        -fno-omit-frame-pointer
+    )
+endif()
+
+if(WIN32)
+    add_compile_definitions(_CRT_SECURE_NO_WARNINGS WIN32_LEAN_AND_MEAN NOMINMAX)
+endif()
+
+# Locate Vulkan SDK / headers & libraries
+find_package(Vulkan REQUIRED)
+
+# Locate SDL3 (Vulkan SDK bundles SDL3 on Windows; system package on Linux)
+set(MLB17_SDL3_FOUND FALSE)
+if(WIN32 AND DEFINED ENV{VULKAN_SDK})
+    set(VK_SDK_ROOT "$ENV{VULKAN_SDK}")
+    file(TO_CMAKE_PATH "${VK_SDK_ROOT}" VK_SDK_ROOT)
+    if(EXISTS "${VK_SDK_ROOT}/Include/SDL3/SDL.h" AND EXISTS "${VK_SDK_ROOT}/Lib/SDL3.lib")
+        add_library(SDL3::SDL3 SHARED IMPORTED)
+        set_target_properties(SDL3::SDL3 PROPERTIES
+            INTERFACE_INCLUDE_DIRECTORIES "${VK_SDK_ROOT}/Include"
+            IMPORTED_IMPLIB "${VK_SDK_ROOT}/Lib/SDL3.lib"
+            IMPORTED_LOCATION "${VK_SDK_ROOT}/Bin/SDL3.dll"
+        )
+        set(MLB17_SDL3_DLL "${VK_SDK_ROOT}/Bin/SDL3.dll")
+        set(MLB17_SDL3_FOUND TRUE)
+    endif()
+endif()
+if(NOT MLB17_SDL3_FOUND)
+    find_package(SDL3 REQUIRED CONFIG)
+endif()
+
+# Helper to copy SDL3.dll next to executables on Windows
+function(mlb17_copy_runtime_dlls target_name)
+    if(WIN32 AND DEFINED MLB17_SDL3_DLL)
+        add_custom_command(TARGET ${target_name} POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${MLB17_SDL3_DLL}"
+                "$<TARGET_FILE_DIR:${target_name}>/SDL3.dll"
+            VERBATIM
+        )
+    endif()
+endfunction()
+
+# Optional spirv-val for automated SPIR-V verification in tests
+find_program(MLB17_SPIRV_VAL NAMES spirv-val HINTS "$ENV{VULKAN_SDK}/Bin")
+if(MLB17_SPIRV_VAL)
+    message(STATUS "Found spirv-val: ${MLB17_SPIRV_VAL}")
+endif()
+
+# Core library (Step 2+)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/core/log.c")
+    add_library(mlb17_core STATIC
+        src/core/log.c
+        src/core/profiler.c
+        $<$<PLATFORM_ID:Windows>:src/core/platform_win.c>
+        $<$<NOT:$<PLATFORM_ID:Windows>>:src/core/platform_posix.c>
+    )
+    target_include_directories(mlb17_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    if(NOT WIN32)
+        target_link_libraries(mlb17_core PUBLIC pthread)
+    endif()
+endif()
+
+# Loader library (Step 3+)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/loader/self_elf.c")
+    add_library(mlb17_loader STATIC
+        src/loader/param_sfo.c
+        src/loader/nid.c
+        src/loader/self_elf.c
+        src/loader/module_manager.c
+    )
+    target_include_directories(mlb17_loader PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(mlb17_loader PUBLIC mlb17_core)
+endif()
+
+# HLE runtime library (Step 4+)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/hle/vmem.c")
+    add_library(mlb17_hle STATIC
+        src/hle/vmem.c
+        src/hle/sync.c
+        src/hle/thread.c
+        src/hle/vfs.c
+        src/hle/hle_registry.c
+    )
+    target_include_directories(mlb17_hle PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(mlb17_hle PUBLIC mlb17_core mlb17_loader)
+endif()
+
+# GPU foundation library (Step 5+)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/pm4.c")
+    add_library(mlb17_gpu STATIC
+        src/gpu/pm4.c
+        src/gpu/gcn_decoder.c
+        src/gpu/vk_context.c
+    )
+    target_include_directories(mlb17_gpu PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(mlb17_gpu PUBLIC mlb17_core Vulkan::Vulkan SDL3::SDL3)
+endif()
+
+# Read-only game inspection CLI (Step 5+)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/mlb17_inspect.c")
+    add_executable(mlb17-inspect tools/mlb17_inspect.c)
+    target_link_libraries(mlb17-inspect PRIVATE mlb17_hle mlb17_loader mlb17_core)
+endif()
+
+# Automated tests
+if(MLB17_BUILD_TESTS)
+    enable_testing()
+
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_core_profiler.c")
+        add_executable(test_core_profiler tests/test_core_profiler.c)
+        target_link_libraries(test_core_profiler PRIVATE mlb17_core)
+        add_test(NAME core_profiler COMMAND test_core_profiler)
+    endif()
+
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_loader_nid.c")
+        add_executable(test_loader_nid tests/test_loader_nid.c)
+        target_link_libraries(test_loader_nid PRIVATE mlb17_loader mlb17_core)
+        add_test(NAME loader_nid COMMAND test_loader_nid)
+    endif()
+
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_vmem.c")
+        add_executable(test_vmem tests/test_vmem.c)
+        target_link_libraries(test_vmem PRIVATE mlb17_hle mlb17_loader mlb17_core)
+        add_test(NAME hle_vmem COMMAND test_vmem)
+    endif()
+
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_sync_thread.c")
+        add_executable(test_sync_thread tests/test_sync_thread.c)
+        target_link_libraries(test_sync_thread PRIVATE mlb17_hle mlb17_loader mlb17_core)
+        add_test(NAME hle_sync_thread COMMAND test_sync_thread)
+    endif()
+
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_vfs.c")
+        add_executable(test_vfs tests/test_vfs.c)
+        target_link_libraries(test_vfs PRIVATE mlb17_hle mlb17_loader mlb17_core)
+        add_test(NAME hle_vfs COMMAND test_vfs)
+    endif()
+
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_pm4_gpu.c")
+        add_executable(test_pm4_gpu tests/test_pm4_gpu.c)
+        target_link_libraries(test_pm4_gpu PRIVATE mlb17_gpu mlb17_core Vulkan::Vulkan SDL3::SDL3)
+        if(MLB17_SPIRV_VAL)
+            target_compile_definitions(test_pm4_gpu PRIVATE MLB17_SPIRV_VAL_PATH="${MLB17_SPIRV_VAL}")
+        endif()
+        mlb17_copy_runtime_dlls(test_pm4_gpu)
+        add_test(NAME gpu_pm4_vulkan COMMAND test_pm4_gpu)
+    endif()
+endif()
