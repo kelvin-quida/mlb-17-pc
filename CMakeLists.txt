@@ -139,6 +139,15 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/loader/self_elf.c")
     target_link_libraries(mlb17_loader PUBLIC mlb17_core)
 endif()
 
+# CPU feature detection & Zydis SSE4a patcher library
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/cpu/cpu_patch.c" AND TARGET Zydis)
+    add_library(mlb17_cpu STATIC
+        src/cpu/cpu_patch.c
+    )
+    target_include_directories(mlb17_cpu PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(mlb17_cpu PUBLIC mlb17_core Zydis)
+endif()
+
 # PM4 command processor library (shared cleanly between HLE GnmDriver and GPU backend)
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/pm4.c")
     add_library(mlb17_pm4 STATIC
@@ -232,6 +241,12 @@ if(MLB17_BUILD_TESTS)
         add_executable(test_hle_video_gnm tests/test_hle_video_gnm.c)
         target_link_libraries(test_hle_video_gnm PRIVATE mlb17_hle mlb17_pm4 mlb17_loader mlb17_core)
         add_test(NAME hle_video_gnm COMMAND test_hle_video_gnm)
+    endif()
+
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_cpu_patch_zydis.c" AND TARGET mlb17_cpu)
+        add_executable(test_cpu_patch_zydis tests/test_cpu_patch_zydis.c)
+        target_link_libraries(test_cpu_patch_zydis PRIVATE mlb17_cpu mlb17_loader mlb17_core)
+        add_test(NAME cpu_patch_zydis COMMAND test_cpu_patch_zydis)
     endif()
 
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_pm4_gpu.c")
