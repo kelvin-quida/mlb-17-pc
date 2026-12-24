@@ -1,0 +1,6 @@
+[submodule "third_party/zydis"]
+	path = third_party/zydis
+	url = https://github.com/zyantific/zydis.git
+[submodule "third_party/sirit"]
+	path = third_party/sirit
+	url = https://github.com/shadps4-emu/sirit.git

@@ -1,0 +1,29 @@
+# Third-Party Dependencies & Provenance
+
+This directory tracks external open-source dependencies integrated into the
+MLB The Show 17 (`CUSA06387`) PS4-to-PC compatibility layer. Original licenses
+and commit hashes are preserved strictly.
+
+1. **Zydis** (`third_party/zydis`)
+   - Upstream: https://github.com/zyantific/zydis.git
+   - Pinned Tag / Commit: `v4.1.1` (`a2278f1d254e492f6a6b39f6cb5d1f5d515659dc`)
+   - Submodule: `Zycore` (included recursively)
+   - License: MIT
+   - Role: x86-64 instruction decoding, SSE4a (`EXTRQ`/`INSERTQ`) detection and patching.
+
+2. **Sirit** (`third_party/sirit`)
+   - Upstream: https://github.com/shadps4-emu/sirit.git
+   - Pinned Commit: `ea1c8221304006c918439413ed135933d673a0d8` (`master`)
+   - Submodule: `SPIRV-Headers` (included recursively)
+   - License: BSD-3-Clause
+   - Role: Structured SPIR-V 1.3 binary emitter for GCN -> SPIR-V shader recompilation.
+
+3. **VulkanMemoryAllocator (VMA)** (from Vulkan SDK `Include/vma/vk_mem_alloc.h`)
+   - Upstream: https://github.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator
+   - License: MIT
+   - Role: Host/device Vulkan buffer and image memory management with heap budget queries.
+
+4. **Reference Architecture Origin**
+   - `ChronoRixun/show24-pc`, tag `show23-0.2.0`, commit `f27ab5fc7a0e8a1f8b6026a00ca6161cfba7f090` (GPL-2.0-or-later)
+   - `shadps4-emu/shadPS4`, commit `b4e7ae776071ceb1dd35004577a8719481e1d258` (GPL-2.0-or-later)
+   - Reference for SSE4a patching contract, 64-bit texture size overflow guards, implausible `T#` checks, and GCN -> SPIR-V design.

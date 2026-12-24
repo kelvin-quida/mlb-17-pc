@@ -36,16 +36,18 @@ were audited from the following open-source projects:
   overflow guards, pre-DCE constant buffer layout preservation, `IT_GET_LOD_STATS`
   reporting, and Windows epoll/socket handle fixes.
 
-## Planned / Integrated Open-Source Dependencies
+## Integrated Open-Source Dependencies
 
 - **Vulkan SDK & Headers** (Khronos Group) — Apache-2.0 / MIT.
 - **SDL3** (Simple DirectMedia Layer) — zlib License.
-- **Planned future integrations**:
-  - `sirit` (SPIR-V emitter) — BSD-3-Clause
-  - `VulkanMemoryAllocator` (AMD GPUOpen) — MIT
-  - `Zydis` (x86-64 decoder for SSE4a patching) — MIT
-  - `LibAtrac9` (ATRAC9 audio decoder) — MIT
-  - `stb_image` (PNG/JPEG decoding) — Public Domain / MIT
-  - `miniz` (compression) — MIT
-  - `xxHash` (fast hashing) — BSD-2-Clause
-  - `gcn` headers / `shadPS4` shader recompiler — GPL-2.0-or-later
+- **Zydis** (`third_party/zydis`, `v4.1.1`) — MIT License.
+- **Sirit** (`third_party/sirit`, `ea1c8221`) — BSD-3-Clause License.
+- **VulkanMemoryAllocator** (AMD GPUOpen, via Vulkan SDK) — MIT License.
+
+## Planned Future Integrations
+
+- **LibAtrac9** (ATRAC9 audio decoder) — MIT
+- **stb_image** (PNG/JPEG decoding) — Public Domain / MIT
+- **miniz** (compression) — MIT
+- **xxHash** (fast hashing) — BSD-2-Clause
+- **gcn** headers / full `shadPS4` shader recompiler passes — GPL-2.0-or-later
