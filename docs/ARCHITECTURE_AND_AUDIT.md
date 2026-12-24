@@ -386,3 +386,28 @@ Controlled via CMake option `MLB17_ENABLE_DIAGNOSTICS` (`ON` in `windows-diag`, 
   - **Flip 550 (`22 s`, `phase45_bink_550.png`)**: Continued animation (`nonblack=82392`, `unique_colors=2222`, `maxRGB=(0, 41, 110)`, `flips=1075`, `draws=3490`, `skipped=0`, `ind_tex=1566`).
   - **Flip 930 / watchdog (`23 s`, `phase45_bink_950.png`)**: Light flare sweeping diagonally across the 3D San Diego Studio ribbon logo (`nonblack=97508`, `unique_colors=14566`, `maxRGB=(137, 194, 254)`, `draws=3026`, `skipped=0`, `resolves=929`, `ind_tex=1322`, `sh_ok=5`, `sh_fb=0`).
 
+---
+
+## 13. Phase 4.6 — `libScePad` ABI Fix, Live SDL3 Input & Vulkan Per-Frame Command Batching **[VERIFIED]**
+
+### Root Causes Diagnosed & Fixed
+
+| Area | Verified Root Cause | Fix |
+|---|---|---|
+| `libScePad` struct ABI & stack smash | Disassembly of `eboot.bin` proved `sizeof(ScePadData) == 0x78` (`0xf207b9`: `imul rax, rax, 0x78`) with `connected` at **`+0x4C`** (`0xf20836`), and `scePadGetControllerInformation` passes a **`0x20`-byte** stack buffer (`0x1cafe9..0x1cb048`). Previously `OrbisPadData` was `0x90` bytes (`connected` at `+0x60`) and `pad_get_info` called `memset(info, 0, 128)`, overflowing 96 bytes of caller stack | Corrected `OrbisPadData` (`0x78` bytes, `connected` `+0x4C`) and `OrbisPadControllerInfo` (`0x20` bytes) with `_Static_assert`s and `ORBIS_PAD_BUTTON_*` macros in `src/hle/pad_input.h`; switched pad state to lock-free C11 `<stdatomic.h>` in `src/hle/pad_input.c`; added trailing stack-canary regression test in `tests/test_hle_sys_pad_img.c` |
+| Live controller / keyboard input | `vk_ctx_poll_events` only checked `QUIT`/`ESCAPE` and never updated `libScePad` | Added `SDL_Gamepad` hot-plug/polling + keyboard-to-DualShock mapping (`vk_ctx_poll_pad_state`) in `src/gpu/vk_context.{h,c}`, wired into `on_video_out_flip` and added `--auto-press-flip <N>` in `tools/mlb17_run.c` |
+| Per-draw Vulkan submit/wait bottleneck | Every draw, `CB_RESOLVE`, and texture upload created a temp command buffer/pool/staging buffer and called `vkQueueSubmit` + `vkQueueWaitIdle` | Added persistent per-frame `frame_cmd`, `frame_dpool` (512 sets), `frame_fence`, and **16 MiB host-visible ring buffer** (`frame_upload_buf`) with `mlb_vma_flush_buffer`, color-attachment hazard barriers, texture-before-SSBO ring ordering, and `vc_flush` in `src/gpu/vma_allocator.{h,cpp}` and `src/gpu/video_core.{h,cpp}` |
+
+### Verified Tests & Live Metrics
+
+- **Build & CTest**: `windows-diag` **16/16 (100%)** and `windows-prod` **16/16 (100%)**, 0 warnings (incl. `OrbisPadData`/`OrbisPadControllerInfo` ABI + stack-canary test and 3-pass `CB_RESOLVE` batch test asserting **`frame_flushes == 1`**).
+- **Batched FMV throughput (`--stage eboot --gpu --timeout-ms 14000 --dump-frame-index 380`)**:
+  - Improved from `flips=465` / `draws=1599` (Phase 4.5) → **`flips=662` (+42.4%) / `draws=2253` / `flushes=661` (1.00 flush/frame)**, `skipped=0`, `resolves=661`, `sh_ok=5`, `sh_fb=0`, `ind_tex=720`, `unhandled=0`.
+  - Pixel-exact parity at flip 380 (`phase46_bink_batched.png`: `nonblack=51625`, `unique=2142`, `maxRGB=(0, 42, 109)`).
+- **Live windowed mode (`--stage eboot --window --timeout-ms 5000`)**:
+  - Exit code `0`, **`pres_rt=264 pres_fb=0`** (up from `156` in 4.5 s in Phase 4.4 — near full 60 Hz after 1.7 s boot/link!), `draws=1026`, `resolves=263`, `flushes=263`, `skipped=0`, `sh_fb=0`, `unhandled=0`, `unknown=0`.
+- **25 s FMV progression (`--auto-press-flip 600 --timeout-ms 25000 --dump-frame-index 800`)**:
+  - Exit code `0`, `flips=988`, `draws=3168`, `resolves=988`, `flushes=988`, `skipped=0`, `sh_ok=5`, `sh_fb=0`, `ind_tex=1506`, `unhandled=0`.
+  - Visually verified **`phase46_post_fmv_800.png` (`1280×720`)**: full-brightness, razor-sharp **San Diego Studio ™** 3D logo (`nonblack=140603`, **`24,618` unique colors**, **`maxRGB=(255, 255, 255)`**), confirming exact YUV→RGB + gamma 2.2 + `B8G8R8A8_SRGB` output fidelity. The studio splash remains active through flip 800 (unskippable at flips 350/600); advancing past the full FMV into the title screen / Frontend menu is the next target (Phase 4.7).
+
+
