@@ -1,69 +1,69 @@
-# MLB The Show 17 — Camada de Compatibilidade PS4 → PC (Windows x64)
+# MLB The Show 17 — PS4 to PC Compatibility Layer (Windows x64)
 
-Camada de compatibilidade nativa e de código aberto que executa *MLB The Show 17* (`CUSA06387`, PS4 SDK 4.00) diretamente no Windows x64, utilizando os arquivos originais fornecidos legalmente pelo usuário.
+An open-source, native compatibility layer that runs *MLB The Show 17* (`CUSA06387`, PS4 SDK 4.00) directly on Windows x64 using original game files legally supplied by the user.
 
-> **Aviso legal:** este repositório **não contém** arquivos proprietários do jogo, executáveis da Sony, chaves de descriptografia, assets ou firmware. Consulte [LICENSE](LICENSE) e [NOTICE.md](NOTICE.md).
+> **Legal notice:** This repository **does not contain** any proprietary game files, Sony executables, decryption keys, assets, or firmware. See [LICENSE](LICENSE) and [NOTICE.md](NOTICE.md).
 
-## O que é este projeto
+## What Is This Project?
 
-Em vez de emular a CPU x86-64 do PS4 por interpretação lenta, o `mlb-17-pc` carrega e executa o código x86-64 do jogo **nativamente no Windows**, traduzindo:
+Instead of slowly interpreting the PS4's x86-64 CPU, `mlb-17-pc` loads and executes the game's x86-64 code **natively on Windows**, translating:
 
-- **Sistema operacional do PS4 (HLE):** 619 símbolos implementados (memória virtual, threads, sistema de arquivos, entrada de controle, vídeo, áudio e serviços offline).
-- **Placa de vídeo (GCN → Vulkan 1.3):** processador de comandos PM4, recompilador de shaders GCN → SPIR-V (via `sirit`), gerenciamento de memória de vídeo (VMA), cache persistente de buffers e renderização com depth dinâmico.
-- **Entrada e áudio (SDL3):** suporte a teclado e controles USB/Bluetooth, e saída de áudio PCM em tempo real com downmix de 7.1 para estéreo.
+- **PS4 Operating System (HLE):** 619 implemented symbols covering virtual memory, threads, virtual filesystem, controller input, video output, audio, and offline services.
+- **Graphics (GCN → Vulkan 1.3):** PM4 command processor, GCN → SPIR-V shader recompiler (via `sirit`), Vulkan Memory Allocator (VMA), persistent buffer caching, and dynamic depth rendering.
+- **Input & Audio (SDL3):** Keyboard and USB/Bluetooth gamepad support, plus real-time PCM audio output with 7.1-to-stereo downmixing.
 
-## O que já funciona na `v0.1.0`
+## What Works in `v0.1.0`
 
-- Inicialização limpa do `eboot.bin` e dos módulos (`libc.prx`, `libSceFios2.prx`, `ffmpeg.prx`) sem falhas não tratadas.
-- **Vídeo de abertura (FMV)** reproduzido em tempo real no swapchain Vulkan.
-- **Áudio PCM em tempo real** via SDL3 (reprodução ativa no dispositivo padrão do Windows).
-- Telas de aviso legal, carregamento automático e escolha de nível de experiência (`VETERAN PLAYER` / `NOVICE PLAYER`).
-- **Menu Principal completo e interativo** (*Road to the Show*, *Diamond Dynasty*, *Franchise*, *Play Now*, *My Locker*, *Mini Modes*).
-- **Janela estável** (clicar, arrastar, maximizar e redimensionar sem travar com `(Não responde)`).
-- Suporte a **teclado** e **controles compatíveis com SDL3** (ex.: Xbox 360 / DualShock / DualSense).
+- Clean boot of `eboot.bin` and bundled modules (`libc.prx`, `libSceFios2.prx`, `ffmpeg.prx`) with zero unhandled faults.
+- **Opening FMV video** played in real time on the Vulkan swapchain.
+- **Real-time PCM audio** via SDL3 routed to your default Windows playback device.
+- Legal notices, auto-save/loading screens, and the experience level selector (`VETERAN PLAYER` / `NOVICE PLAYER`).
+- **Full interactive Main Menu** (*Road to the Show*, *Diamond Dynasty*, *Franchise*, *Play Now*, *My Locker*, *Mini Modes*).
+- **Responsive, resizable window** (clicking, dragging, maximizing, and resizing no longer trigger Windows `(Not Responding)` freezes).
+- Support for **keyboards** and **SDL3-compatible gamepads** (tested with Xbox 360 Controller).
 
-> **Limitações atuais:** partidas 3D dentro de estádio ainda não foram validadas; áudio comprimido por hardware do PS4 (`libSceAjm` ATRAC9/MP3) ainda não está decodificado; o projeto funciona exclusivamente em modo offline.
+> **Current limitations:** 3D in-stadium gameplay has not been validated yet; PS4 hardware-compressed audio (`libSceAjm` ATRAC9/MP3) is not decoded yet; online features are strictly disabled (offline mode only).
 
-## Requisitos
+## Requirements
 
-- **Sistema:** Windows 10 ou Windows 11 (64-bit)
-- **GPU:** Placa de vídeo com driver atualizado e suporte a **Vulkan 1.3**
+- **OS:** Windows 10 or Windows 11 (64-bit)
+- **GPU:** Graphics card with up-to-date drivers and **Vulkan 1.3** support
 - **Runtime:** [Microsoft Visual C++ Redistributable 2015–2022 (x64)](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist)
-- **Jogo:** sua própria cópia legal de *MLB The Show 17* (`CUSA06387`) extraída em uma pasta local
+- **Game files:** Your own legal copy of *MLB The Show 17* (`CUSA06387`) extracted to a local folder
 
-## Como executar (pacote pronto `dist`)
+## Quick Start (Prebuilt Release)
 
-1. Baixe e extraia `mlb17-pc-v0.1.0-win64.zip` da aba **Releases**.
-2. Abra o PowerShell ou Prompt de Comando na pasta extraída.
-3. Execute apontando para a pasta do jogo (onde está o `eboot.bin`):
+1. Download and extract `mlb17-pc-v0.1.0-win64.zip` from the **Releases** tab.
+2. Open PowerShell or Command Prompt inside the extracted folder (see the included `README.md` inside the zip for detailed installation instructions).
+3. Run the executable pointing to your extracted game folder (the folder containing `eboot.bin`):
 
 ```powershell
-.\mlb17-run.exe "C:\caminho\para\CUSA06387" --stage eboot --window --timeout-ms 0
+.\mlb17-run.exe "C:\path\to\CUSA06387" --stage eboot --window --timeout-ms 0
 ```
 
-Os dados de save locais serão gravados automaticamente em `mlb17_userdata\` (a pasta original do jogo é acessada apenas em modo leitura).
+Save data and temporary files are automatically stored in `mlb17_userdata\` next to the executable. Your original game folder is only ever accessed **read-only**.
 
-### Controles (Teclado e Controle)
+### Controls (Keyboard & Gamepad)
 
-| Ação (PS4) | Teclado | Controle (SDL3) |
+| PS4 Action | Keyboard | Gamepad (SDL3) |
 | --- | --- | --- |
-| D-Pad (navegar menus) | Setas `↑ ↓ ← →` | D-Pad |
-| Analógico esquerdo | `W A S D` | Analógico esquerdo |
-| Cross (`✕` — confirmar / pular FMV) | `Enter`, `Espaço` ou `Z` | Botão inferior (A / `✕`) |
-| Circle (`○` — voltar) | `Backspace` ou `X` | Botão direito (B / `○`) |
-| Square (`□`) / Triangle (`△`) | `C` / `V` | Botões X / Y |
-| Options | `Tab` ou `P` | Start / Menu |
+| D-Pad (menu navigation) | Arrow keys `↑ ↓ ← →` | D-Pad |
+| Left Analog Stick | `W A S D` | Left Stick |
+| Cross (`✕` — confirm / skip FMV) | `Enter`, `Space`, or `Z` | South button (A / `✕`) |
+| Circle (`○` — back) | `Backspace` or `X` | East button (B / `○`) |
+| Square (`□`) / Triangle (`△`) | `C` / `V` | West / North (X / Y) |
+| Options | `Tab` or `P` | Start / Menu |
 | L1 / R1 | `Q` / `E` | LB / RB |
 | L2 / R2 | `1` / `3` | LT / RT |
-| Fechar janela | `Esc` | — |
+| Close window | `Esc` | — |
 
-## Como compilar do código-fonte
+## Building from Source
 
-### Dependências
-- CMake 3.24+, Ninja e Clang/LLVM (ou toolchain configurada em `CMakePresets.json`)
-- **Vulkan SDK** (inclui headers Vulkan, VMA, `spirv-val` e SDL3 no Windows)
+### Prerequisites
+- CMake 3.24+, Ninja, and Clang/LLVM (see `CMakePresets.json`)
+- **Vulkan SDK** (bundles Vulkan headers, VMA, `spirv-val`, and SDL3 on Windows)
 
-### Passos
+### Build Steps
 
 ```powershell
 git clone --recursive https://github.com/kelvin-quida/mlb-17-pc.git
@@ -74,14 +74,15 @@ cmake --build --preset windows-prod
 ctest --preset windows-prod --output-on-failure
 ```
 
-Para gerar o pacote de distribuição (`dist\mlb17-pc-v0.1.0-win64.zip` + `SHA256SUMS.txt`):
+To build the Windows distribution archive (`dist\mlb17-pc-v0.1.0-win64.zip` + `SHA256SUMS.txt`):
 
 ```powershell
 .\tools\package_dist.ps1 -Version 0.1.0 -Build
 ```
 
-## Documentação e Licença
+## Documentation & License
 
-- Arquitetura e auditoria técnica: [docs/ARCHITECTURE_AND_AUDIT.md](docs/ARCHITECTURE_AND_AUDIT.md)
-- Notas da versão `v0.1.0`: [docs/RELEASE_NOTES_v0.1.0.md](docs/RELEASE_NOTES_v0.1.0.md)
-- Licença: **GPL-2.0-or-later** ([LICENSE](LICENSE)) — créditos e projetos de referência em [NOTICE.md](NOTICE.md).
+- Architecture & technical audit: [docs/ARCHITECTURE_AND_AUDIT.md](docs/ARCHITECTURE_AND_AUDIT.md)
+- Release notes (`v0.1.0`): [docs/RELEASE_NOTES_v0.1.0.md](docs/RELEASE_NOTES_v0.1.0.md)
+- Zip installation guide: [docs/INSTALL_README.md](docs/INSTALL_README.md)
+- License: **GPL-2.0-or-later** ([LICENSE](LICENSE)) — credits and reference projects in [NOTICE.md](NOTICE.md).

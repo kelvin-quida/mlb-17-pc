@@ -33,6 +33,11 @@ try {
         throw "Release notes not found: $NotesPath"
     }
 
+    $InstallReadmePath = Join-Path $RepoRoot "docs\INSTALL_README.md"
+    if (-not (Test-Path $InstallReadmePath)) {
+        throw "Dist install guide not found: $InstallReadmePath"
+    }
+
     $DistRoot = Join-Path $RepoRoot "dist"
     $PkgName = "mlb17-pc-v$Version-win64"
     $StageDir = Join-Path $DistRoot $PkgName
@@ -48,7 +53,7 @@ try {
     }
     Copy-Item -Force (Join-Path $RepoRoot "LICENSE") (Join-Path $StageDir "LICENSE")
     Copy-Item -Force (Join-Path $RepoRoot "NOTICE.md") (Join-Path $StageDir "NOTICE.md")
-    Copy-Item -Force (Join-Path $RepoRoot "README.md") (Join-Path $StageDir "README.md")
+    Copy-Item -Force $InstallReadmePath (Join-Path $StageDir "README.md")
     Copy-Item -Force $NotesPath (Join-Path $StageDir "RELEASE_NOTES.md")
 
     Write-Host "==> Smoke-testing staged mlb17-run.exe (expects exit code 2)..."
