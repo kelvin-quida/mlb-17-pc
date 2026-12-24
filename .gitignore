@@ -1,5 +1,6 @@
 # Build outputs
 build/
+dist/
 out/
 .vs/
 *.obj
@@ -15,6 +16,7 @@ out/
 
 # Runtime state, caches, logs
 user/
+mlb17_userdata/
 logs/
 cache/
 *.log
