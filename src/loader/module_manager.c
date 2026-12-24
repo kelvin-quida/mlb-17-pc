@@ -5,7 +5,16 @@
 #include <stdlib.h>
 #include <string.h>
 
+static _Thread_local uint8_t *tl_tls_raw[MLB17_MAX_TLS_SLOTS];
 static _Thread_local uint8_t *tl_tls_blocks[MLB17_MAX_TLS_SLOTS];
+
+void modmgr_tls_reset_current_thread(void) {
+    for (size_t i = 0; i < MLB17_MAX_TLS_SLOTS; ++i) {
+        free(tl_tls_raw[i]);
+        tl_tls_raw[i] = NULL;
+        tl_tls_blocks[i] = NULL;
+    }
+}
 
 bool modmgr_init(ModuleManager *mgr, NidRegistry *registry) {
     if (!mgr || !registry) return false;
@@ -16,6 +25,7 @@ bool modmgr_init(ModuleManager *mgr, NidRegistry *registry) {
 
 void modmgr_destroy(ModuleManager *mgr) {
     if (!mgr) return;
+    modmgr_tls_reset_current_thread();
     for (size_t i = 0; i < mgr->module_count; ++i) {
         LoadedModule *m = &mgr->modules[i];
         if (m->active && m->base_addr != 0 && m->mapped_size != 0) {
@@ -23,6 +33,42 @@ void modmgr_destroy(ModuleManager *mgr) {
         }
     }
     memset(mgr, 0, sizeof(*mgr));
+}
+
+static bool is_loadable_segment(uint32_t type) {
+    return type == PT_LOAD || type == PT_SCE_RELRO;
+}
+
+bool modmgr_protect_module(LoadedModule *mod, bool protect_relro) {
+    if (!mod || !mod->active || mod->base_addr == 0) return false;
+    uint8_t *base = (uint8_t *)(uintptr_t)mod->base_addr;
+    bool ok = true;
+    for (size_t i = 0; i < mod->segment_count; ++i) {
+        const LoadedSegment *s = &mod->segments[i];
+        if (s->memsz == 0) continue;
+        uint64_t seg_start = plat_align_down(s->vaddr, MLB17_HOST_PAGE_SIZE);
+        uint64_t seg_end = plat_align_up(s->vaddr + s->memsz, MLB17_HOST_PAGE_SIZE);
+        uint32_t final_prot = PLAT_PROT_NONE;
+        if (s->type == PT_SCE_RELRO) {
+            final_prot = protect_relro ? PLAT_PROT_READ : (PLAT_PROT_READ | PLAT_PROT_WRITE);
+        } else {
+            if (s->elf_flags & 4u) final_prot |= PLAT_PROT_READ;
+            if (s->elf_flags & 2u) final_prot |= PLAT_PROT_WRITE;
+            if (s->elf_flags & 1u) final_prot |= PLAT_PROT_EXEC;
+        }
+        if (final_prot != (PLAT_PROT_READ | PLAT_PROT_WRITE)) {
+            if (!plat_vm_protect(base + seg_start, (size_t)(seg_end - seg_start), final_prot)) {
+                LOG_ERROR_MSG(LOG_CAT_LOADER,
+                              "plat_vm_protect failed for %s seg[%zu] type=0x%x vaddr=0x%llx",
+                              mod->name, i, s->type, (unsigned long long)s->vaddr);
+                ok = false;
+            }
+        }
+    }
+    if (ok && protect_relro) {
+        mod->relro_protected = true;
+    }
+    return ok;
 }
 
 bool modmgr_register_image(ModuleManager *mgr,
@@ -38,7 +84,7 @@ bool modmgr_register_image(ModuleManager *mgr,
     uint64_t max_end = 0;
     for (size_t i = 0; i < img->segment_count; ++i) {
         const SelfSegment *s = &img->segments[i];
-        if (s->type == PT_LOAD) {
+        if (is_loadable_segment(s->type)) {
             uint64_t end = s->vaddr + s->memsz;
             if (end > max_end) max_end = end;
         }
@@ -64,25 +110,53 @@ bool modmgr_register_image(ModuleManager *mgr,
 
         for (size_t i = 0; i < img->segment_count; ++i) {
             const SelfSegment *s = &img->segments[i];
-            if (s->type != PT_LOAD || s->memsz == 0) continue;
+            if (!is_loadable_segment(s->type) || s->memsz == 0) continue;
             uint64_t seg_start = plat_align_down(s->vaddr, MLB17_HOST_PAGE_SIZE);
             uint64_t seg_end = plat_align_up(s->vaddr + s->memsz, MLB17_HOST_PAGE_SIZE);
             void *seg_ptr = (uint8_t *)base + seg_start;
             if (!plat_vm_commit(seg_ptr, (size_t)(seg_end - seg_start),
                                 PLAT_PROT_READ | PLAT_PROT_WRITE)) {
                 (void)plat_vm_release(base, (size_t)mapped_size);
+                memset(mod, 0, sizeof(*mod));
                 return false;
             }
             if (s->data && s->filesz > 0) {
                 memcpy((uint8_t *)base + s->vaddr, s->data, (size_t)s->filesz);
             }
-            uint32_t final_prot = PLAT_PROT_NONE;
-            if (s->flags & 4u) final_prot |= PLAT_PROT_READ;
-            if (s->flags & 2u) final_prot |= PLAT_PROT_WRITE;
-            if (s->flags & 1u) final_prot |= PLAT_PROT_EXEC;
-            if (final_prot != (PLAT_PROT_READ | PLAT_PROT_WRITE)) {
-                (void)plat_vm_protect(seg_ptr, (size_t)(seg_end - seg_start), final_prot);
+            if (mod->segment_count < MLB17_MAX_SEGMENTS) {
+                LoadedSegment *ls = &mod->segments[mod->segment_count++];
+                ls->type = s->type;
+                ls->elf_flags = s->flags;
+                ls->vaddr = s->vaddr;
+                ls->memsz = s->memsz;
+                ls->filesz = s->filesz;
             }
+        }
+
+        if (img->has_proc_param) mod->proc_param_addr = mod->base_addr + img->proc_param_vaddr;
+        if (img->has_module_param) mod->module_param_addr = mod->base_addr + img->module_param_vaddr;
+        if (img->eh_frame_hdr_size > 0) {
+            mod->eh_frame_hdr_addr = mod->base_addr + img->eh_frame_hdr_vaddr;
+            mod->eh_frame_hdr_size = img->eh_frame_hdr_size;
+        }
+        mod->has_init = img->has_init;
+        if (img->has_init) mod->init_addr = mod->base_addr + img->init_vaddr;
+        mod->has_fini = img->has_fini;
+        if (img->has_fini) mod->fini_addr = mod->base_addr + img->fini_vaddr;
+        if (img->preinit_array_size > 0) {
+            mod->preinit_array_addr = mod->base_addr + img->preinit_array_vaddr;
+            mod->preinit_array_count = img->preinit_array_size / sizeof(uint64_t);
+        }
+        if (img->init_array_size > 0) {
+            mod->init_array_addr = mod->base_addr + img->init_array_vaddr;
+            mod->init_array_count = img->init_array_size / sizeof(uint64_t);
+        }
+        if (img->fini_array_size > 0) {
+            mod->fini_array_addr = mod->base_addr + img->fini_array_vaddr;
+            mod->fini_array_count = img->fini_array_size / sizeof(uint64_t);
+        }
+        if (img->pltgot_vaddr != 0) {
+            mod->pltgot_addr = mod->base_addr + img->pltgot_vaddr;
         }
     }
 
@@ -92,6 +166,10 @@ bool modmgr_register_image(ModuleManager *mgr,
             mod->tls_module_id = slot;
             mod->tls_memsz = img->tls_memsz;
             mod->tls_filesz = img->tls_filesz;
+            mod->tls_align = (img->tls_align >= 16u) ? img->tls_align : 16u;
+            if (map_memory && mod->base_addr != 0 && img->tls_filesz > 0) {
+                mod->tls_init_data = (const uint8_t *)(uintptr_t)(mod->base_addr + img->tls_vaddr);
+            }
         }
     }
 
@@ -99,7 +177,7 @@ bool modmgr_register_image(ModuleManager *mgr,
     if (mod->base_addr != 0) {
         for (size_t i = 0; i < img->symbol_count; ++i) {
             const SelfSymbolRef *sym = &img->symbols[i];
-            if (!sym->is_import && sym->value != 0) {
+            if (!sym->is_import) {
                 void *addr = (void *)(uintptr_t)(mod->base_addr + sym->value);
                 (void)nid_registry_register(mgr->registry, name, sym->library,
                                             sym->nid, sym->nid, addr, NID_SYM_PRX);
@@ -159,6 +237,14 @@ const LoadedModule *modmgr_find(const ModuleManager *mgr, const char *name) {
     return NULL;
 }
 
+LoadedModule *modmgr_find_mut(ModuleManager *mgr, const char *name) {
+    if (!mgr || !name) return NULL;
+    for (size_t i = 0; i < mgr->module_count; ++i) {
+        if (strcmp(mgr->modules[i].name, name) == 0) return &mgr->modules[i];
+    }
+    return NULL;
+}
+
 void *modmgr_tls_get_addr(const ModuleManager *mgr, uint64_t module_id, uint64_t offset) {
     if (!mgr || module_id == 0 || module_id >= MLB17_MAX_TLS_SLOTS) return NULL;
     const LoadedModule *mod = NULL;
@@ -170,11 +256,18 @@ void *modmgr_tls_get_addr(const ModuleManager *mgr, uint64_t module_id, uint64_t
     }
     if (!mod || offset >= mod->tls_memsz) return NULL;
     if (!tl_tls_blocks[module_id]) {
-        tl_tls_blocks[module_id] = (uint8_t *)calloc(1, (size_t)mod->tls_memsz);
-        if (!tl_tls_blocks[module_id]) return NULL;
+        uint64_t align = (mod->tls_align >= 16u) ? mod->tls_align : 16u;
+        uint8_t *raw = (uint8_t *)calloc(1, (size_t)(mod->tls_memsz + align));
+        if (!raw) return NULL;
+        uint8_t *aligned = (uint8_t *)(uintptr_t)plat_align_up((uintptr_t)raw, align);
         if (mod->tls_init_data && mod->tls_filesz > 0) {
-            memcpy(tl_tls_blocks[module_id], mod->tls_init_data, (size_t)mod->tls_filesz);
+            size_t copy_sz = (mod->tls_filesz <= mod->tls_memsz)
+                ? (size_t)mod->tls_filesz
+                : (size_t)mod->tls_memsz;
+            memcpy(aligned, mod->tls_init_data, copy_sz);
         }
+        tl_tls_raw[module_id] = raw;
+        tl_tls_blocks[module_id] = aligned;
     }
     return tl_tls_blocks[module_id] + offset;
 }

@@ -112,7 +112,6 @@ static PS4_ABI int32_t k_stop_unload_module(int32_t handle, uint64_t args, const
 }
 
 static PS4_ABI int32_t k_dlsym(int32_t handle, const char *symbol, void **addrp) {
-    (void)handle;
     if (!symbol || !addrp) return ORBIS_KERNEL_ERROR_EINVAL;
     *addrp = NULL;
     if (!g_modmgr || !g_modmgr->registry) return ORBIS_KERNEL_ERROR_ESRCH;
@@ -120,6 +119,21 @@ static PS4_ABI int32_t k_dlsym(int32_t handle, const char *symbol, void **addrp)
     char nid[12];
     nid_from_name(symbol, nid);
     const char *rname = NULL;
+
+    /* Prioritize the requested module handle if valid */
+    if (handle >= 0x10) {
+        size_t idx = (size_t)(handle - 0x10);
+        if (idx < g_modmgr->module_count && g_modmgr->modules[idx].active) {
+            const char *mname = g_modmgr->modules[idx].name;
+            void *p = nid_registry_resolve(g_modmgr->registry, mname, mname, nid, &rname);
+            if (p) { *addrp = p; return ORBIS_OK; }
+            if (strlen(symbol) == 11) {
+                p = nid_registry_resolve(g_modmgr->registry, mname, mname, symbol, &rname);
+                if (p) { *addrp = p; return ORBIS_OK; }
+            }
+        }
+    }
+
     static const char *const mods[] = { "libc", "libSceFios2", "ffmpeg", "libkernel" };
     for (size_t i = 0; i < sizeof(mods) / sizeof(mods[0]); ++i) {
         void *p = nid_registry_resolve(g_modmgr->registry, mods[i], mods[i], nid, &rname);
@@ -150,6 +164,15 @@ static PS4_ABI int32_t k_get_module_list(int32_t *list, size_t num, size_t *actu
     return ORBIS_OK;
 }
 
+static int32_t elf_flags_to_orbis_prot(uint32_t elf_flags, uint32_t seg_type) {
+    if (seg_type == PT_SCE_RELRO) return ORBIS_PROT_CPU_READ;
+    int32_t prot = 0;
+    if (elf_flags & 4u) prot |= ORBIS_PROT_CPU_READ;
+    if (elf_flags & 2u) prot |= ORBIS_PROT_CPU_WRITE;
+    if (elf_flags & 1u) prot |= ORBIS_PROT_CPU_EXEC;
+    return prot;
+}
+
 static PS4_ABI int32_t k_get_module_info(int32_t handle, OrbisKernelModuleInfo *info) {
     if (!info || info->size < sizeof(OrbisKernelModuleInfo)) return ORBIS_KERNEL_ERROR_EINVAL;
     if (!g_modmgr || handle < 0x10) return ORBIS_KERNEL_ERROR_ESRCH;
@@ -162,10 +185,21 @@ static PS4_ABI int32_t k_get_module_info(int32_t handle, OrbisKernelModuleInfo *
     memset(info, 0, sizeof(*info));
     info->size = saved_sz;
     strncpy(info->name, m->name, sizeof(info->name) - 1);
-    info->segment_info[0].address = m->base_addr;
-    info->segment_info[0].size = (uint32_t)m->mapped_size;
-    info->segment_info[0].prot = ORBIS_PROT_CPU_READ | ORBIS_PROT_CPU_EXEC;
-    info->segment_count = 1;
+    if (m->segment_count > 0) {
+        size_t sc = (m->segment_count < 4u) ? m->segment_count : 4u;
+        for (size_t s = 0; s < sc; ++s) {
+            info->segment_info[s].address = m->base_addr + m->segments[s].vaddr;
+            info->segment_info[s].size = (uint32_t)m->segments[s].memsz;
+            info->segment_info[s].prot = elf_flags_to_orbis_prot(m->segments[s].elf_flags,
+                                                                 m->segments[s].type);
+        }
+        info->segment_count = (uint32_t)sc;
+    } else {
+        info->segment_info[0].address = m->base_addr;
+        info->segment_info[0].size = (uint32_t)m->mapped_size;
+        info->segment_info[0].prot = ORBIS_PROT_CPU_READ | ORBIS_PROT_CPU_EXEC;
+        info->segment_count = 1;
+    }
     return ORBIS_OK;
 }
 
@@ -196,6 +230,8 @@ static PS4_ABI int32_t k_get_module_info_for_unwind(uintptr_t addr, int32_t flag
             memset(info, 0, sizeof(*info));
             info->st_size = sz ? sz : sizeof(*info);
             strncpy(info->name, m->name, sizeof(info->name) - 1);
+            info->eh_frame_hdr_addr = m->eh_frame_hdr_addr;
+            info->eh_frame_size = m->eh_frame_hdr_size;
             info->seg0_addr = m->base_addr;
             info->seg0_size = m->mapped_size;
             return ORBIS_OK;

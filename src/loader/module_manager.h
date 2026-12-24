@@ -14,6 +14,15 @@ extern "C" {
 
 #define MLB17_MAX_MODULES    16u
 #define MLB17_MAX_TLS_SLOTS  16u
+#define MLB17_MAX_SEGMENTS   8u
+
+typedef struct LoadedSegment {
+    uint32_t type;
+    uint32_t elf_flags;
+    uint64_t vaddr;
+    uint64_t memsz;
+    uint64_t filesz;
+} LoadedSegment;
 
 typedef struct LoadedModule {
     char name[64];
@@ -21,10 +30,35 @@ typedef struct LoadedModule {
     uint64_t mapped_size;
     uint64_t entry_addr;
     uint32_t sdk_version;
+
+    LoadedSegment segments[MLB17_MAX_SEGMENTS];
+    size_t segment_count;
+
     uint32_t tls_module_id;
     uint64_t tls_filesz;
     uint64_t tls_memsz;
+    uint64_t tls_align;
     const uint8_t *tls_init_data;
+
+    uint64_t proc_param_addr;
+    uint64_t module_param_addr;
+    uint64_t eh_frame_hdr_addr;
+    uint64_t eh_frame_hdr_size;
+
+    bool has_init;
+    uint64_t init_addr;
+    bool has_fini;
+    uint64_t fini_addr;
+    uint64_t preinit_array_addr;
+    uint64_t preinit_array_count;
+    uint64_t init_array_addr;
+    uint64_t init_array_count;
+    uint64_t fini_array_addr;
+    uint64_t fini_array_count;
+    uint64_t pltgot_addr;
+
+    bool relocations_applied;
+    bool relro_protected;
     bool active;
 } LoadedModule;
 
@@ -37,11 +71,15 @@ typedef struct ModuleManager {
 bool modmgr_init(ModuleManager *mgr, NidRegistry *registry);
 void modmgr_destroy(ModuleManager *mgr);
 
-/* Maps PT_LOAD segments of a parsed image into virtual memory (without executing). */
+/* Maps PT_LOAD and PT_SCE_RELRO segments of a parsed image into virtual memory
+ * as RW so relocations can be applied before calling modmgr_protect_module(). */
 bool modmgr_register_image(ModuleManager *mgr,
                            const char *name,
                            const SelfImage *img,
                            bool map_memory);
+
+/* Applies final page protections (RX/R/RW) to all mapped segments of `mod`. */
+bool modmgr_protect_module(LoadedModule *mod, bool protect_relro);
 
 /* Resolves all imported symbols of `img` against `mgr->registry`.
  * Never fabricates blind stubs; reports exact resolved/unresolved counts. */
@@ -53,7 +91,9 @@ void modmgr_check_imports(ModuleManager *mgr,
                           bool log_missing);
 
 const LoadedModule *modmgr_find(const ModuleManager *mgr, const char *name);
+LoadedModule *modmgr_find_mut(ModuleManager *mgr, const char *name);
 void *modmgr_tls_get_addr(const ModuleManager *mgr, uint64_t module_id, uint64_t offset);
+void modmgr_tls_reset_current_thread(void);
 
 #ifdef __cplusplus
 }

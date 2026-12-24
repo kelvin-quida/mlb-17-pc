@@ -105,16 +105,31 @@ static void parse_dynamic_table(SelfImage *out,
                                 const uint8_t *dld, size_t dld_sz) {
     uint64_t strtab_off = 0, strtab_sz = 0;
     uint64_t symtab_off = 0, symtab_sz = 0;
+    uint64_t rela_off = 0, rela_sz = 0;
+    uint64_t jmprel_off = 0, jmprel_sz = 0;
 
     for (size_t o = 0; o + 16 <= dyn_sz; o += 16) {
         uint64_t tag = rd64(dyn + o);
         uint64_t val = rd64(dyn + o + 8);
         if (tag == DT_NULL) break;
         switch (tag) {
-        case DT_SCE_STRTAB:   strtab_off = val; break;
-        case DT_SCE_STRSZ:    strtab_sz = val; break;
-        case DT_SCE_SYMTAB:   symtab_off = val; break;
-        case DT_SCE_SYMTABSZ: symtab_sz = val; break;
+        case DT_INIT:            out->has_init = true; out->init_vaddr = val; break;
+        case DT_FINI:            out->has_fini = true; out->fini_vaddr = val; break;
+        case DT_PREINIT_ARRAY:   out->preinit_array_vaddr = val; break;
+        case DT_PREINIT_ARRAYSZ: out->preinit_array_size = val; break;
+        case DT_INIT_ARRAY:      out->init_array_vaddr = val; break;
+        case DT_INIT_ARRAYSZ:    out->init_array_size = val; break;
+        case DT_FINI_ARRAY:      out->fini_array_vaddr = val; break;
+        case DT_FINI_ARRAYSZ:    out->fini_array_size = val; break;
+        case DT_SCE_PLTGOT:      out->pltgot_vaddr = val; break;
+        case DT_SCE_RELA:        rela_off = val; break;
+        case DT_SCE_RELASZ:      rela_sz = val; break;
+        case DT_SCE_JMPREL:      jmprel_off = val; break;
+        case DT_SCE_PLTRELSZ:    jmprel_sz = val; break;
+        case DT_SCE_STRTAB:      strtab_off = val; break;
+        case DT_SCE_STRSZ:       strtab_sz = val; break;
+        case DT_SCE_SYMTAB:      symtab_off = val; break;
+        case DT_SCE_SYMTABSZ:    symtab_sz = val; break;
         default: break;
         }
     }
@@ -144,48 +159,99 @@ static void parse_dynamic_table(SelfImage *out,
         }
     }
 
-    if (symtab_off >= dld_sz || symtab_sz == 0 || symtab_off + symtab_sz > dld_sz) {
-        return;
+    if (symtab_off < dld_sz && symtab_sz > 0 && symtab_off + symtab_sz <= dld_sz) {
+        size_t max_syms = (size_t)(symtab_sz / 24u);
+        out->raw_symbols = (SelfRawSym *)calloc(max_syms, sizeof(SelfRawSym));
+        out->symbols = (SelfSymbolRef *)calloc(max_syms, sizeof(SelfSymbolRef));
+        if (out->raw_symbols) {
+            out->raw_symbol_count = max_syms;
+        }
+
+        size_t sym_out = 0;
+        for (size_t idx = 0; idx < max_syms; ++idx) {
+            const uint8_t *s = dld + symtab_off + idx * 24u;
+            uint32_t st_name = rd32(s + 0);
+            uint8_t st_info = s[4];
+            uint16_t st_shndx = rd16(s + 6);
+            uint64_t st_value = rd64(s + 8);
+            uint64_t st_size = rd64(s + 16);
+
+            SelfRawSym *raw = out->raw_symbols ? &out->raw_symbols[idx] : NULL;
+            if (raw) {
+                raw->info = st_info;
+                raw->shndx = st_shndx;
+                raw->value = st_value;
+                raw->size = st_size;
+                raw->has_nid = false;
+            }
+
+            if (st_name == 0 || st_name >= strtab_sz) continue;
+
+            const char *sname = strtab + st_name;
+            char nid[16], ltok[16], mtok[16];
+            if (!nid_split_symbol(sname, nid, ltok, mtok)) continue;
+
+            uint16_t lid = 0, mid = 0;
+            if (!nid_decode_b64_id(ltok, &lid) || !nid_decode_b64_id(mtok, &mid)) continue;
+
+            const char *mod_name = (st_shndx == 0)
+                ? lookup_id_name(out->needed_modules, out->needed_module_count, mid)
+                : lookup_id_name(out->export_libs, out->export_lib_count, lid);
+            const char *lib_name = (st_shndx == 0)
+                ? lookup_id_name(out->import_libs, out->import_lib_count, lid)
+                : lookup_id_name(out->export_libs, out->export_lib_count, lid);
+
+            if (raw) {
+                raw->has_nid = true;
+                strncpy(raw->nid, nid, sizeof(raw->nid) - 1);
+                strncpy(raw->module, mod_name, sizeof(raw->module) - 1);
+                strncpy(raw->library, lib_name, sizeof(raw->library) - 1);
+            }
+
+            if (out->symbols) {
+                SelfSymbolRef *dst = &out->symbols[sym_out++];
+                strncpy(dst->nid, nid, sizeof(dst->nid) - 1);
+                dst->info = st_info;
+                dst->value = st_value;
+                dst->is_import = (st_shndx == 0);
+                strncpy(dst->module, mod_name, sizeof(dst->module) - 1);
+                strncpy(dst->library, lib_name, sizeof(dst->library) - 1);
+            }
+        }
+        out->symbol_count = sym_out;
     }
 
-    size_t max_syms = (size_t)(symtab_sz / 24u);
-    out->symbols = (SelfSymbolRef *)calloc(max_syms, sizeof(SelfSymbolRef));
-    if (!out->symbols) return;
-
-    size_t sym_out = 0;
-    for (size_t o = 0; o + 24 <= symtab_sz; o += 24) {
-        const uint8_t *s = dld + symtab_off + o;
-        uint32_t st_name = rd32(s + 0);
-        uint8_t st_info = s[4];
-        uint16_t st_shndx = rd16(s + 6);
-        uint64_t st_value = rd64(s + 8);
-        if (st_name == 0 || st_name >= strtab_sz) continue;
-
-        const char *sname = strtab + st_name;
-        char nid[16], ltok[16], mtok[16];
-        if (!nid_split_symbol(sname, nid, ltok, mtok)) continue;
-
-        uint16_t lid = 0, mid = 0;
-        if (!nid_decode_b64_id(ltok, &lid) || !nid_decode_b64_id(mtok, &mid)) continue;
-
-        SelfSymbolRef *dst = &out->symbols[sym_out++];
-        strncpy(dst->nid, nid, sizeof(dst->nid) - 1);
-        dst->info = st_info;
-        dst->value = st_value;
-        dst->is_import = (st_shndx == 0);
-        if (dst->is_import) {
-            strncpy(dst->module, lookup_id_name(out->needed_modules, out->needed_module_count, mid),
-                    sizeof(dst->module) - 1);
-            strncpy(dst->library, lookup_id_name(out->import_libs, out->import_lib_count, lid),
-                    sizeof(dst->library) - 1);
-        } else {
-            strncpy(dst->module, lookup_id_name(out->export_libs, out->export_lib_count, lid),
-                    sizeof(dst->module) - 1);
-            strncpy(dst->library, lookup_id_name(out->export_libs, out->export_lib_count, lid),
-                    sizeof(dst->library) - 1);
+    if (rela_sz > 0 && rela_off < dld_sz && rela_sz <= dld_sz - rela_off) {
+        size_t count = (size_t)(rela_sz / 24u);
+        out->rela_entries = (SelfReloc *)calloc(count, sizeof(SelfReloc));
+        if (out->rela_entries) {
+            out->rela_count = count;
+            for (size_t i = 0; i < count; ++i) {
+                const uint8_t *r = dld + rela_off + i * 24u;
+                uint64_t r_info = rd64(r + 8);
+                out->rela_entries[i].offset    = rd64(r + 0);
+                out->rela_entries[i].type      = (uint32_t)(r_info & 0xFFFFFFFFULL);
+                out->rela_entries[i].sym_index = (uint32_t)(r_info >> 32);
+                out->rela_entries[i].addend    = (int64_t)rd64(r + 16);
+            }
         }
     }
-    out->symbol_count = sym_out;
+
+    if (jmprel_sz > 0 && jmprel_off < dld_sz && jmprel_sz <= dld_sz - jmprel_off) {
+        size_t count = (size_t)(jmprel_sz / 24u);
+        out->jmprel_entries = (SelfReloc *)calloc(count, sizeof(SelfReloc));
+        if (out->jmprel_entries) {
+            out->jmprel_count = count;
+            for (size_t i = 0; i < count; ++i) {
+                const uint8_t *r = dld + jmprel_off + i * 24u;
+                uint64_t r_info = rd64(r + 8);
+                out->jmprel_entries[i].offset    = rd64(r + 0);
+                out->jmprel_entries[i].type      = (uint32_t)(r_info & 0xFFFFFFFFULL);
+                out->jmprel_entries[i].sym_index = (uint32_t)(r_info >> 32);
+                out->jmprel_entries[i].addend    = (int64_t)rd64(r + 16);
+            }
+        }
+    }
 }
 
 LoaderError self_parse_memory(const uint8_t *data, size_t size, SelfImage *out) {
@@ -286,7 +352,7 @@ LoaderError self_parse_memory(const uint8_t *data, size_t size, SelfImage *out) 
         seg->data = resolve_segment_bytes(out->is_self, data, size,
                                           metas, meta_count, i,
                                           seg->offset, seg->filesz, &serr);
-        if (serr != LOADER_OK && seg->type == PT_LOAD) {
+        if (serr != LOADER_OK && (seg->type == PT_LOAD || seg->type == PT_SCE_RELRO)) {
             free(metas);
             self_image_destroy(out);
             return serr;
@@ -294,9 +360,16 @@ LoaderError self_parse_memory(const uint8_t *data, size_t size, SelfImage *out) 
 
         if (seg->type == PT_DYNAMIC) dyn_idx = (int)i;
         else if (seg->type == PT_SCE_DYNLIBDATA) dld_idx = (int)i;
-        else if (seg->type == PT_SCE_PROC_PARAM) proc_idx = (int)i;
-        else if (seg->type == PT_SCE_MODULE_PARAM) mod_idx = (int)i;
-        else if (seg->type == PT_TLS) {
+        else if (seg->type == PT_SCE_PROC_PARAM) {
+            proc_idx = (int)i;
+            out->proc_param_vaddr = seg->vaddr;
+        } else if (seg->type == PT_SCE_MODULE_PARAM) {
+            mod_idx = (int)i;
+            out->module_param_vaddr = seg->vaddr;
+        } else if (seg->type == PT_GNU_EH_FRAME) {
+            out->eh_frame_hdr_vaddr = seg->vaddr;
+            out->eh_frame_hdr_size = seg->memsz ? seg->memsz : seg->filesz;
+        } else if (seg->type == PT_TLS) {
             out->tls_vaddr = seg->vaddr;
             out->tls_filesz = seg->filesz;
             out->tls_memsz = seg->memsz;
@@ -312,7 +385,8 @@ LoaderError self_parse_memory(const uint8_t *data, size_t size, SelfImage *out) 
         uint64_t pv = out->segments[param_idx].vaddr;
         for (size_t i = 0; i < out->segment_count; ++i) {
             const SelfSegment *ls = &out->segments[i];
-            if (ls->type == PT_LOAD && ls->data && pv >= ls->vaddr && pv + 20 <= ls->vaddr + ls->filesz) {
+            if ((ls->type == PT_LOAD || ls->type == PT_SCE_RELRO) && ls->data &&
+                pv >= ls->vaddr && pv + 20 <= ls->vaddr + ls->filesz) {
                 const uint8_t *pp = ls->data + (pv - ls->vaddr);
                 out->sdk_version = rd32(pp + 16);
                 break;
@@ -391,6 +465,9 @@ void self_image_destroy(SelfImage *img) {
     free(img->import_libs);
     free(img->export_libs);
     free(img->symbols);
+    free(img->raw_symbols);
+    free(img->rela_entries);
+    free(img->jmprel_entries);
     free(img->backing_buffer);
     memset(img, 0, sizeof(*img));
 }
