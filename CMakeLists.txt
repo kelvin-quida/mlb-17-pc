@@ -192,6 +192,15 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/hle/vmem.c")
     target_link_libraries(mlb17_hle PUBLIC mlb17_core mlb17_loader mlb17_pm4)
 endif()
 
+# Host SDL3 audio output backend (kept separate so mlb17_hle stays SDL3-free)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/audio/sdl_audio.c" AND TARGET mlb17_hle)
+    add_library(mlb17_audio STATIC
+        src/audio/sdl_audio.c
+    )
+    target_include_directories(mlb17_audio PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(mlb17_audio PUBLIC mlb17_hle mlb17_core SDL3::SDL3)
+endif()
+
 # GPU foundation library (Step 5+)
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/vk_context.c")
     add_library(mlb17_gpu STATIC
@@ -220,7 +229,7 @@ endif()
 # Instrumented boot bring-up runner (Phase 3.2+)
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/mlb17_run.c" AND TARGET mlb17_runtime)
     add_executable(mlb17-run tools/mlb17_run.c)
-    target_link_libraries(mlb17-run PRIVATE mlb17_runtime mlb17_gpu mlb17_hle mlb17_cpu mlb17_loader mlb17_core)
+    target_link_libraries(mlb17-run PRIVATE mlb17_runtime mlb17_gpu mlb17_audio mlb17_hle mlb17_cpu mlb17_loader mlb17_core)
     if(WIN32)
         target_link_options(mlb17-run PRIVATE "SHELL:-Xlinker /STACK:4194304,4194304")
     endif()

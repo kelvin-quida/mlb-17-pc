@@ -1,7 +1,9 @@
+#include "audio/sdl_audio.h"
 #include "core/log.h"
 #include "core/platform.h"
 #include "gpu/video_core.h"
 #include "gpu/vk_context.h"
+#include "hle/audio.h"
 #include "hle/pad_input.h"
 #include "runtime/runtime.h"
 
@@ -74,6 +76,13 @@ static void print_gpu_stats(FILE *fp, const RuntimeContext *rt, const VideoCore 
                 (unsigned long long)vcs.vk_presents_from_rt,
                 (unsigned long long)vcs.vk_presents_fallback);
     }
+    HleAudioStats aus;
+    hle_audio_get_stats(&aus);
+    fprintf(fp, "AudioOut   : out=%llu outs=%llu frames=%llu nonzero=%llu\n",
+            (unsigned long long)aus.output_calls,
+            (unsigned long long)aus.outputs_calls,
+            (unsigned long long)aus.frames_submitted,
+            (unsigned long long)aus.nonzero_buffers);
     fflush(fp);
 }
 
@@ -228,6 +237,8 @@ int main(int argc, char **argv) {
     VkContext vk;
     memset(&vk, 0, sizeof(vk));
     VideoCore *vc = NULL;
+    SdlAudioBackend sdl_audio;
+    memset(&sdl_audio, 0, sizeof(sdl_audio));
     if (use_gpu) {
         if (!vk_ctx_init(&vk, !use_window, "MLB The Show 17 (compat)", 1280, 720)) {
             fprintf(stderr, "vk_ctx_init failed\n");
@@ -240,10 +251,19 @@ int main(int argc, char **argv) {
             return 1;
         }
     }
+    if (use_window) {
+        if (sdl_audio_init(&sdl_audio)) {
+            HleAudioBackend audio_be;
+            sdl_audio_fill_hle_backend(&sdl_audio, &audio_be);
+            hle_audio_set_backend(&audio_be);
+        }
+    }
 
     RuntimeContext rt;
     if (!runtime_init(&rt, &cfg)) {
         fprintf(stderr, "runtime_init failed\n");
+        hle_audio_set_backend(NULL);
+        sdl_audio_destroy(&sdl_audio);
         if (vc) vc_destroy(vc);
         if (use_gpu) vk_ctx_destroy(&vk);
         return 1;
@@ -292,6 +312,8 @@ int main(int argc, char **argv) {
     if (!runtime_prepare_modules(&rt)) {
         fprintf(stderr, "runtime_prepare_modules failed\n");
         runtime_destroy(&rt);
+        hle_audio_set_backend(NULL);
+        sdl_audio_destroy(&sdl_audio);
         if (vc) vc_destroy(vc);
         if (use_gpu) vk_ctx_destroy(&vk);
         return 1;
@@ -321,6 +343,8 @@ int main(int argc, char **argv) {
         if (!plat_thread_create(&guest_thread, guest_main_thread_fn, &ga)) {
             fprintf(stderr, "Failed to create guest_main thread\n");
             runtime_destroy(&rt);
+            hle_audio_set_backend(NULL);
+            sdl_audio_destroy(&sdl_audio);
             if (vc) vc_destroy(vc);
             vk_ctx_destroy(&vk);
             return 1;
@@ -377,6 +401,8 @@ int main(int argc, char **argv) {
            (unsigned long long)rt.video_out.ports[0].flip_count);
 
     runtime_destroy(&rt);
+    hle_audio_set_backend(NULL);
+    sdl_audio_destroy(&sdl_audio);
     if (vc) vc_destroy(vc);
     if (use_gpu) vk_ctx_destroy(&vk);
     return (rc == 0) ? 0 : 1;
