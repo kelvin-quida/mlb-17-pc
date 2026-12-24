@@ -1,0 +1,64 @@
+#ifndef MLB17_VK_CONTEXT_H
+#define MLB17_VK_CONTEXT_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <vulkan/vulkan.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct VkCaps {
+    char device_name[256];
+    uint32_t vendor_id;
+    uint32_t device_id;
+    uint32_t api_version;
+    uint32_t subgroup_size;
+    float timestamp_period_ns;
+    uint64_t vram_bytes;
+    bool has_dynamic_rendering;
+    bool has_extended_dynamic_state;
+    bool has_external_memory_host;
+    bool has_buffer_device_address;
+    bool has_push_descriptor;
+    bool has_amd_buffer_marker;
+    bool has_nv_checkpoints;
+} VkCaps;
+
+typedef struct VkContext {
+    VkInstance instance;
+    VkPhysicalDevice phys_device;
+    VkDevice device;
+    VkQueue compute_queue;
+    uint32_t compute_family;
+    VkCommandPool cmd_pool;
+    VkQueryPool query_pool;
+    VkPipelineCache pipeline_cache;
+    VkCaps caps;
+    void *sdl_window;
+    bool sdl_initialized;
+    bool headless;
+    bool initialized;
+} VkContext;
+
+bool vk_ctx_init(VkContext *ctx, bool headless, const char *window_title, int width, int height);
+void vk_ctx_destroy(VkContext *ctx);
+void vk_ctx_check_result(VkResult res, const char *op);
+
+/* Executes a SPIR-V compute shader over a uint32 storage buffer (set=0, binding=0).
+ * Measures GPU execution time via timestamp queries and tracks pipeline cache hit/miss. */
+bool vk_ctx_run_compute_u32_buffer(VkContext *ctx,
+                                   const uint32_t *spv_words,
+                                   size_t spv_word_count,
+                                   uint32_t *data,
+                                   size_t elem_count,
+                                   uint32_t workgroup_count_x,
+                                   double *out_gpu_ms);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* MLB17_VK_CONTEXT_H */

@@ -19,9 +19,10 @@ static void lock_vm(VmemManager *vm) {
         PROF_ADD_MUTEX(false, 0);
         return;
     }
-    uint64_t t0 = plat_time_ns();
+    uint64_t t0 = PROF_TIME_NOW();
+    (void)t0;
     plat_mutex_lock(&vm->lock);
-    PROF_ADD_MUTEX(true, plat_time_ns() - t0);
+    PROF_ADD_MUTEX(true, PROF_TIME_NOW() - t0);
 }
 
 static void unlock_vm(VmemManager *vm) {

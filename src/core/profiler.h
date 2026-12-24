@@ -122,6 +122,7 @@ void prof_dump_report(FILE *fp);
 
 /* Diagnostic macros: compile to no-ops in low-overhead production builds */
 #if defined(MLB17_ENABLE_DIAGNOSTICS) && (MLB17_ENABLE_DIAGNOSTICS == 1)
+#  define PROF_TIME_NOW()                 plat_time_ns()
 #  define PROF_ADD_PM4(pkts, ns)          prof_add_pm4((pkts), (ns))
 #  define PROF_ADD_DRAW(n)                prof_add_draw_calls((n))
 #  define PROF_ADD_DISPATCH(n)            prof_add_compute_dispatches((n))
@@ -143,6 +144,7 @@ void prof_dump_report(FILE *fp);
 #  define PROF_BREADCRUMB(st, op, sh, addr, tag) \
        prof_gpu_breadcrumb_push((st), (op), (sh), (addr), (tag))
 #else
+#  define PROF_TIME_NOW()                 ((uint64_t)0)
 #  define PROF_ADD_PM4(pkts, ns)          ((void)0)
 #  define PROF_ADD_DRAW(n)                ((void)0)
 #  define PROF_ADD_DISPATCH(n)            ((void)0)

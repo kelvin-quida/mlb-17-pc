@@ -40,9 +40,10 @@ int32_t hle_mutex_lock(HleMutex *m) {
     if (plat_mutex_trylock(&m->inner)) {
         PROF_ADD_MUTEX(false, 0);
     } else {
-        uint64_t t0 = plat_time_ns();
+        uint64_t t0 = PROF_TIME_NOW();
+        (void)t0;
         plat_mutex_lock(&m->inner);
-        PROF_ADD_MUTEX(true, plat_time_ns() - t0);
+        PROF_ADD_MUTEX(true, PROF_TIME_NOW() - t0);
     }
     m->owner_tid = tid;
     m->recursion = 1;
