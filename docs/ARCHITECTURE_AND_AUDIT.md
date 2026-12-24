@@ -410,4 +410,28 @@ Controlled via CMake option `MLB17_ENABLE_DIAGNOSTICS` (`ON` in `windows-diag`, 
   - Exit code `0`, `flips=988`, `draws=3168`, `resolves=988`, `flushes=988`, `skipped=0`, `sh_ok=5`, `sh_fb=0`, `ind_tex=1506`, `unhandled=0`.
   - Visually verified **`phase46_post_fmv_800.png` (`1280×720`)**: full-brightness, razor-sharp **San Diego Studio ™** 3D logo (`nonblack=140603`, **`24,618` unique colors**, **`maxRGB=(255, 255, 255)`**), confirming exact YUV→RGB + gamma 2.2 + `B8G8R8A8_SRGB` output fidelity. The studio splash remains active through flip 800 (unskippable at flips 350/600); advancing past the full FMV into the title screen / Frontend menu is the next target (Phase 4.7).
 
+---
+
+## 14. Phase 4.7 — User Service Login Event, Coherent Wall-Clock Timing, AudioOut Pacing & Post-FMV Bring-Up **[VERIFIED]**
+
+### Root Causes Diagnosed & Fixed
+
+| Symptom | Verified Root Cause | Fix |
+|---|---|---|
+| `--auto-press-flip` never skipped `MLB_INTRO.BIK` | In `eboot.bin`, `0xf1f236` polls `sceUserServiceGetEvent` (`yH17Q6NWtVg`), and the listener (`0xf1fa0e`) calls `scePadOpen` (`xk0AcarP3V4`) only after receiving `SCE_USER_SERVICE_EVENT_TYPE_LOGIN`. Previously `us_get_event` always returned `ORBIS_USER_SERVICE_ERROR_NO_EVENT (0x80960007)`, so `scePadOpen`/`scePadRead` were never called and the skip check (`0x10a9a52`: `test ax, 0x4008`) never fired | Added atomic one-shot `g_us_login_sent` flag in `src/hle/sys_services.c` (reset in `us_init`), returning `OrbisUserServiceEvent { event_type = 0, user_id = 0x10000001 }` once on the first `us_get_event` call and `0x80960007` thereafter (returning `ORBIS_KERNEL_ERROR_EINVAL` if `ev == NULL`). Added regression test in `tests/test_hle_sys_pad_img.c` |
+| `MLB_INTRO.BIK` stalled near the San Diego Studio logo | `RADTimerRead @ 0xc58d0` calls `sceKernelGettimeofday` (`ejekcaNQNq0`). Previously `k_gettimeofday` and `k_clock_gettime(CLOCK_REALTIME)` stitched `time(NULL)` with `plat_time_ns() % 1e9`, whose sub-second boundaries were out of phase — causing ~1000 ms backward jumps once per second and stalling `BinkWait` (`0xa3e70`) | Added `host_realtime_ns()` using a single coherent wall-clock sample (`GetSystemTimePreciseAsFileTime` minus `116444736000000000ULL` × 100 on Windows; `clock_gettime(CLOCK_REALTIME)` on POSIX) in `src/hle/libkernel_ext.c` and used it in both `k_clock_gettime(0\|13)` and `k_gettimeofday`. Added 500-iteration monotonicity test in `tests/test_hle_kernel_libc.c` |
+| Unpaced Bink audio thread (`0x9e339` / `0x9e394`) | `ao_output` returned immediately, causing Bink's audio pump to spin at 100% CPU | When `ptr != NULL && freq > 0`, `ao_output` in `src/hle/audio.c` now sleeps `min((len * 1e9) / freq, 50 ms)` via `plat_sleep_ns` while keeping `ptr == NULL` drain calls instantaneous |
+
+### Verified Tests & Live Metrics
+
+- **Build & CTest**: `windows-diag` **16/16 (100%)** and `windows-prod` **16/16 (100%)**, 0 warnings.
+- **Real-time FMV playback (no `--auto-press-flip`, visually inspected)**:
+  - **Flip 450 (`16 s`, `phase47_fmv_realtime.png`)**: Full-brightness **San Diego Studio ™** 3D logo (`nonblack=152364`, `unique=25935`, `maxRGB=(255, 255, 255)`, `flips=772`, `draws=2613`, `skipped=0`, `sh_ok=5`, `sh_fb=0`, `unhandled=0`).
+  - **Flip 900 (`25 s`, `phase47_fmv_900.png`)**: Smoothly advances past the SDS logo into the actual **MLB The Show 17** Bink cinematic (jersey `#17` facing the stadium scoreboard `THE SHOW 17` / `4 5 6 7 8 9 R H E`; `nonblack=427831`, **`unique=48305`**, `maxRGB=(232, 229, 217)`, `flips=1204`, `draws=3882`, `dispatches=909`, `ind_tex=1802`, `skipped=0`, `sh_ok=5`, `sh_fb=0`, `unhandled=0`, `unknown=0`).
+- **FMV skip & post-FMV screens (`--auto-press-flip 350`, visually inspected)**:
+  - **Flip 450 (`20 s`, `phase47_frontend.png`)**: Clean **Legal / Trademarks Splash Screen** with blurred stadium backdrop and all 7 crisp full-color BC-compressed licensed logos (`MLB`, `MLB.com`, `Minor League Baseball`, `National Baseball Hall of Fame`, `Cooperstown Collection`, `MLB Players Choice`, `Major League Baseball Players Alumni`; `nonblack=921585`, `unique=13552`, `maxRGB=(255, 255, 255)`, `flips=1081`, `draws=1974`, `tex=159`, `bc=152`, `ind_tex=152`, `skipped=0`, `sh_ok=5`, `sh_fb=0`, `unhandled=0`, `unknown=0`, `VFS preads=1.32 GB`).
+  - **Flip 1000 (`25 s`, `phase47_post_legal.png`)**: Clean **Auto-Save / Loading Splash Screen** featuring **Anthony Rizzo #44** (Chicago Cubs), skyline double-exposure, signature, crisp logo, auto-save text, and baseball loading spinner (`nonblack=908138`, **`unique=129200`**, `maxRGB=(255, 255, 255)`, `flips=1337`, `draws=2202`, `dispatches=104`, `tex=159`, `bc=152`, `ind_tex=182`, `skipped=0`, `sh_ok=5`, `sh_fb=0`, `unhandled=0`, `unknown=0`, `VFS preads=1.83 GB`).
+  - **UI Engine entry confirmed in log**: Immediately after flip 1000, the game entered the live Frontend UI engine screens: `[Miscellaneous\Topbar->Topbar (0)]`, `[Miscellaneous\Background->Background (0)]`, and `[Online\OnLine_icons and Ticker->Online Icons (0)]`.
+
+
 
