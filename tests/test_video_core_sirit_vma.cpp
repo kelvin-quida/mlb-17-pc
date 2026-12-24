@@ -344,16 +344,17 @@ static void test_pm4_to_videocore_three_pass_cb_resolve_and_bc1(VideoCore *vc) {
     };
     TEST_CHECK(pm4_process_stream(&pm4, pass3, sizeof(pass3) / sizeof(pass3[0])) == PM4_OK);
 
+    std::vector<uint8_t> rgba(64u * 64u * 4u);
+    uint32_t rw = 0, rh = 0;
+    TEST_CHECK(vc_readback_render_target_rgba8(vc, rt_disp, rgba.data(), rgba.size(), &rw, &rh));
+
     VideoCoreStats after{};
     vc_get_stats(vc, &after);
     TEST_CHECK(after.cb_resolves - before.cb_resolves == 1u);
     TEST_CHECK(after.bc_textures_uploaded - before.bc_textures_uploaded == 1u);
     TEST_CHECK(after.rt_texture_reuses - before.rt_texture_reuses == 1u);
     TEST_CHECK(after.shader_cache_hits - before.shader_cache_hits >= 1u);
-
-    std::vector<uint8_t> rgba(64u * 64u * 4u);
-    uint32_t rw = 0, rh = 0;
-    TEST_CHECK(vc_readback_render_target_rgba8(vc, rt_disp, rgba.data(), rgba.size(), &rw, &rh));
+    TEST_CHECK(after.frame_flushes - before.frame_flushes == 1u);
     uint64_t nonblack = 0;
     for (size_t i = 0; i < 64u * 64u; ++i) {
         if (rgba[i * 4 + 0] || rgba[i * 4 + 1] || rgba[i * 4 + 2]) nonblack++;

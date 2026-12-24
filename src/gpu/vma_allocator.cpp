@@ -150,6 +150,13 @@ bool mlb_vma_upload_buffer(MlbVmaAllocator *alloc, MlbVmaBuffer *buf,
     return true;
 }
 
+void mlb_vma_flush_buffer(MlbVmaAllocator *alloc, MlbVmaBuffer *buf,
+                          VkDeviceSize offset, VkDeviceSize size) {
+    if (!alloc || !buf || buf->buffer == VK_NULL_HANDLE || size == 0) return;
+    auto vma_alloc = static_cast<VmaAllocation>(buf->allocation);
+    vmaFlushAllocation(alloc->handle, vma_alloc, offset, size);
+}
+
 bool mlb_vma_readback_buffer(MlbVmaAllocator *alloc, MlbVmaBuffer *buf,
                              void *dst, size_t byte_size) {
     if (!alloc || !buf || !dst || byte_size > buf->size) return false;

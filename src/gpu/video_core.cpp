@@ -117,8 +117,81 @@ struct VideoCore {
     std::unordered_map<uint64_t, CachedTexture> textures;
     uint64_t last_rt_addr = 0;
 
+    /* Per-frame batched command recording & persistent ring upload buffer (Phase 4.6) */
+    static constexpr uint32_t kFrameMaxDescSets = 512u;
+    static constexpr VkDeviceSize kFrameUploadBytes = 16ULL * 1024ULL * 1024ULL;
+    VkCommandBuffer frame_cmd = VK_NULL_HANDLE;
+    VkDescriptorPool frame_dpool = VK_NULL_HANDLE;
+    VkFence frame_fence = VK_NULL_HANDLE;
+    MlbVmaBuffer frame_upload_buf{};
+    VkDeviceSize frame_upload_off = 0;
+    uint32_t frame_sets_used = 0;
+    bool frame_recording = false;
+
     VideoCoreStats stats{};
 };
+
+static bool ensure_frame_cmd_locked(VideoCore *vc) {
+    if (vc->frame_recording) return true;
+    if (vc->frame_cmd == VK_NULL_HANDLE) return false;
+    if (vkResetCommandBuffer(vc->frame_cmd, 0) != VK_SUCCESS) return false;
+    VkCommandBufferBeginInfo bi{};
+    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    if (vkBeginCommandBuffer(vc->frame_cmd, &bi) != VK_SUCCESS) return false;
+    vc->frame_recording = true;
+    return true;
+}
+
+static void flush_frame_locked(VideoCore *vc) {
+    if (!vc || !vc->frame_recording) return;
+    VkDevice dev = vc->vk->device;
+    if (vc->frame_upload_off > 0u) {
+        mlb_vma_flush_buffer(vc->vma, &vc->frame_upload_buf, 0u, vc->frame_upload_off);
+    }
+    if (vkEndCommandBuffer(vc->frame_cmd) == VK_SUCCESS) {
+        if (vc->vk->queue_lock_init) plat_mutex_lock(&vc->vk->queue_lock);
+        (void)vkResetFences(dev, 1, &vc->frame_fence);
+        VkSubmitInfo si{};
+        si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &vc->frame_cmd;
+        VkResult r = vkQueueSubmit(vc->vk->compute_queue, 1, &si, vc->frame_fence);
+        if (r == VK_SUCCESS) {
+            (void)vkWaitForFences(dev, 1, &vc->frame_fence, VK_TRUE, UINT64_MAX);
+        } else {
+            vk_ctx_check_result(r, "vc:vkQueueSubmit(frame_flush)");
+        }
+        if (vc->vk->queue_lock_init) plat_mutex_unlock(&vc->vk->queue_lock);
+    }
+    if (vc->frame_dpool != VK_NULL_HANDLE) {
+        (void)vkResetDescriptorPool(dev, vc->frame_dpool, 0);
+    }
+    vc->frame_sets_used = 0u;
+    vc->frame_upload_off = 0u;
+    vc->frame_recording = false;
+    vc->stats.frame_flushes++;
+}
+
+static bool alloc_frame_upload_locked(VideoCore *vc,
+                                      size_t byte_sz,
+                                      bool allow_flush,
+                                      VkDeviceSize *out_off,
+                                      uint8_t **out_ptr,
+                                      size_t *out_padded) {
+    if (!vc || !vc->frame_upload_buf.mapped || byte_sz == 0u) return false;
+    size_t alloc_sz = std::max<size_t>(256u, (byte_sz + 255u) & ~size_t(255u));
+    if (alloc_sz > vc->frame_upload_buf.size) return false;
+    if (vc->frame_upload_off + alloc_sz > vc->frame_upload_buf.size) {
+        if (!allow_flush) return false;
+        flush_frame_locked(vc);
+    }
+    *out_off = vc->frame_upload_off;
+    *out_ptr = static_cast<uint8_t *>(vc->frame_upload_buf.mapped) + vc->frame_upload_off;
+    if (out_padded) *out_padded = alloc_sz;
+    vc->frame_upload_off += alloc_sz;
+    return true;
+}
 
 static bool init_graphics_shared_resources(VideoCore *vc) {
     VkDevice dev = vc->vk->device;
@@ -238,6 +311,45 @@ static bool init_graphics_shared_resources(VideoCore *vc) {
     }
     if (vc->vk->queue_lock_init) plat_mutex_unlock(&vc->vk->queue_lock);
 
+    /* Allocate per-frame batched command buffer, fence, descriptor pool, and 16 MiB ring buffer. */
+    VkCommandBufferAllocateInfo fcbai{};
+    fcbai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    fcbai.commandPool = vc->vk->cmd_pool;
+    fcbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    fcbai.commandBufferCount = 1;
+    if (vkAllocateCommandBuffers(dev, &fcbai, &vc->frame_cmd) != VK_SUCCESS) {
+        return false;
+    }
+
+    VkFenceCreateInfo fci{};
+    fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+    fci.flags = VK_FENCE_CREATE_SIGNALED_BIT;
+    if (vkCreateFence(dev, &fci, nullptr, &vc->frame_fence) != VK_SUCCESS) {
+        return false;
+    }
+
+    VkDescriptorPoolSize fpools[2] = {
+        { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VideoCore::kFrameMaxDescSets * GCN_MAX_SSBO_BINDINGS },
+        { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VideoCore::kFrameMaxDescSets * GCN_MAX_TEX_BINDINGS }
+    };
+    VkDescriptorPoolCreateInfo fdpci{};
+    fdpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    fdpci.maxSets = VideoCore::kFrameMaxDescSets;
+    fdpci.poolSizeCount = 2;
+    fdpci.pPoolSizes = fpools;
+    if (vkCreateDescriptorPool(dev, &fdpci, nullptr, &vc->frame_dpool) != VK_SUCCESS) {
+        return false;
+    }
+
+    if (!mlb_vma_create_buffer(vc->vma, VideoCore::kFrameUploadBytes,
+                               VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                                   VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
+                                   VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                               VMA_BUF_HOST_VISIBLE_SEQ_WRITE,
+                               &vc->frame_upload_buf)) {
+        return false;
+    }
+
     vc->gfx_ready = true;
     return true;
 }
@@ -261,8 +373,17 @@ void vc_destroy(VideoCore *vc) {
         pm4_set_callbacks(vc->attached_pm4, nullptr);
         vc->attached_pm4 = nullptr;
     }
+    {
+        std::lock_guard<std::mutex> lk(vc->mu);
+        flush_frame_locked(vc);
+    }
     VkDevice dev = vc->vk->device;
     vkDeviceWaitIdle(dev);
+
+    mlb_vma_destroy_buffer(vc->vma, &vc->frame_upload_buf);
+    if (vc->frame_dpool) vkDestroyDescriptorPool(dev, vc->frame_dpool, nullptr);
+    if (vc->frame_fence) vkDestroyFence(dev, vc->frame_fence, nullptr);
+    if (vc->frame_cmd) vkFreeCommandBuffers(dev, vc->vk->cmd_pool, 1, &vc->frame_cmd);
 
     for (auto &[_, p] : vc->gfx_pipelines) {
         if (p) vkDestroyPipeline(dev, p, nullptr);
@@ -567,6 +688,7 @@ bool vc_dispatch_gcn_cs(VideoCore *vc,
                         double *out_gpu_ms) {
     if (!vc || !gcn_code || gcn_dwords == 0 || !guest_buf || elem_count == 0) return false;
     std::lock_guard<std::mutex> lk(vc->mu);
+    flush_frame_locked(vc);
 
     GcnRecompileInput inp{ gcn_code, gcn_dwords, local_size_x, 1u, 1u };
     uint64_t hash = gcn_hash_compute_shader(&inp);
@@ -721,6 +843,7 @@ static CachedRenderTarget *get_or_create_rt(VideoCore *vc,
         return &it->second;
     }
     if (it != vc->render_targets.end()) {
+        flush_frame_locked(vc);
         if (it->second.view) vkDestroyImageView(vc->vk->device, it->second.view, nullptr);
         mlb_vma_destroy_image(vc->vma, &it->second.image);
         vc->render_targets.erase(it);
@@ -1044,6 +1167,7 @@ static CachedTexture *upload_cpu_texture(VideoCore *vc, const uint32_t tsharp[8]
         }
         reuse_target = &it->second;
     } else if (it != vc->textures.end()) {
+        flush_frame_locked(vc);
         if (it->second.view) vkDestroyImageView(vc->vk->device, it->second.view, nullptr);
         mlb_vma_destroy_image(vc->vma, &it->second.image);
         vc->textures.erase(it);
@@ -1060,13 +1184,6 @@ static CachedTexture *upload_cpu_texture(VideoCore *vc, const uint32_t tsharp[8]
         }
     }
 
-    MlbVmaBuffer staging{};
-    if (!mlb_vma_create_buffer(vc->vma, linear_sz, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-                               VMA_BUF_HOST_VISIBLE_SEQ_WRITE, &staging)) {
-        return nullptr;
-    }
-    (void)mlb_vma_upload_buffer(vc->vma, &staging, linear.data(), linear_sz);
-
     CachedTexture *dst_tex = reuse_target;
     if (!dst_tex) {
         CachedTexture tex{};
@@ -1078,7 +1195,6 @@ static CachedTexture *upload_cpu_texture(VideoCore *vc, const uint32_t tsharp[8]
         if (!mlb_vma_create_image_2d(vc->vma, w, h, 1, is_bc ? 1u : elem_bytes, fmt,
                                      VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
                                      &tex.image)) {
-            mlb_vma_destroy_buffer(vc->vma, &staging);
             return nullptr;
         }
         VkImageViewCreateInfo ivci{};
@@ -1095,25 +1211,18 @@ static CachedTexture *upload_cpu_texture(VideoCore *vc, const uint32_t tsharp[8]
         ivci.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
         if (vkCreateImageView(vc->vk->device, &ivci, nullptr, &tex.view) != VK_SUCCESS) {
             mlb_vma_destroy_image(vc->vma, &tex.image);
-            mlb_vma_destroy_buffer(vc->vma, &staging);
             return nullptr;
         }
         auto [ins, _] = vc->textures.emplace(base_addr, tex);
         dst_tex = &ins->second;
     }
 
-    if (vc->vk->queue_lock_init) plat_mutex_lock(&vc->vk->queue_lock);
-    VkCommandBufferAllocateInfo cbai{};
-    cbai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-    cbai.commandPool = vc->vk->cmd_pool;
-    cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-    cbai.commandBufferCount = 1;
-    VkCommandBuffer cmd = VK_NULL_HANDLE;
-    if (vkAllocateCommandBuffers(vc->vk->device, &cbai, &cmd) == VK_SUCCESS) {
-        VkCommandBufferBeginInfo bi{};
-        bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-        vkBeginCommandBuffer(cmd, &bi);
+    VkDeviceSize stage_off = 0u;
+    uint8_t *stage_ptr = nullptr;
+    if (alloc_frame_upload_locked(vc, linear_sz, true, &stage_off, &stage_ptr, nullptr) &&
+        ensure_frame_cmd_locked(vc)) {
+        std::memcpy(stage_ptr, linear.data(), linear_sz);
+        VkCommandBuffer cmd = vc->frame_cmd;
         VkImageMemoryBarrier b1{};
         b1.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
         b1.srcAccessMask = (dst_tex->layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) ? VK_ACCESS_SHADER_READ_BIT : 0u;
@@ -1127,13 +1236,14 @@ static CachedTexture *upload_cpu_texture(VideoCore *vc, const uint32_t tsharp[8]
         vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                              0, 0, nullptr, 0, nullptr, 1, &b1);
         VkBufferImageCopy region{};
+        region.bufferOffset = stage_off;
         if (is_bc) {
             region.bufferRowLength = width_elems * 4u;
             region.bufferImageHeight = height_elems * 4u;
         }
         region.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
         region.imageExtent = { w, h, 1 };
-        vkCmdCopyBufferToImage(cmd, staging.buffer, dst_tex->image.image,
+        vkCmdCopyBufferToImage(cmd, vc->frame_upload_buf.buffer, dst_tex->image.image,
                                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
         VkImageMemoryBarrier b2 = b1;
         b2.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -1142,18 +1252,68 @@ static CachedTexture *upload_cpu_texture(VideoCore *vc, const uint32_t tsharp[8]
         b2.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
                              0, 0, nullptr, 0, nullptr, 1, &b2);
-        vkEndCommandBuffer(cmd);
-        VkSubmitInfo si{};
-        si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-        si.commandBufferCount = 1;
-        si.pCommandBuffers = &cmd;
-        (void)vkQueueSubmit(vc->vk->compute_queue, 1, &si, VK_NULL_HANDLE);
-        (void)vkQueueWaitIdle(vc->vk->compute_queue);
-        vkFreeCommandBuffers(vc->vk->device, vc->vk->cmd_pool, 1, &cmd);
+    } else {
+        /* Fallback for oversized textures exceeding the 16 MiB ring buffer */
+        flush_frame_locked(vc);
+        MlbVmaBuffer staging{};
+        if (!mlb_vma_create_buffer(vc->vma, linear_sz, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                                   VMA_BUF_HOST_VISIBLE_SEQ_WRITE, &staging)) {
+            return nullptr;
+        }
+        (void)mlb_vma_upload_buffer(vc->vma, &staging, linear.data(), linear_sz);
+        if (vc->vk->queue_lock_init) plat_mutex_lock(&vc->vk->queue_lock);
+        VkCommandBufferAllocateInfo cbai{};
+        cbai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+        cbai.commandPool = vc->vk->cmd_pool;
+        cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        cbai.commandBufferCount = 1;
+        VkCommandBuffer cmd = VK_NULL_HANDLE;
+        if (vkAllocateCommandBuffers(vc->vk->device, &cbai, &cmd) == VK_SUCCESS) {
+            VkCommandBufferBeginInfo bi{};
+            bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+            bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+            vkBeginCommandBuffer(cmd, &bi);
+            VkImageMemoryBarrier b1{};
+            b1.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+            b1.srcAccessMask = (dst_tex->layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) ? VK_ACCESS_SHADER_READ_BIT : 0u;
+            b1.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            b1.oldLayout = dst_tex->layout;
+            b1.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            b1.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            b1.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            b1.image = dst_tex->image.image;
+            b1.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                 0, 0, nullptr, 0, nullptr, 1, &b1);
+            VkBufferImageCopy region{};
+            if (is_bc) {
+                region.bufferRowLength = width_elems * 4u;
+                region.bufferImageHeight = height_elems * 4u;
+            }
+            region.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+            region.imageExtent = { w, h, 1 };
+            vkCmdCopyBufferToImage(cmd, staging.buffer, dst_tex->image.image,
+                                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+            VkImageMemoryBarrier b2 = b1;
+            b2.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            b2.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+            b2.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            b2.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                                 0, 0, nullptr, 0, nullptr, 1, &b2);
+            vkEndCommandBuffer(cmd);
+            VkSubmitInfo si{};
+            si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+            si.commandBufferCount = 1;
+            si.pCommandBuffers = &cmd;
+            (void)vkQueueSubmit(vc->vk->compute_queue, 1, &si, VK_NULL_HANDLE);
+            (void)vkQueueWaitIdle(vc->vk->compute_queue);
+            vkFreeCommandBuffers(vc->vk->device, vc->vk->cmd_pool, 1, &cmd);
+        }
+        if (vc->vk->queue_lock_init) plat_mutex_unlock(&vc->vk->queue_lock);
+        mlb_vma_destroy_buffer(vc->vma, &staging);
     }
-    if (vc->vk->queue_lock_init) plat_mutex_unlock(&vc->vk->queue_lock);
 
-    mlb_vma_destroy_buffer(vc->vma, &staging);
     dst_tex->layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     dst_tex->data_hash = data_hash;
     if (!reuse_target) {
@@ -1202,88 +1362,64 @@ static void vc_execute_cb_resolve(VideoCore *vc, const Pm4DrawInfo *draw, uint32
     VkFormat dst_fmt = map_cb_format(draw->cb[1].data_format, draw->cb[1].num_format, draw->cb[1].comp_swap, &dst_bpp);
     CachedRenderTarget *src_rt = get_or_create_rt(vc, draw->cb[0].base_addr, rt_w, rt_h, src_fmt, src_bpp);
     CachedRenderTarget *dst_rt = get_or_create_rt(vc, draw->cb[1].base_addr, rt_w, rt_h, dst_fmt, dst_bpp);
-    if (!src_rt || !dst_rt) {
+    if (!src_rt || !dst_rt || !ensure_frame_cmd_locked(vc)) {
         vc->stats.draws_skipped++;
         return;
     }
 
-    if (vc->vk->queue_lock_init) plat_mutex_lock(&vc->vk->queue_lock);
-    VkDevice dev = vc->vk->device;
-    VkCommandBufferAllocateInfo cbai{};
-    cbai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-    cbai.commandPool = vc->vk->cmd_pool;
-    cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-    cbai.commandBufferCount = 1;
-    VkCommandBuffer cmd = VK_NULL_HANDLE;
-    if (vkAllocateCommandBuffers(dev, &cbai, &cmd) == VK_SUCCESS) {
-        VkCommandBufferBeginInfo bi{};
-        bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-        vkBeginCommandBuffer(cmd, &bi);
+    VkCommandBuffer cmd = vc->frame_cmd;
+    VkImageMemoryBarrier pre[2]{};
+    pre[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    pre[0].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT;
+    pre[0].dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    pre[0].oldLayout = src_rt->layout;
+    pre[0].newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    pre[0].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    pre[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    pre[0].image = src_rt->image.image;
+    pre[0].subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
 
-        VkImageMemoryBarrier pre[2]{};
-        pre[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-        pre[0].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT;
-        pre[0].dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-        pre[0].oldLayout = src_rt->layout;
-        pre[0].newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-        pre[0].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        pre[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        pre[0].image = src_rt->image.image;
-        pre[0].subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+    pre[1].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    pre[1].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT;
+    pre[1].dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    pre[1].oldLayout = dst_rt->layout;
+    pre[1].newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    pre[1].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    pre[1].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    pre[1].image = dst_rt->image.image;
+    pre[1].subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         0, 0, nullptr, 0, nullptr, 2, pre);
 
-        pre[1].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-        pre[1].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT;
-        pre[1].dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-        pre[1].oldLayout = dst_rt->layout;
-        pre[1].newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-        pre[1].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        pre[1].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        pre[1].image = dst_rt->image.image;
-        pre[1].subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
-        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                             0, 0, nullptr, 0, nullptr, 2, pre);
+    VkImageBlit blit{};
+    blit.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+    blit.srcOffsets[1] = { static_cast<int32_t>(rt_w), static_cast<int32_t>(rt_h), 1 };
+    blit.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+    blit.dstOffsets[1] = { static_cast<int32_t>(rt_w), static_cast<int32_t>(rt_h), 1 };
+    vkCmdBlitImage(cmd, src_rt->image.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                   dst_rt->image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                   1, &blit, VK_FILTER_NEAREST);
 
-        VkImageBlit blit{};
-        blit.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
-        blit.srcOffsets[1] = { static_cast<int32_t>(rt_w), static_cast<int32_t>(rt_h), 1 };
-        blit.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
-        blit.dstOffsets[1] = { static_cast<int32_t>(rt_w), static_cast<int32_t>(rt_h), 1 };
-        vkCmdBlitImage(cmd, src_rt->image.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                       dst_rt->image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                       1, &blit, VK_FILTER_NEAREST);
+    VkImageMemoryBarrier post[2]{};
+    post[0] = pre[0];
+    post[0].srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    post[0].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    post[0].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    post[0].newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
 
-        VkImageMemoryBarrier post[2]{};
-        post[0] = pre[0];
-        post[0].srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-        post[0].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-        post[0].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-        post[0].newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    post[1] = pre[1];
+    post[1].srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    post[1].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    post[1].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    post[1].newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                         0, 0, nullptr, 0, nullptr, 2, post);
 
-        post[1] = pre[1];
-        post[1].srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-        post[1].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-        post[1].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-        post[1].newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                             0, 0, nullptr, 0, nullptr, 2, post);
-
-        vkEndCommandBuffer(cmd);
-        VkSubmitInfo si{};
-        si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-        si.commandBufferCount = 1;
-        si.pCommandBuffers = &cmd;
-        if (vkQueueSubmit(vc->vk->compute_queue, 1, &si, VK_NULL_HANDLE) == VK_SUCCESS &&
-            vkQueueWaitIdle(vc->vk->compute_queue) == VK_SUCCESS) {
-            src_rt->layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-            dst_rt->layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-            dst_rt->cleared_once = true;
-            vc->stats.cb_resolves++;
-            vc->stats.draws_executed++;
-        }
-        vkFreeCommandBuffers(dev, vc->vk->cmd_pool, 1, &cmd);
-    }
-    if (vc->vk->queue_lock_init) plat_mutex_unlock(&vc->vk->queue_lock);
+    src_rt->layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    dst_rt->layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    dst_rt->cleared_once = true;
+    vc->stats.cb_resolves++;
+    vc->stats.draws_executed++;
 }
 
 static void vc_on_draw(void *udata, const Pm4DrawInfo *draw) {
@@ -1378,11 +1514,8 @@ static void vc_on_draw(void *udata, const Pm4DrawInfo *draw) {
     VkPipeline pipe = get_or_create_gfx_pipeline(vc, vs, ps, gs_mod, key);
     if (pipe == VK_NULL_HANDLE) { vc->stats.draws_skipped++; return; }
 
-    /* Resolve SSBO bindings 0..1 (VS) and 2..3 (PS) from user_data (direct or indirect table). */
-    VkDescriptorBufferInfo buf_infos[GCN_MAX_SSBO_BINDINGS]{};
-    for (uint32_t i = 0; i < GCN_MAX_SSBO_BINDINGS; ++i) {
-        buf_infos[i] = { vc->dummy_ssbo.buffer, 0, vc->dummy_ssbo.size };
-    }
+    /* Resolve Texture bindings 4..7 from PS user_data BEFORE ring SSBO/IB allocs
+     * (so a texture upload flush cannot invalidate SSBO/IB offsets for this draw). */
     auto read_desc_words = [&](const uint32_t ud[16], uint32_t sg, bool indirect,
                                uint32_t dw_off, uint32_t count, uint32_t *out_w) -> bool {
         if (indirect) {
@@ -1400,6 +1533,74 @@ static void vc_on_draw(void *udata, const Pm4DrawInfo *draw) {
         std::memcpy(out_w, &ud[sg], count * 4u);
         return true;
     };
+
+    VkDescriptorImageInfo img_infos[GCN_MAX_TEX_BINDINGS]{};
+    std::vector<CachedRenderTarget *> sampled_rts;
+    for (uint32_t i = 0; i < GCN_MAX_TEX_BINDINGS; ++i) {
+        img_infos[i] = { vc->default_sampler, vc->dummy_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+    }
+    for (uint32_t slot = 0; slot < GCN_MAX_TEX_BINDINGS; ++slot) {
+        if ((ps->used_textures_mask & (1u << slot)) == 0u) continue;
+        uint32_t tsharp[8]{};
+        if (!read_desc_words(draw->ps.user_data, ps->tex_sgpr_base[slot],
+                             ps->tex_is_indirect[slot], ps->tex_indirect_dw_off[slot], 8u, tsharp)) {
+            continue;
+        }
+        if (ps->tex_is_indirect[slot]) vc->stats.indirect_textures_bound++;
+        uint64_t tex_addr = (static_cast<uint64_t>(tsharp[0]) << 8) |
+                            (static_cast<uint64_t>(tsharp[1] & 0xFFu) << 40);
+        auto rtit = vc->render_targets.find(tex_addr);
+        if (rtit != vc->render_targets.end() && &rtit->second != rt) {
+            img_infos[slot] = { vc->default_sampler, rtit->second.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+            sampled_rts.push_back(&rtit->second);
+            vc->stats.rt_texture_reuses++;
+        } else {
+            CachedTexture *ct = upload_cpu_texture(vc, tsharp);
+            if (ct) {
+                img_infos[slot] = { vc->default_sampler, ct->view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+            }
+        }
+    }
+
+    /* Flush proactively if descriptor pool is near capacity or ring has < 8 MiB left. */
+    if (vc->frame_sets_used >= (VideoCore::kFrameMaxDescSets - 12u) ||
+        vc->frame_upload_off > (VideoCore::kFrameUploadBytes / 2u)) {
+        flush_frame_locked(vc);
+    }
+
+    auto upload_ring_or_fallback = [&](uint64_t addr, size_t byte_sz, VkBufferUsageFlags usage,
+                                       VkBuffer *out_buf, VkDeviceSize *out_off, VkDeviceSize *out_sz) -> bool {
+        if (addr < 0x10000ULL || byte_sz == 0u || byte_sz > (64ULL * 1024ULL * 1024ULL)) return false;
+        if (vc->is_mapped_fn && !vc->is_mapped_fn(vc->is_mapped_ctx, static_cast<uintptr_t>(addr), byte_sz)) {
+            return false;
+        }
+        VkDeviceSize roff = 0u;
+        uint8_t *rptr = nullptr;
+        size_t padded = 0u;
+        if (alloc_frame_upload_locked(vc, byte_sz, false, &roff, &rptr, &padded)) {
+            std::memcpy(rptr, reinterpret_cast<const void *>(static_cast<uintptr_t>(addr)), byte_sz);
+            if (padded > byte_sz) {
+                size_t pad_tail = std::min<size_t>(padded - byte_sz, 16u);
+                std::memset(rptr + byte_sz, 0, pad_tail);
+            }
+            *out_buf = vc->frame_upload_buf.buffer;
+            *out_off = roff;
+            *out_sz = std::max<size_t>(16u, (byte_sz + 15u) & ~size_t(15u));
+            return true;
+        }
+        MlbVmaBuffer *vb = upload_guest_buffer(vc, addr, byte_sz, usage);
+        if (!vb) return false;
+        *out_buf = vb->buffer;
+        *out_off = 0u;
+        *out_sz = vb->size;
+        return true;
+    };
+
+    /* Resolve SSBO bindings for VS and PS from user_data (direct or indirect table). */
+    VkDescriptorBufferInfo buf_infos[GCN_MAX_SSBO_BINDINGS]{};
+    for (uint32_t i = 0; i < GCN_MAX_SSBO_BINDINGS; ++i) {
+        buf_infos[i] = { vc->dummy_ssbo.buffer, 0, vc->dummy_ssbo.size };
+    }
     auto bind_stage_ssbos = [&](const CachedShader *sh, const uint32_t ud[16], uint32_t base_slot) {
         for (uint32_t slot = base_slot; slot < base_slot + GCN_STAGE_MAX_SSBOS && slot < GCN_MAX_SSBO_BINDINGS; ++slot) {
             if ((sh->used_buffers_mask & (1u << slot)) == 0u) continue;
@@ -1429,75 +1630,41 @@ static void vc_on_draw(void *udata, const Pm4DrawInfo *draw) {
                 if (sz < 16u && num_rec > 0u) sz = 16u;
                 if (sz > (16ULL * 1024ULL * 1024ULL)) sz = 16ULL * 1024ULL * 1024ULL;
             }
-            MlbVmaBuffer *vb = upload_guest_buffer(vc, addr, sz, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
-            if (vb) buf_infos[slot] = { vb->buffer, 0, vb->size };
+            VkBuffer b = VK_NULL_HANDLE;
+            VkDeviceSize boff = 0u, bsz = 0u;
+            if (upload_ring_or_fallback(addr, sz, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &b, &boff, &bsz)) {
+                buf_infos[slot] = { b, boff, bsz };
+            }
         }
     };
     bind_stage_ssbos(vs, draw->vs.user_data, GCN_VS_SSBO_BASE);
     bind_stage_ssbos(ps, draw->ps.user_data, GCN_PS_SSBO_BASE);
 
-    /* Resolve Texture bindings 4..7 from PS user_data (direct or indirect T# table, reusing RTs first!) */
-    VkDescriptorImageInfo img_infos[GCN_MAX_TEX_BINDINGS]{};
-    std::vector<CachedRenderTarget *> sampled_rts;
-    for (uint32_t i = 0; i < GCN_MAX_TEX_BINDINGS; ++i) {
-        img_infos[i] = { vc->default_sampler, vc->dummy_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
-    }
-    for (uint32_t slot = 0; slot < GCN_MAX_TEX_BINDINGS; ++slot) {
-        if ((ps->used_textures_mask & (1u << slot)) == 0u) continue;
-        uint32_t tsharp[8]{};
-        if (!read_desc_words(draw->ps.user_data, ps->tex_sgpr_base[slot],
-                             ps->tex_is_indirect[slot], ps->tex_indirect_dw_off[slot], 8u, tsharp)) {
-            continue;
-        }
-        if (ps->tex_is_indirect[slot]) vc->stats.indirect_textures_bound++;
-        uint64_t tex_addr = (static_cast<uint64_t>(tsharp[0]) << 8) |
-                            (static_cast<uint64_t>(tsharp[1] & 0xFFu) << 40);
-        auto rtit = vc->render_targets.find(tex_addr);
-        if (rtit != vc->render_targets.end() && &rtit->second != rt) {
-            img_infos[slot] = { vc->default_sampler, rtit->second.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
-            sampled_rts.push_back(&rtit->second);
-            vc->stats.rt_texture_reuses++;
-        } else {
-            CachedTexture *ct = upload_cpu_texture(vc, tsharp);
-            if (ct) {
-                img_infos[slot] = { vc->default_sampler, ct->view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
-            }
-        }
-    }
-
     /* Optional index buffer upload for DRAW_INDEX_2 */
-    MlbVmaBuffer *idx_buf = nullptr;
+    VkBuffer idx_vk_buf = VK_NULL_HANDLE;
+    VkDeviceSize idx_off = 0u, idx_sz = 0u;
     VkIndexType vk_idx_type = (draw->index_type == 1u) ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16;
     if (draw->kind == PM4_DRAW_INDEX_2 && draw->index_addr != 0u) {
         size_t elem_sz = (vk_idx_type == VK_INDEX_TYPE_UINT32) ? 4u : 2u;
-        idx_buf = upload_guest_buffer(vc, draw->index_addr, draw->index_count * elem_sz,
-                                      VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
-        if (!idx_buf) { vc->stats.draws_skipped++; return; }
+        if (!upload_ring_or_fallback(draw->index_addr, draw->index_count * elem_sz,
+                                     VK_BUFFER_USAGE_INDEX_BUFFER_BIT, &idx_vk_buf, &idx_off, &idx_sz)) {
+            vc->stats.draws_skipped++;
+            return;
+        }
     }
 
     VkDevice dev = vc->vk->device;
-    VkDescriptorPoolSize pools[2] = {
-        { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, GCN_MAX_SSBO_BINDINGS },
-        { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, GCN_MAX_TEX_BINDINGS }
-    };
-    VkDescriptorPoolCreateInfo dpci{};
-    dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-    dpci.maxSets = 1;
-    dpci.poolSizeCount = 2;
-    dpci.pPoolSizes = pools;
-    VkDescriptorPool dpool = VK_NULL_HANDLE;
-    if (vkCreateDescriptorPool(dev, &dpci, nullptr, &dpool) != VK_SUCCESS) return;
-
     VkDescriptorSetAllocateInfo dsai{};
     dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
-    dsai.descriptorPool = dpool;
+    dsai.descriptorPool = vc->frame_dpool;
     dsai.descriptorSetCount = 1;
     dsai.pSetLayouts = &vc->gfx_dsl;
     VkDescriptorSet dset = VK_NULL_HANDLE;
     if (vkAllocateDescriptorSets(dev, &dsai, &dset) != VK_SUCCESS) {
-        vkDestroyDescriptorPool(dev, dpool, nullptr);
+        vc->stats.draws_skipped++;
         return;
     }
+    vc->frame_sets_used++;
 
     VkWriteDescriptorSet writes[GCN_MAX_SSBO_BINDINGS + GCN_MAX_TEX_BINDINGS]{};
     for (uint32_t i = 0; i < GCN_MAX_SSBO_BINDINGS; ++i) {
@@ -1519,23 +1686,11 @@ static void vc_on_draw(void *udata, const Pm4DrawInfo *draw) {
     }
     vkUpdateDescriptorSets(dev, GCN_MAX_SSBO_BINDINGS + GCN_MAX_TEX_BINDINGS, writes, 0, nullptr);
 
-    if (vc->vk->queue_lock_init) plat_mutex_lock(&vc->vk->queue_lock);
-    VkCommandBufferAllocateInfo cbai{};
-    cbai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-    cbai.commandPool = vc->vk->cmd_pool;
-    cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-    cbai.commandBufferCount = 1;
-    VkCommandBuffer cmd = VK_NULL_HANDLE;
-    if (vkAllocateCommandBuffers(dev, &cbai, &cmd) != VK_SUCCESS) {
-        if (vc->vk->queue_lock_init) plat_mutex_unlock(&vc->vk->queue_lock);
-        vkDestroyDescriptorPool(dev, dpool, nullptr);
+    if (!ensure_frame_cmd_locked(vc)) {
+        vc->stats.draws_skipped++;
         return;
     }
-
-    VkCommandBufferBeginInfo cbbi{};
-    cbbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-    cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    vkBeginCommandBuffer(cmd, &cbbi);
+    VkCommandBuffer cmd = vc->frame_cmd;
 
     /* Transition sampled RTs to SHADER_READ_ONLY_OPTIMAL */
     for (CachedRenderTarget *srt : sampled_rts) {
@@ -1555,7 +1710,7 @@ static void vc_on_draw(void *udata, const Pm4DrawInfo *draw) {
         srt->layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     }
 
-    /* Transition target RT to COLOR_ATTACHMENT_OPTIMAL */
+    /* Transition target RT to COLOR_ATTACHMENT_OPTIMAL, or emit color-attachment hazard barrier. */
     if (rt->layout != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) {
         VkImageMemoryBarrier b{};
         b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
@@ -1571,6 +1726,20 @@ static void vc_on_draw(void *udata, const Pm4DrawInfo *draw) {
                              VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
                              0, 0, nullptr, 0, nullptr, 1, &b);
         rt->layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    } else {
+        VkImageMemoryBarrier hb{};
+        hb.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        hb.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        hb.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        hb.oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        hb.newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        hb.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        hb.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        hb.image = rt->image.image;
+        hb.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                             VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                             0, 0, nullptr, 0, nullptr, 1, &hb);
     }
 
     VkRenderingAttachmentInfo color_att{};
@@ -1624,31 +1793,16 @@ static void vc_on_draw(void *udata, const Pm4DrawInfo *draw) {
     }
     vkCmdSetScissor(cmd, 0, 1, &sc);
 
-    if (idx_buf) {
-        vkCmdBindIndexBuffer(cmd, idx_buf->buffer, 0, vk_idx_type);
+    if (idx_vk_buf != VK_NULL_HANDLE) {
+        vkCmdBindIndexBuffer(cmd, idx_vk_buf, idx_off, vk_idx_type);
         vkCmdDrawIndexed(cmd, draw->index_count, draw->instance_count, 0, 0, 0);
     } else {
         vkCmdDraw(cmd, draw->index_count, draw->instance_count, 0, 0);
     }
     vkCmdEndRendering(cmd);
-    vkEndCommandBuffer(cmd);
 
-    VkSubmitInfo si{};
-    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-    si.commandBufferCount = 1;
-    si.pCommandBuffers = &cmd;
-    VkResult r = vkQueueSubmit(vc->vk->compute_queue, 1, &si, VK_NULL_HANDLE);
-    if (r == VK_SUCCESS) r = vkQueueWaitIdle(vc->vk->compute_queue);
-    if (r != VK_SUCCESS) {
-        vk_ctx_check_result(r, "vc:vkQueueSubmit(draw)");
-    } else {
-        vc->stats.draws_executed++;
-        vc->last_rt_addr = draw->cb[0].base_addr;
-    }
-
-    vkFreeCommandBuffers(dev, vc->vk->cmd_pool, 1, &cmd);
-    if (vc->vk->queue_lock_init) plat_mutex_unlock(&vc->vk->queue_lock);
-    vkDestroyDescriptorPool(dev, dpool, nullptr);
+    vc->stats.draws_executed++;
+    vc->last_rt_addr = draw->cb[0].base_addr;
 }
 
 void vc_attach_pm4(VideoCore *vc, Pm4Processor *pm4) {
@@ -1661,6 +1815,12 @@ void vc_attach_pm4(VideoCore *vc, Pm4Processor *pm4) {
         Pm4Callbacks cbs{ vc_on_draw, vc_on_dispatch, vc };
         pm4_set_callbacks(pm4, &cbs);
     }
+}
+
+void vc_flush(VideoCore *vc) {
+    if (!vc) return;
+    std::lock_guard<std::mutex> lk(vc->mu);
+    flush_frame_locked(vc);
 }
 
 bool vc_present_guest_buffer(VideoCore *vc,
@@ -1676,6 +1836,7 @@ bool vc_present_guest_buffer(VideoCore *vc,
 
     {
         std::lock_guard<std::mutex> lk(vc->mu);
+        flush_frame_locked(vc);
         auto it = vc->render_targets.find(addr);
         if (it == vc->render_targets.end() && vc->last_rt_addr != 0u) {
             it = vc->render_targets.find(vc->last_rt_addr);
@@ -1729,6 +1890,7 @@ bool vc_readback_render_target_rgba8(VideoCore *vc,
                                      uint32_t *out_h) {
     if (!vc || !out_rgba) return false;
     std::lock_guard<std::mutex> lk(vc->mu);
+    flush_frame_locked(vc);
     uint64_t target = guest_addr ? guest_addr : vc->last_rt_addr;
     auto it = vc->render_targets.find(target);
     if (it == vc->render_targets.end()) return false;

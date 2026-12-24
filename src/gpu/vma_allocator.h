@@ -59,6 +59,8 @@ void mlb_vma_destroy_buffer(MlbVmaAllocator *alloc, MlbVmaBuffer *buf);
 
 bool mlb_vma_upload_buffer(MlbVmaAllocator *alloc, MlbVmaBuffer *buf,
                            const void *src, size_t byte_size);
+void mlb_vma_flush_buffer(MlbVmaAllocator *alloc, MlbVmaBuffer *buf,
+                          VkDeviceSize offset, VkDeviceSize size);
 bool mlb_vma_readback_buffer(MlbVmaAllocator *alloc, MlbVmaBuffer *buf,
                              void *dst, size_t byte_size);
 

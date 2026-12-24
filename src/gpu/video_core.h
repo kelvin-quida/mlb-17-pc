@@ -43,6 +43,8 @@ typedef struct VideoCoreStats {
     uint64_t bc_textures_uploaded;
     uint64_t indirect_textures_bound;
     uint64_t rt_clears;
+    /* Phase 4.6 per-frame batching stats */
+    uint64_t frame_flushes;
 } VideoCoreStats;
 
 VideoCore *vc_create(VkContext *vk);
@@ -73,6 +75,9 @@ bool vc_dispatch_gcn_cs(VideoCore *vc,
                         uint32_t *guest_buf,
                         size_t elem_count,
                         double *out_gpu_ms);
+
+/* Submits and waits on any batched graphics/transfer commands recorded so far. */
+void vc_flush(VideoCore *vc);
 
 /* Presents a GPU-resident render target matching `guest_addr` to the Vulkan swapchain,
  * or falls back to uploading guest RGBA8 pixels / clear color if no RT exists yet. */
