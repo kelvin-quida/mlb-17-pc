@@ -105,6 +105,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/hle/vmem.c")
         src/hle/hle_registry.c
         $<$<BOOL:TRUE>:src/hle/libkernel_ext.c>
         $<$<BOOL:TRUE>:src/hle/libc_internal.c>
+        $<$<BOOL:TRUE>:src/hle/json2.c>
     )
     target_include_directories(mlb17_hle PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_link_libraries(mlb17_hle PUBLIC mlb17_core mlb17_loader)
@@ -165,6 +166,12 @@ if(MLB17_BUILD_TESTS)
         add_executable(test_hle_kernel_libc tests/test_hle_kernel_libc.c)
         target_link_libraries(test_hle_kernel_libc PRIVATE mlb17_hle mlb17_loader mlb17_core)
         add_test(NAME hle_kernel_libc COMMAND test_hle_kernel_libc)
+    endif()
+
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_hle_json2.c")
+        add_executable(test_hle_json2 tests/test_hle_json2.c)
+        target_link_libraries(test_hle_json2 PRIVATE mlb17_hle mlb17_loader mlb17_core)
+        add_test(NAME hle_json2 COMMAND test_hle_json2)
     endif()
 
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_pm4_gpu.c")
