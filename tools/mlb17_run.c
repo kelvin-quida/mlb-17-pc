@@ -1,4 +1,5 @@
 #include "core/log.h"
+#include "gpu/video_core.h"
 #include "gpu/vk_context.h"
 #include "runtime/runtime.h"
 
@@ -22,23 +23,113 @@ static bool parse_log_level(const char *s, LogLevel *out) {
     return false;
 }
 
+typedef struct FlipCtx {
+    RuntimeContext *rt;
+    VkContext *vk;
+    VideoCore *vc;
+    const char *dump_frame_path;
+    uint64_t dump_frame_index;
+    uint64_t flip_seen;
+    bool dumped_once;
+    bool use_window;
+} FlipCtx;
+
+static void print_gpu_stats(FILE *fp, const RuntimeContext *rt, const VideoCore *vc) {
+    fprintf(fp, "PM4 DrawCtx: idx_type=%llu num_inst=%llu sh_0c=%llu sh_14=%llu sh_4c=%llu "
+            "vs=%llu ps=%llu cs=%llu dma_sh=%llu\n",
+            (unsigned long long)rt->pm4.stats.index_type_ops,
+            (unsigned long long)rt->pm4.stats.num_instances_ops,
+            (unsigned long long)rt->pm4.stats.sh_ps_0c_writes,
+            (unsigned long long)rt->pm4.stats.sh_ps_14_writes,
+            (unsigned long long)rt->pm4.stats.sh_vs_4c_writes,
+            (unsigned long long)rt->pm4.stats.vs_binds,
+            (unsigned long long)rt->pm4.stats.ps_binds,
+            (unsigned long long)rt->pm4.stats.cs_binds,
+            (unsigned long long)rt->pm4.stats.dma_shader_prefetches);
+    if (vc) {
+        VideoCoreStats vcs;
+        vc_get_stats(vc, &vcs);
+        fprintf(fp, "VideoCore  : draws=%llu skipped=%llu resolves=%llu clears=%llu pipes=%llu "
+                "sh_ok=%llu sh_fb=%llu sh_hit=%llu sh_miss=%llu rts=%llu tex=%llu bc=%llu "
+                "ind_tex=%llu rt_reuse=%llu pres_rt=%llu pres_fb=%llu\n",
+                (unsigned long long)vcs.draws_executed,
+                (unsigned long long)vcs.draws_skipped,
+                (unsigned long long)vcs.cb_resolves,
+                (unsigned long long)vcs.rt_clears,
+                (unsigned long long)vcs.graphics_pipelines_created,
+                (unsigned long long)vcs.shader_compile_ok,
+                (unsigned long long)vcs.shader_compile_fallbacks,
+                (unsigned long long)vcs.shader_cache_hits,
+                (unsigned long long)vcs.shader_cache_misses,
+                (unsigned long long)vcs.render_targets_created,
+                (unsigned long long)vcs.textures_uploaded,
+                (unsigned long long)vcs.bc_textures_uploaded,
+                (unsigned long long)vcs.indirect_textures_bound,
+                (unsigned long long)vcs.rt_texture_reuses,
+                (unsigned long long)vcs.vk_presents_from_rt,
+                (unsigned long long)vcs.vk_presents_fallback);
+    }
+    fflush(fp);
+}
+
+static void on_watchdog(void *udata, FILE *fp) {
+    FlipCtx *fc = (FlipCtx *)udata;
+    if (!fc || !fc->rt) return;
+    print_gpu_stats(fp, fc->rt, fc->vc);
+    if (fc->dump_frame_path && !fc->dumped_once && fc->vc) {
+        uint64_t last_rt = vc_get_last_render_target_addr(fc->vc);
+        uint64_t nonblack = 0;
+        if (last_rt != 0u && vc_dump_render_target_ppm(fc->vc, last_rt, fc->dump_frame_path, &nonblack)) {
+            fc->dumped_once = true;
+            fprintf(fp, "FrameDump  : %s (watchdog rt=0x%llx nonblack=%llu)\n",
+                    fc->dump_frame_path, (unsigned long long)last_rt, (unsigned long long)nonblack);
+            fflush(fp);
+        }
+    }
+}
+
 static void on_video_out_flip(void *udata,
                               int32_t handle,
                               int32_t buffer_idx,
                               const VideoOutBufferSlot *slot,
                               int64_t flip_arg) {
     (void)handle; (void)buffer_idx; (void)flip_arg;
-    VkContext *vk = (VkContext *)udata;
-    if (!vk || !vk->initialized || vk->headless) return;
-    if (!vk_ctx_poll_events(vk)) {
-        _Exit(0);
+    FlipCtx *fc = (FlipCtx *)udata;
+    if (!fc) return;
+    fc->flip_seen++;
+    if (fc->use_window && fc->vk && fc->vk->initialized) {
+        if (!vk_ctx_poll_events(fc->vk)) {
+            _Exit(0);
+        }
+        if (fc->vc) {
+            if (slot) {
+                (void)vc_present_guest_buffer(fc->vc, slot->left_addr,
+                                              slot->attr.width, slot->attr.height,
+                                              slot->attr.pitch_in_pixel);
+            } else {
+                (void)vc_present_guest_buffer(fc->vc, NULL, 0, 0, 0);
+            }
+        } else if (slot) {
+            (void)vk_ctx_present_rgba8(fc->vk, slot->left_addr,
+                                       slot->attr.width, slot->attr.height,
+                                       slot->attr.pitch_in_pixel);
+        }
     }
-    if (slot) {
-        (void)vk_ctx_present_rgba8(vk, slot->left_addr,
-                                   slot->attr.width, slot->attr.height,
-                                   slot->attr.pitch_in_pixel);
-    } else {
-        (void)vk_ctx_present_rgba8(vk, NULL, 0, 0, 0);
+    if (fc->dump_frame_path && !fc->dumped_once && fc->vc &&
+        fc->flip_seen >= fc->dump_frame_index) {
+        uint64_t rt_addr = slot ? (uint64_t)(uintptr_t)slot->left_addr : 0u;
+        uint64_t nonblack = 0;
+        if (vc_dump_render_target_ppm(fc->vc, rt_addr, fc->dump_frame_path, &nonblack)) {
+            if (nonblack > 0u) {
+                fc->dumped_once = true;
+                printf("FrameDump  : %s (flip=%llu rt=0x%llx nonblack=%llu)\n",
+                       fc->dump_frame_path,
+                       (unsigned long long)fc->flip_seen,
+                       (unsigned long long)rt_addr,
+                       (unsigned long long)nonblack);
+                fflush(stdout);
+            }
+        }
     }
 }
 
@@ -47,7 +138,8 @@ int main(int argc, char **argv) {
         fprintf(stderr,
                 "Usage: %s <ps4_game_dir> [--user-dir <dir>] "
                 "[--stage link|libc|prx|eboot] [--log debug|info|warn|error] "
-                "[--timeout-ms <ms>] [--dump-pm4 <path>] [--window] [--no-fs-patch]\n",
+                "[--timeout-ms <ms>] [--dump-pm4 <path>] [--dump-frame <path.ppm>] "
+                "[--dump-frame-index <N>] [--gpu] [--window] [--no-fs-patch]\n",
                 argc > 0 ? argv[0] : "mlb17-run");
         return 2;
     }
@@ -58,6 +150,9 @@ int main(int argc, char **argv) {
     cfg.user_data_dir = "mlb17_userdata";
     LogLevel log_level = LOG_INFO;
     bool use_window = false;
+    bool use_gpu = false;
+    const char *dump_frame_path = NULL;
+    uint64_t dump_frame_index = 30u;
 
     for (int i = 2; i < argc; ++i) {
         if (strcmp(argv[i], "--user-dir") == 0 && i + 1 < argc) {
@@ -76,8 +171,16 @@ int main(int argc, char **argv) {
             cfg.timeout_ms = (uint32_t)strtoul(argv[++i], NULL, 10);
         } else if (strcmp(argv[i], "--dump-pm4") == 0 && i + 1 < argc) {
             cfg.pm4_dump_path = argv[++i];
+        } else if (strcmp(argv[i], "--dump-frame") == 0 && i + 1 < argc) {
+            dump_frame_path = argv[++i];
+            use_gpu = true;
+        } else if (strcmp(argv[i], "--dump-frame-index") == 0 && i + 1 < argc) {
+            dump_frame_index = strtoull(argv[++i], NULL, 10);
+        } else if (strcmp(argv[i], "--gpu") == 0) {
+            use_gpu = true;
         } else if (strcmp(argv[i], "--window") == 0) {
             use_window = true;
+            use_gpu = true;
         } else if (strcmp(argv[i], "--no-fs-patch") == 0) {
             cfg.patch_fs_to_gs = false;
         } else {
@@ -90,9 +193,16 @@ int main(int argc, char **argv) {
 
     VkContext vk;
     memset(&vk, 0, sizeof(vk));
-    if (use_window) {
-        if (!vk_ctx_init(&vk, false, "MLB The Show 17 (compat)", 1280, 720)) {
-            fprintf(stderr, "vk_ctx_init (windowed) failed\n");
+    VideoCore *vc = NULL;
+    if (use_gpu) {
+        if (!vk_ctx_init(&vk, !use_window, "MLB The Show 17 (compat)", 1280, 720)) {
+            fprintf(stderr, "vk_ctx_init failed\n");
+            return 1;
+        }
+        vc = vc_create(&vk);
+        if (!vc) {
+            fprintf(stderr, "vc_create failed\n");
+            vk_ctx_destroy(&vk);
             return 1;
         }
     }
@@ -100,13 +210,31 @@ int main(int argc, char **argv) {
     RuntimeContext rt;
     if (!runtime_init(&rt, &cfg)) {
         fprintf(stderr, "runtime_init failed\n");
-        if (use_window) vk_ctx_destroy(&vk);
+        if (vc) vc_destroy(vc);
+        if (use_gpu) vk_ctx_destroy(&vk);
         return 1;
     }
 
-    if (use_window) {
-        hle_video_out_set_flip_callback(&rt.video_out, on_video_out_flip, &vk);
-        (void)vk_ctx_present_rgba8(&vk, NULL, 0, 0, 0);
+    FlipCtx flip_ctx = {
+        .rt = &rt,
+        .vk = use_gpu ? &vk : NULL,
+        .vc = vc,
+        .dump_frame_path = dump_frame_path,
+        .dump_frame_index = dump_frame_index,
+        .flip_seen = 0u,
+        .dumped_once = false,
+        .use_window = use_window
+    };
+    runtime_set_watchdog_callback(&rt, on_watchdog, &flip_ctx);
+    if (vc) {
+        vc_set_mapping_callback(vc, runtime_is_guest_mapped, &rt);
+        vc_attach_pm4(vc, &rt.pm4);
+    }
+    if (use_gpu) {
+        hle_video_out_set_flip_callback(&rt.video_out, on_video_out_flip, &flip_ctx);
+        if (use_window) {
+            (void)vk_ctx_present_rgba8(&vk, NULL, 0, 0, 0);
+        }
     }
 
     printf("=== MLB17 RUNTIME RUNNER ===\n");
@@ -129,7 +257,8 @@ int main(int argc, char **argv) {
     if (!runtime_prepare_modules(&rt)) {
         fprintf(stderr, "runtime_prepare_modules failed\n");
         runtime_destroy(&rt);
-        if (use_window) vk_ctx_destroy(&vk);
+        if (vc) vc_destroy(vc);
+        if (use_gpu) vk_ctx_destroy(&vk);
         return 1;
     }
 
@@ -145,6 +274,15 @@ int main(int argc, char **argv) {
     fflush(stdout);
 
     int rc = runtime_execute_stages(&rt, cfg.max_stage);
+
+    if (dump_frame_path && !flip_ctx.dumped_once && vc) {
+        uint64_t last_rt = vc_get_last_render_target_addr(vc);
+        uint64_t nonblack = 0;
+        if (last_rt != 0u && vc_dump_render_target_ppm(vc, last_rt, dump_frame_path, &nonblack)) {
+            printf("FrameDump  : %s (final rt=0x%llx nonblack=%llu)\n",
+                   dump_frame_path, (unsigned long long)last_rt, (unsigned long long)nonblack);
+        }
+    }
 
     printf("Stages     : libc=%d fios2=%d ffmpeg=%d eboot_entered=%d rc=%d\n",
            rt.stats.libc_initialized ? 1 : 0,
@@ -170,10 +308,12 @@ int main(int argc, char **argv) {
            (unsigned long long)rt.pm4.stats.indirect_buffers,
            (unsigned long long)rt.pm4.stats.acquire_mem_ops,
            (unsigned long long)rt.pm4.stats.unknown_opcodes);
+    print_gpu_stats(stdout, &rt, vc);
     printf("VideoOut   : flips=%llu\n",
            (unsigned long long)rt.video_out.ports[0].flip_count);
 
     runtime_destroy(&rt);
-    if (use_window) vk_ctx_destroy(&vk);
+    if (vc) vc_destroy(vc);
+    if (use_gpu) vk_ctx_destroy(&vk);
     return (rc == 0) ? 0 : 1;
 }

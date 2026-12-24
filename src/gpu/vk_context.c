@@ -165,8 +165,12 @@ bool vk_ctx_init(VkContext *ctx, bool headless, const char *window_title, int wi
                                       has_ext(exts, ext_count, VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME);
     free(exts);
 
+    VkPhysicalDeviceVulkan13Features f13 = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES
+    };
     VkPhysicalDeviceVulkan12Features f12 = {
-        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
+        .pNext = &f13
     };
     VkPhysicalDeviceFeatures2 f2 = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
@@ -174,16 +178,17 @@ bool vk_ctx_init(VkContext *ctx, bool headless, const char *window_title, int wi
     };
     vkGetPhysicalDeviceFeatures2(chosen, &f2);
     ctx->caps.has_buffer_device_address = (f12.bufferDeviceAddress == VK_TRUE);
+    ctx->caps.has_geometry_shader = (f2.features.geometryShader == VK_TRUE);
+    ctx->caps.dynamic_rendering_enabled = (f13.dynamicRendering == VK_TRUE);
 
-    /* Find queue family (graphics+compute+present when windowed; compute when headless) */
+    /* Find queue family (prefer graphics+compute[+present] even in headless mode) */
     uint32_t qf_count = 0;
     vkGetPhysicalDeviceQueueFamilyProperties(chosen, &qf_count, NULL);
     VkQueueFamilyProperties *qfs = (VkQueueFamilyProperties *)calloc(qf_count, sizeof(VkQueueFamilyProperties));
     vkGetPhysicalDeviceQueueFamilyProperties(chosen, &qf_count, qfs);
     uint32_t family = UINT32_MAX;
     for (uint32_t i = 0; i < qf_count; ++i) {
-        VkQueueFlags need = headless ? VK_QUEUE_COMPUTE_BIT
-                                     : (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT);
+        VkQueueFlags need = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT;
         if ((qfs[i].queueFlags & need) != need) continue;
         if (!headless && ctx->surface != VK_NULL_HANDLE) {
             VkBool32 present_ok = VK_FALSE;
@@ -192,6 +197,14 @@ bool vk_ctx_init(VkContext *ctx, bool headless, const char *window_title, int wi
         }
         family = i;
         break;
+    }
+    if (family == UINT32_MAX && headless) {
+        for (uint32_t i = 0; i < qf_count; ++i) {
+            if (qfs[i].queueFlags & VK_QUEUE_COMPUTE_BIT) {
+                family = i;
+                break;
+            }
+        }
     }
     free(qfs);
     if (family == UINT32_MAX) {
@@ -207,6 +220,14 @@ bool vk_ctx_init(VkContext *ctx, bool headless, const char *window_title, int wi
         dev_exts[dev_ext_count++] = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
     }
 
+    VkPhysicalDeviceVulkan13Features en_f13 = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
+        .dynamicRendering = ctx->caps.dynamic_rendering_enabled ? VK_TRUE : VK_FALSE
+    };
+    VkPhysicalDeviceFeatures en_feats = {
+        .geometryShader = ctx->caps.has_geometry_shader ? VK_TRUE : VK_FALSE
+    };
+
     float prio = 1.0f;
     VkDeviceQueueCreateInfo qci = {
         .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
@@ -216,10 +237,12 @@ bool vk_ctx_init(VkContext *ctx, bool headless, const char *window_title, int wi
     };
     VkDeviceCreateInfo dci = {
         .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+        .pNext = &en_f13,
         .queueCreateInfoCount = 1,
         .pQueueCreateInfos = &qci,
         .enabledExtensionCount = dev_ext_count,
-        .ppEnabledExtensionNames = dev_exts
+        .ppEnabledExtensionNames = dev_exts,
+        .pEnabledFeatures = &en_feats
     };
     r = vkCreateDevice(chosen, &dci, NULL, &ctx->device);
     if (r != VK_SUCCESS) {
@@ -227,6 +250,7 @@ bool vk_ctx_init(VkContext *ctx, bool headless, const char *window_title, int wi
         vk_ctx_destroy(ctx);
         return false;
     }
+    ctx->queue_lock_init = plat_mutex_init(&ctx->queue_lock);
     vkGetDeviceQueue(ctx->device, family, 0, &ctx->compute_queue);
 
     if (!headless && ctx->surface != VK_NULL_HANDLE) {
@@ -373,6 +397,7 @@ void vk_ctx_destroy(VkContext *ctx) {
         if (ctx->cmd_pool) vkDestroyCommandPool(ctx->device, ctx->cmd_pool, NULL);
         vkDestroyDevice(ctx->device, NULL);
     }
+    if (ctx->queue_lock_init) plat_mutex_destroy(&ctx->queue_lock);
     if (ctx->surface && ctx->instance) {
         vkDestroySurfaceKHR(ctx->instance, ctx->surface, NULL);
     }
@@ -444,6 +469,7 @@ bool vk_ctx_present_rgba8(VkContext *ctx,
     if (!ctx || !ctx->initialized || ctx->headless || ctx->swapchain == VK_NULL_HANDLE) {
         return false;
     }
+    if (ctx->queue_lock_init) plat_mutex_lock(&ctx->queue_lock);
     VkDevice dev = ctx->device;
     (void)vkWaitForFences(dev, 1, &ctx->present_fence, VK_TRUE, UINT64_MAX);
     (void)vkResetFences(dev, 1, &ctx->present_fence);
@@ -452,10 +478,12 @@ bool vk_ctx_present_rgba8(VkContext *ctx,
     VkResult r = vkAcquireNextImageKHR(dev, ctx->swapchain, UINT64_MAX,
                                        ctx->img_avail_sem, VK_NULL_HANDLE, &img_idx);
     if (r == VK_ERROR_OUT_OF_DATE_KHR) {
+        if (ctx->queue_lock_init) plat_mutex_unlock(&ctx->queue_lock);
         return true;
     }
     if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) {
         vk_ctx_check_result(r, "vkAcquireNextImageKHR");
+        if (ctx->queue_lock_init) plat_mutex_unlock(&ctx->queue_lock);
         return false;
     }
 
@@ -467,7 +495,10 @@ bool vk_ctx_present_rgba8(VkContext *ctx,
         .commandBufferCount = 1
     };
     VkCommandBuffer cmd = VK_NULL_HANDLE;
-    if (vkAllocateCommandBuffers(dev, &cbai, &cmd) != VK_SUCCESS) return false;
+    if (vkAllocateCommandBuffers(dev, &cbai, &cmd) != VK_SUCCESS) {
+        if (ctx->queue_lock_init) plat_mutex_unlock(&ctx->queue_lock);
+        return false;
+    }
 
     VkCommandBufferBeginInfo bi = {
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
@@ -553,6 +584,7 @@ bool vk_ctx_present_rgba8(VkContext *ctx,
     if (r != VK_SUCCESS) {
         vk_ctx_check_result(r, "vkQueueSubmit(present)");
         vkFreeCommandBuffers(dev, ctx->cmd_pool, 1, &cmd);
+        if (ctx->queue_lock_init) plat_mutex_unlock(&ctx->queue_lock);
         return false;
     }
 
@@ -567,8 +599,157 @@ bool vk_ctx_present_rgba8(VkContext *ctx,
     r = vkQueuePresentKHR(ctx->compute_queue, &pi);
     (void)vkWaitForFences(dev, 1, &ctx->present_fence, VK_TRUE, UINT64_MAX);
     vkFreeCommandBuffers(dev, ctx->cmd_pool, 1, &cmd);
+    if (ctx->queue_lock_init) plat_mutex_unlock(&ctx->queue_lock);
     if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR && r != VK_ERROR_OUT_OF_DATE_KHR) {
         vk_ctx_check_result(r, "vkQueuePresentKHR");
+        return false;
+    }
+    return true;
+}
+
+bool vk_ctx_present_vk_image(VkContext *ctx,
+                             VkImage src_img,
+                             VkImageLayout src_layout,
+                             uint32_t src_w,
+                             uint32_t src_h) {
+    if (!ctx || !ctx->initialized || ctx->headless || ctx->swapchain == VK_NULL_HANDLE ||
+        src_img == VK_NULL_HANDLE || src_w == 0u || src_h == 0u) {
+        return false;
+    }
+    if (ctx->queue_lock_init) plat_mutex_lock(&ctx->queue_lock);
+    VkDevice dev = ctx->device;
+    (void)vkWaitForFences(dev, 1, &ctx->present_fence, VK_TRUE, UINT64_MAX);
+    (void)vkResetFences(dev, 1, &ctx->present_fence);
+
+    uint32_t img_idx = 0;
+    VkResult r = vkAcquireNextImageKHR(dev, ctx->swapchain, UINT64_MAX,
+                                       ctx->img_avail_sem, VK_NULL_HANDLE, &img_idx);
+    if (r == VK_ERROR_OUT_OF_DATE_KHR) {
+        if (ctx->queue_lock_init) plat_mutex_unlock(&ctx->queue_lock);
+        return true;
+    }
+    if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) {
+        vk_ctx_check_result(r, "vkAcquireNextImageKHR(vk_image)");
+        if (ctx->queue_lock_init) plat_mutex_unlock(&ctx->queue_lock);
+        return false;
+    }
+
+    VkImage dst_img = ctx->swapchain_images[img_idx];
+    VkCommandBufferAllocateInfo cbai = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+        .commandPool = ctx->cmd_pool,
+        .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+        .commandBufferCount = 1
+    };
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    if (vkAllocateCommandBuffers(dev, &cbai, &cmd) != VK_SUCCESS) {
+        if (ctx->queue_lock_init) plat_mutex_unlock(&ctx->queue_lock);
+        return false;
+    }
+
+    VkCommandBufferBeginInfo bi = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT
+    };
+    (void)vkBeginCommandBuffer(cmd, &bi);
+
+    VkImageMemoryBarrier bars[2] = {
+        {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+            .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT,
+            .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+            .oldLayout = src_layout,
+            .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = src_img,
+            .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 }
+        },
+        {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+            .srcAccessMask = 0,
+            .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+            .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+            .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = dst_img,
+            .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 }
+        }
+    };
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 2, bars);
+
+    VkImageBlit blit = {
+        .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+        .srcOffsets = { { 0, 0, 0 }, { (int32_t)src_w, (int32_t)src_h, 1 } },
+        .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+        .dstOffsets = { { 0, 0, 0 }, { (int32_t)ctx->swapchain_extent.width, (int32_t)ctx->swapchain_extent.height, 1 } }
+    };
+    vkCmdBlitImage(cmd, src_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                   dst_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
+
+    VkImageMemoryBarrier restore[2] = {
+        {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+            .srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+            .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT,
+            .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            .newLayout = src_layout,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = src_img,
+            .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 }
+        },
+        {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+            .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+            .dstAccessMask = 0,
+            .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            .newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = dst_img,
+            .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 }
+        }
+    };
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, NULL, 0, NULL, 2, restore);
+    (void)vkEndCommandBuffer(cmd);
+
+    VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+    VkSubmitInfo si = {
+        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+        .waitSemaphoreCount = 1,
+        .pWaitSemaphores = &ctx->img_avail_sem,
+        .pWaitDstStageMask = &wait_stage,
+        .commandBufferCount = 1,
+        .pCommandBuffers = &cmd,
+        .signalSemaphoreCount = 1,
+        .pSignalSemaphores = &ctx->render_done_sem
+    };
+    r = vkQueueSubmit(ctx->compute_queue, 1, &si, ctx->present_fence);
+    if (r != VK_SUCCESS) {
+        vk_ctx_check_result(r, "vkQueueSubmit(present_vk_image)");
+        vkFreeCommandBuffers(dev, ctx->cmd_pool, 1, &cmd);
+        if (ctx->queue_lock_init) plat_mutex_unlock(&ctx->queue_lock);
+        return false;
+    }
+
+    VkPresentInfoKHR pi = {
+        .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
+        .waitSemaphoreCount = 1,
+        .pWaitSemaphores = &ctx->render_done_sem,
+        .swapchainCount = 1,
+        .pSwapchains = &ctx->swapchain,
+        .pImageIndices = &img_idx
+    };
+    r = vkQueuePresentKHR(ctx->compute_queue, &pi);
+    (void)vkWaitForFences(dev, 1, &ctx->present_fence, VK_TRUE, UINT64_MAX);
+    vkFreeCommandBuffers(dev, ctx->cmd_pool, 1, &cmd);
+    if (ctx->queue_lock_init) plat_mutex_unlock(&ctx->queue_lock);
+    if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR && r != VK_ERROR_OUT_OF_DATE_KHR) {
+        vk_ctx_check_result(r, "vkQueuePresentKHR(vk_image)");
         return false;
     }
     return true;

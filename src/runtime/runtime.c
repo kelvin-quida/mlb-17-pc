@@ -553,7 +553,16 @@ void runtime_dump_live_threads(RuntimeContext *ctx, FILE *fp) {
     }
 #endif
     fprintf(fp, "============================================================\n");
+    if (ctx->watchdog_cb) {
+        ctx->watchdog_cb(ctx->watchdog_cb_udata, fp);
+    }
     fflush(fp);
+}
+
+void runtime_set_watchdog_callback(RuntimeContext *ctx, RuntimeWatchdogCallback fn, void *udata) {
+    if (!ctx) return;
+    ctx->watchdog_cb = fn;
+    ctx->watchdog_cb_udata = udata;
 }
 
 static LONG CALLBACK runtime_veh_handler(EXCEPTION_POINTERS *ep) {
@@ -1039,6 +1048,30 @@ int runtime_execute_stages(RuntimeContext *ctx, RuntimeBootStage max_stage) {
         (void)plat_thread_join(&wd_thread, NULL);
     }
     return g_guest_exit_code;
+}
+
+bool runtime_is_guest_mapped(void *ctx, uintptr_t guest_addr, uint64_t size) {
+    RuntimeContext *rt = (RuntimeContext *)ctx;
+    if (!rt || guest_addr < 0x10000ULL || size == 0ULL) return false;
+#ifdef _WIN32
+    MEMORY_BASIC_INFORMATION mbi;
+    uintptr_t cur = guest_addr;
+    uintptr_t end = guest_addr + (uintptr_t)size;
+    if (end < cur) return false;
+    while (cur < end) {
+        if (VirtualQuery((LPCVOID)cur, &mbi, sizeof(mbi)) == 0) return false;
+        if (mbi.State != MEM_COMMIT) return false;
+        DWORD prot = mbi.Protect & 0xFFu;
+        if (prot == PAGE_NOACCESS || (mbi.Protect & PAGE_GUARD)) return false;
+        uintptr_t region_end = (uintptr_t)mbi.BaseAddress + mbi.RegionSize;
+        if (region_end <= cur) return false;
+        cur = region_end;
+    }
+    return true;
+#else
+    (void)rt;
+    return true;
+#endif
 }
 
 void runtime_destroy(RuntimeContext *ctx) {

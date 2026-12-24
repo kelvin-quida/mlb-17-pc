@@ -67,6 +67,8 @@ typedef struct RuntimeStats {
     bool eboot_entered;
 } RuntimeStats;
 
+typedef void (*RuntimeWatchdogCallback)(void *udata, FILE *fp);
+
 typedef struct RuntimeContext {
     RuntimeConfig config;
     RuntimeStats stats;
@@ -99,6 +101,9 @@ typedef struct RuntimeContext {
     PlatMutex pm4_dump_lock;
     bool pm4_dump_lock_init;
 
+    RuntimeWatchdogCallback watchdog_cb;
+    void *watchdog_cb_udata;
+
     bool modules_prepared;
     bool initialized;
 } RuntimeContext;
@@ -117,6 +122,8 @@ uint64_t runtime_current_canary(void);
 
 void runtime_format_addr(const RuntimeContext *ctx, uint64_t addr, char *out, size_t cap);
 void runtime_dump_live_threads(RuntimeContext *ctx, FILE *fp);
+void runtime_set_watchdog_callback(RuntimeContext *ctx, RuntimeWatchdogCallback fn, void *udata);
+bool runtime_is_guest_mapped(void *ctx, uintptr_t guest_addr, uint64_t size);
 PS4_ABI void runtime_unresolved_import_trap(void);
 
 #ifdef __cplusplus

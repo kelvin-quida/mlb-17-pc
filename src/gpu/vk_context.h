@@ -1,6 +1,7 @@
 #ifndef MLB17_VK_CONTEXT_H
 #define MLB17_VK_CONTEXT_H
 
+#include "core/platform.h"
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -25,6 +26,8 @@ typedef struct VkCaps {
     bool has_push_descriptor;
     bool has_amd_buffer_marker;
     bool has_nv_checkpoints;
+    bool has_geometry_shader;
+    bool dynamic_rendering_enabled;
 } VkCaps;
 
 typedef struct VkContext {
@@ -55,6 +58,8 @@ typedef struct VkContext {
     bool quit_requested;
     bool headless;
     bool initialized;
+    PlatMutex queue_lock;
+    bool queue_lock_init;
 } VkContext;
 
 bool vk_ctx_init(VkContext *ctx, bool headless, const char *window_title, int width, int height);
@@ -66,6 +71,11 @@ bool vk_ctx_present_rgba8(VkContext *ctx,
                           uint32_t width,
                           uint32_t height,
                           uint32_t pitch_pixels);
+bool vk_ctx_present_vk_image(VkContext *ctx,
+                             VkImage src_img,
+                             VkImageLayout src_layout,
+                             uint32_t src_w,
+                             uint32_t src_h);
 
 /* Executes a SPIR-V compute shader over a uint32 storage buffer (set=0, binding=0).
  * Measures GPU execution time via timestamp queries and tracks pipeline cache hit/miss. */

@@ -303,3 +303,59 @@ Controlled via CMake option `MLB17_ENABLE_DIAGNOSTICS` (`ON` in `windows-diag`, 
   - **VEH**: `fs=0 sse4a=0 vmem=7,134 bss=158 unhandled=0`.
 - **3 s windowed run (`--window --timeout-ms 3000`, AMD Radeon RX 6650 XT, Vulkan 1.4.315, SDL3 swapchain)**:
   - Exit code `0`, **180** flips (~60 FPS), **30,780** PM4 packets, **39** tracked threads, `unhandled=0`.
+
+---
+
+## 10. Phase 4.3 — `libSceGnmDriver` Emitter ABI Fix, PM4 Draw/Context Decoding, Sirit Graphics Recompiler (`.FXBPS4`) & First Live Vulkan Render **[VERIFIED]**
+
+### Root Causes Diagnosed & Fixed
+
+| Symptom | Verified Root Cause | Fix |
+|---|---|---|
+| `draws=0` and `dispatches=0` across all live submits | Disassembly of `eboot.bin` proved every fixed-size `sceGnm*` emitter (`SetVs/Ps/Cs/Es/Gs/Hs/Ls/Embedded`, `DrawIndex*`, `Dispatch*`, `SetVgtControl`, `ResetVgtControl`, `Insert*Marker`, `InsertWaitFlipDone`) checks `test eax, eax; jne skip; add [rbx+0x10], fixed_bytes` and requires **`0` (`ORBIS_OK`)** on success — only `DrawInit*`/`DispatchInit*` return dword counts. Additionally `SetVs/Ps/Cs` take `StageRegisters` struct pointers and `SetWaveLimitMultipliers` takes `(pipe_id, &multipliers)` | Split `emit_type3_nopad` (init emitters) vs `emit_type3_status` (returns `ORBIS_OK` + `PM4_TYPE_2` tail padding); implemented real `VsStageRegisters` (7 dw), `PsStageRegisters` (12 dw), `CsStageRegisters` (9 dw) emission in `src/hle/gnm_driver.c` |
+| `COMPUTE_*` SH registers silently dropped | `Pm4Processor::sh_regs` was sized `512`, below `PM4_SH_COMPUTE_USER_DATA_0 (0x0240)` | Expanded `sh_regs` to `1024` dwords in `src/gpu/pm4.{h,c}` and added named constants, granular stats (`0x2A`, `0x2F`, `sh_0c/14/4c`, `vs/ps/cs` binds, `dma_shader_prefetches`), and `Pm4Callbacks` |
+| Real `.FXBPS4` shader decoding gaps | `V_MADMK_F32 (0x20)` / `V_MADAK_F32 (0x21)` always carry a 32-bit literal; `VINTRP`, `DS`, `MIMG` formats missing | Completed GFX7 decoder + `gcn_measure_shader_dwords` + `fxbps4_extract_shaders` (`OrbShdr` scanner) in `src/gpu/gcn_decoder.{h,c}` |
+| Compute-only Sirit recompiler & Vulkan context | Needed VS/PS/embedded shaders, `DI_PT_RECTLIST` (`0x11`) GS, and Vulkan 1.3 dynamic rendering | Added `gcn_recompile_graphics_sirit` and `gcn_emit_rectlist_gs_sirit` (deduplicated Sirit struct IDs for `Block` decorations) in `src/gpu/gcn_recompiler.{h,cpp}`; enabled `dynamicRendering` + `geometryShader` + `queue_lock` + `vk_ctx_present_vk_image` in `src/gpu/vk_context.{h,c}`; implemented GPU-resident RT cache, 1D Thin detiling, Set 0 descriptor layout (`0..3` SSBO, `4..7` sampler), and PPM readback in `src/gpu/video_core.{h,cpp}` |
+
+### Verified Tests & Live Metrics
+
+- **Real `.FXBPS4` shader verification (`test_video_core_sirit_vma` + `spirv-val --target-env vulkan1.3`)**:
+  - `BANK_ISOLATE/SIMPLE.FXBPS4`: **2/2** shaders compiled + validated.
+  - `BANK_STANDARD/SPRITE.FXBPS4`: **32/32** shaders compiled + validated.
+  - Synthetic embedded VS/PS, RectList GS (`Triangles` -> 4-vertex `TriangleStrip`), and textured PS (`VINTRP` + `MIMG image_sample_lz` + `EXP mrt0`): all validated cleanly.
+  - End-to-end 2-pass **PM4 → `VideoCore` → Sirit VS/PS → VMA Render Target** test: **`nonblack=4096/4096, rt_reuses=1`**.
+- **Test suites**:
+  - `windows-diag`: **16/16 passed (100%)**, 0 warnings.
+  - `windows-prod`: verified below.
+- **Live MLB 17 boot (`--stage eboot --gpu --timeout-ms 6000 --dump-frame phase43_frame.ppm`)**:
+  - Exit code `0`, **`draws=1226`**, **`dispatches=6`**, **`pkts=110584`**, **`eop=316`**, **`eos=6`**, **`acquire=6`**, **`unknown=0`**, **`unhandled=0`**, **`flips=313`**, **39** tracked threads.
+  - Captured frame **`phase43_frame.ppm` (`1280×720`)**: **`nonblack=921600` (100% pixels rendered by compiled GCN shader on AMD RX 6650 XT)**, currently solid `(128, 128, 128)` matching `dummy_img` fallback because the HDR buffer `0x11159e0000` sampled by PS `0x111ddb7e00` is written by GPU (`CB_COLOR1` / CS `0x111dff8500`) rather than CPU-committed memory.
+- **Live windowed run (`--stage eboot --window --timeout-ms 4000`)**:
+  - Exit code `0`, **`draws=852`**, **`dispatches=6`**, **`pkts=77260`**, **`flips=220` (~60 Hz)**, **`unknown=0`**, **`unhandled=0`**.
+
+---
+
+## 11. Phase 4.4 — `CB_RESOLVE`, BC1..BC7 1D-Thin Detiling, Indirect Descriptor Tables & First Real Game Frame **[VERIFIED]**
+
+### Root Causes Diagnosed & Fixed
+
+| Symptom | Verified Root Cause | Fix |
+|---|---|---|
+| Solid gray `(128,128,128)` output (`dummy_img` fallback) | Final blit PS `0x111ddb7e00` samples `0x11159e0000`, which is populated by a `CB_RESOLVE` draw (`CB_COLOR_CONTROL = 0x00CC0030`, mode `3`) copying `CB_COLOR0` (`0x11169e0000`) → `CB_COLOR1` (`0x11159e0000`) | Implemented `vc_execute_cb_resolve` (`vkCmdBlitImage`) on `cb_mode == 3` in `src/gpu/video_core.cpp` |
+| `SCE_PRESENTS_HD.TX4` skipped | `upload_cpu_texture` returned `nullptr` for BC formats, checked `nfmt == 6` instead of GCN `T#` `nfmt == 9` for sRGB, and ignored `tsharp[4]` pitch + `tsharp[3]` swizzle | Added BC1..BC7 `1D Thin` (`0x0D`) & linear pitch detiling, `nfmt==9` sRGB mapping, `VkComponentMapping` swizzle, and live content-hash refresh in `src/gpu/video_core.cpp` |
+| Per-draw shader recompilation & VS/PS SSBO collision | `gcn_hash_graphics_shader` hashed raw dynamic `user_data` ring addresses; both VS and PS bound SSBOs starting at slot `0` | Backed `s0..s15` by push constants (`ud[0..15]` VS, `ud[16..31]` PS), split SSBO bindings (`VS: 0..1`, `PS: 2..3`), and hashed only bytecode + fetch shader + `V#` strides in `src/gpu/gcn_recompiler.{h,cpp}` |
+| HDR RT never cleared between frames | Boot compute dispatch (`0x111dff8500`) clears CMASK of `0x11169e0000` | Added `vc_on_dispatch` marking HDR `R16G16B16A16_SFLOAT` RTs for `VK_ATTACHMENT_LOAD_OP_CLEAR` on the next frame |
+| Indirect resource tables (Bink FMV & `SPRITE.FXBPS4`) | PS `0x111dd73f00` loads `T#`/`S#` descriptors via `SMRD s_load_dwordx8`/`x4` from a 64-bit table pointer in `user_data`; VS `0x1955979` uses SI/CI `MUBUF 0x0C/0x0F` | Tracked `SgprOrigin` across `SMRD` loads in `gcn_recompiler.cpp`, added `MUBUF 0x0C..0x0F`, and resolved indirect `T#`/`V#`/`C#` descriptors in `video_core.cpp` |
+
+### Verified Tests & Live Metrics
+
+- **Build & CTest**: `windows-diag` **16/16 (100%)** and `windows-prod` **16/16 (100%)**, 0 warnings (incl. 3-pass `CB_RESOLVE` + real `SCE_PRESENTS_HD.TX4` BC1 1D-Thin + push-constant shader cache hit test).
+- **First real rendered game frame (`--stage eboot --gpu --timeout-ms 4500 --dump-frame phase44_presents.ppm --dump-frame-index 40`)**:
+  - Visually verified **`phase44_presents.png` (`1280×720`)**: crisp **"Sony Interactive Entertainment presents"** logo (`nonblack=20121`, 362 unique anti-aliased shades, RGB `0..118`).
+  - `VideoCore`: `draws=812 skipped=0 resolves=209 clears=8 pipes=2 sh_ok=2 sh_fb=0 sh_hit=1204 sh_miss=2 rts=5 tex=2 bc=1 ind_tex=0 rt_reuse=209`.
+- **8.5 s live boot reaching FMV intro (`--stage eboot --gpu --timeout-ms 8500`)**:
+  - Printed `ATT_SCREEN: FMV player init.`
+  - `VideoCore`: `draws=1039 skipped=0 resolves=278 clears=102 pipes=4 sh_ok=5 sh_fb=0 sh_hit=1517 sh_miss=5 rts=5 tex=8 bc=1 ind_tex=88 rt_reuse=280` (**99.7% shader cache hit rate, `sh_fb=0`**).
+  - `VEH`: `unhandled=0`, `PM4`: `unknown=0`.
+- **4.5 s live windowed run (`--stage eboot --window --timeout-ms 4500`)**:
+  - Exit code `0`, **`pres_rt=156 pres_fb=0`** (100% of swapchain presents blitted from live GPU render targets), `draws=596 skipped=0 resolves=155 sh_fb=0`.

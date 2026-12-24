@@ -1,6 +1,7 @@
 #ifndef MLB17_VIDEO_CORE_H
 #define MLB17_VIDEO_CORE_H
 
+#include "gpu/pm4.h"
 #include "gpu/vk_context.h"
 #include "gpu/vma_allocator.h"
 
@@ -14,7 +15,7 @@ extern "C" {
 
 typedef struct VideoCore VideoCore;
 
-/* Callback used to verify guest virtual address mappings before texture uploads. */
+/* Callback used to verify guest virtual address mappings before texture/buffer/shader reads. */
 typedef bool (*VcIsMappedFn)(void *ctx, uintptr_t guest_addr, uint64_t size);
 
 typedef struct VideoCoreStats {
@@ -26,11 +27,28 @@ typedef struct VideoCoreStats {
     uint64_t buffer_cache_misses;
     uint64_t rejected_tsharps;
     uint64_t dispatches;
+    /* Phase 4.3 graphics & swapchain metrics */
+    uint64_t draws_executed;
+    uint64_t draws_skipped;
+    uint64_t graphics_pipelines_created;
+    uint64_t render_targets_created;
+    uint64_t textures_uploaded;
+    uint64_t rt_texture_reuses;
+    uint64_t shader_compile_ok;
+    uint64_t shader_compile_fallbacks;
+    uint64_t vk_presents_from_rt;
+    uint64_t vk_presents_fallback;
+    /* Phase 4.4 resolve / BC texture / indirect descriptor / clear stats */
+    uint64_t cb_resolves;
+    uint64_t bc_textures_uploaded;
+    uint64_t indirect_textures_bound;
+    uint64_t rt_clears;
 } VideoCoreStats;
 
 VideoCore *vc_create(VkContext *vk);
 void vc_destroy(VideoCore *vc);
 void vc_set_mapping_callback(VideoCore *vc, VcIsMappedFn fn, void *ctx);
+void vc_attach_pm4(VideoCore *vc, Pm4Processor *pm4);
 
 MlbVmaAllocator *vc_get_vma(VideoCore *vc);
 
@@ -55,6 +73,31 @@ bool vc_dispatch_gcn_cs(VideoCore *vc,
                         uint32_t *guest_buf,
                         size_t elem_count,
                         double *out_gpu_ms);
+
+/* Presents a GPU-resident render target matching `guest_addr` to the Vulkan swapchain,
+ * or falls back to uploading guest RGBA8 pixels / clear color if no RT exists yet. */
+bool vc_present_guest_buffer(VideoCore *vc,
+                             const void *guest_addr,
+                             uint32_t width,
+                             uint32_t height,
+                             uint32_t pitch_pixels);
+
+/* Reads back a GPU-resident render target (converting RGBA/BGRA8 or R16G16B16A16F to RGBA8). */
+bool vc_readback_render_target_rgba8(VideoCore *vc,
+                                     uint64_t guest_addr,
+                                     uint8_t *out_rgba,
+                                     size_t cap_bytes,
+                                     uint32_t *out_w,
+                                     uint32_t *out_h);
+
+/* Dumps a GPU-resident render target to binary PPM (P6) and reports non-black pixel count. */
+bool vc_dump_render_target_ppm(VideoCore *vc,
+                               uint64_t guest_addr,
+                               const char *path,
+                               uint64_t *out_nonblack_pixels);
+
+/* Returns the guest address of the most recently rendered color target (0 if none). */
+uint64_t vc_get_last_render_target_addr(const VideoCore *vc);
 
 void vc_get_stats(const VideoCore *vc, VideoCoreStats *out);
 
