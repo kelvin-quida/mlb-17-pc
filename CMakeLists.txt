@@ -180,9 +180,17 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/vk_context.c")
     add_library(mlb17_gpu STATIC
         src/gpu/gcn_decoder.c
         src/gpu/vk_context.c
+        src/gpu/vma_allocator.cpp
+        src/gpu/gcn_recompiler.cpp
     )
     target_include_directories(mlb17_gpu PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_link_libraries(mlb17_gpu PUBLIC mlb17_core mlb17_pm4 Vulkan::Vulkan SDL3::SDL3)
+    if(TARGET MLB17::VMA)
+        target_link_libraries(mlb17_gpu PUBLIC MLB17::VMA)
+    endif()
+    if(TARGET sirit)
+        target_link_libraries(mlb17_gpu PUBLIC sirit)
+    endif()
 endif()
 
 # Read-only game inspection CLI (Step 5+)
