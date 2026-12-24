@@ -2,53 +2,72 @@
 #include "core/orbis_error.h"
 #include "core/platform.h"
 
+#include <stdatomic.h>
 #include <string.h>
 
 static struct {
-    bool open;
-    uint32_t buttons;
-    uint8_t lx, ly, rx, ry, l2, r2;
-    uint8_t count;
-} g_pad = { .lx = 128, .ly = 128, .rx = 128, .ry = 128 };
+    _Atomic bool open;
+    _Atomic uint32_t buttons;
+    _Atomic uint32_t sticks;   /* lx | (ly<<8) | (rx<<16) | (ry<<24) */
+    _Atomic uint32_t trig_cnt; /* l2 | (r2<<8) | (count<<16) */
+} g_pad = { .sticks = 0x80808080u };
 
 void hle_pad_set_state(uint32_t buttons, uint8_t lx, uint8_t ly, uint8_t rx, uint8_t ry,
                        uint8_t l2, uint8_t r2) {
-    g_pad.buttons = buttons;
-    g_pad.lx = lx; g_pad.ly = ly;
-    g_pad.rx = rx; g_pad.ry = ry;
-    g_pad.l2 = l2; g_pad.r2 = r2;
-    g_pad.count++;
+    uint32_t sticks = (uint32_t)lx | ((uint32_t)ly << 8) |
+                      ((uint32_t)rx << 16) | ((uint32_t)ry << 24);
+    uint32_t prev = atomic_load_explicit(&g_pad.trig_cnt, memory_order_relaxed);
+    uint8_t next_cnt = (uint8_t)(((prev >> 16) + 1u) & 0xFFu);
+    uint32_t trig = (uint32_t)l2 | ((uint32_t)r2 << 8) | ((uint32_t)next_cnt << 16);
+    atomic_store_explicit(&g_pad.sticks, sticks, memory_order_relaxed);
+    atomic_store_explicit(&g_pad.trig_cnt, trig, memory_order_relaxed);
+    atomic_store_explicit(&g_pad.buttons, buttons, memory_order_release);
 }
 
 static PS4_ABI int32_t pad_init(void) { return ORBIS_OK; }
 static PS4_ABI int32_t pad_open(int32_t uid, int32_t type, int32_t idx, const void *param) {
     (void)uid; (void)type; (void)param;
     if (idx != 0) return ORBIS_KERNEL_ERROR_EINVAL;
-    g_pad.open = true;
+    atomic_store_explicit(&g_pad.open, true, memory_order_release);
     return 1;
 }
 static PS4_ABI int32_t pad_close(int32_t handle) {
     if (handle != 1) return ORBIS_KERNEL_ERROR_EINVAL;
-    g_pad.open = false;
+    atomic_store_explicit(&g_pad.open, false, memory_order_release);
     return ORBIS_OK;
 }
 static PS4_ABI int32_t pad_read(int32_t handle, OrbisPadData *data, int32_t count) {
     if (handle != 1 || !data || count <= 0) return ORBIS_KERNEL_ERROR_EINVAL;
+    uint32_t buttons = atomic_load_explicit(&g_pad.buttons, memory_order_acquire);
+    uint32_t sticks = atomic_load_explicit(&g_pad.sticks, memory_order_relaxed);
+    uint32_t trig = atomic_load_explicit(&g_pad.trig_cnt, memory_order_relaxed);
     memset(data, 0, sizeof(*data));
-    data->buttons = g_pad.buttons;
-    data->lx = g_pad.lx; data->ly = g_pad.ly;
-    data->rx = g_pad.rx; data->ry = g_pad.ry;
-    data->l2 = g_pad.l2; data->r2 = g_pad.r2;
+    data->buttons = buttons;
+    data->lx = (uint8_t)(sticks & 0xFFu);
+    data->ly = (uint8_t)((sticks >> 8) & 0xFFu);
+    data->rx = (uint8_t)((sticks >> 16) & 0xFFu);
+    data->ry = (uint8_t)((sticks >> 24) & 0xFFu);
+    data->l2 = (uint8_t)(trig & 0xFFu);
+    data->r2 = (uint8_t)((trig >> 8) & 0xFFu);
     data->quat[3] = 1.0f;
     data->connected = 1u;
     data->timestamp = plat_time_ns() / 1000ULL;
-    data->count = g_pad.count;
+    data->count = (uint8_t)((trig >> 16) & 0xFFu);
     return 1;
 }
 static PS4_ABI int32_t pad_get_info(int32_t handle, void *info) {
     if (handle != 1 || !info) return ORBIS_KERNEL_ERROR_EINVAL;
-    memset(info, 0, 128);
-    ((uint8_t *)info)[28] = 1; /* connected */
+    OrbisPadControllerInfo *ci = (OrbisPadControllerInfo *)info;
+    memset(ci, 0, sizeof(*ci));
+    ci->touch_pixel_density = 44.86f;
+    ci->touch_res_x = 1920u;
+    ci->touch_res_y = 943u;
+    ci->deadzone_left = 13u;
+    ci->deadzone_right = 13u;
+    ci->connection_type = 0u;
+    ci->connected_count = 1u;
+    ci->connected = 1u;
+    ci->device_class = 0;
     return ORBIS_OK;
 }
 static PS4_ABI int32_t pad_ok_arg(int32_t handle, const void *p) {

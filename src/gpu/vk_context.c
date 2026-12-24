@@ -56,6 +56,16 @@ bool vk_ctx_init(VkContext *ctx, bool headless, const char *window_title, int wi
             vk_ctx_destroy(ctx);
             return false;
         }
+        int gp_count = 0;
+        SDL_JoystickID *gp_ids = SDL_GetGamepads(&gp_count);
+        if (gp_ids && gp_count > 0) {
+            ctx->sdl_gamepad = SDL_OpenGamepad(gp_ids[0]);
+            if (ctx->sdl_gamepad) {
+                LOG_INFO_MSG(LOG_CAT_VK, "Opened SDL3 gamepad: %s",
+                             SDL_GetGamepadName((SDL_Gamepad *)ctx->sdl_gamepad));
+            }
+        }
+        if (gp_ids) SDL_free(gp_ids);
     }
 
     VkApplicationInfo app = {
@@ -402,6 +412,10 @@ void vk_ctx_destroy(VkContext *ctx) {
         vkDestroySurfaceKHR(ctx->instance, ctx->surface, NULL);
     }
     if (ctx->instance) vkDestroyInstance(ctx->instance, NULL);
+    if (ctx->sdl_gamepad) {
+        SDL_CloseGamepad((SDL_Gamepad *)ctx->sdl_gamepad);
+        ctx->sdl_gamepad = NULL;
+    }
     if (ctx->sdl_window) SDL_DestroyWindow((SDL_Window *)ctx->sdl_window);
     if (ctx->sdl_initialized) SDL_Quit();
     memset(ctx, 0, sizeof(*ctx));
@@ -415,9 +429,109 @@ bool vk_ctx_poll_events(VkContext *ctx) {
             ctx->quit_requested = true;
         } else if (ev.type == SDL_EVENT_KEY_DOWN && ev.key.key == SDLK_ESCAPE) {
             ctx->quit_requested = true;
+        } else if (ev.type == SDL_EVENT_GAMEPAD_ADDED && !ctx->sdl_gamepad) {
+            ctx->sdl_gamepad = SDL_OpenGamepad(ev.gdevice.which);
+            if (ctx->sdl_gamepad) {
+                LOG_INFO_MSG(LOG_CAT_VK, "Gamepad connected: %s",
+                             SDL_GetGamepadName((SDL_Gamepad *)ctx->sdl_gamepad));
+            }
+        } else if (ev.type == SDL_EVENT_GAMEPAD_REMOVED && ctx->sdl_gamepad) {
+            SDL_Gamepad *cur = (SDL_Gamepad *)ctx->sdl_gamepad;
+            if (SDL_GetGamepadID(cur) == ev.gdevice.which) {
+                SDL_CloseGamepad(cur);
+                ctx->sdl_gamepad = NULL;
+            }
         }
     }
     return !ctx->quit_requested;
+}
+
+static uint8_t map_sdl_axis_u8(Sint16 v) {
+    if (v > -4096 && v < 4096) return 128u;
+    int scaled = ((int)v + 32768) >> 8;
+    if (scaled < 0) scaled = 0;
+    if (scaled > 255) scaled = 255;
+    return (uint8_t)scaled;
+}
+
+static uint8_t map_sdl_trigger_u8(Sint16 v) {
+    if (v <= 0) return 0u;
+    int scaled = (int)v >> 7;
+    if (scaled > 255) scaled = 255;
+    return (uint8_t)scaled;
+}
+
+void vk_ctx_poll_pad_state(VkContext *ctx, VkPadState *out) {
+    if (!out) return;
+    out->buttons = 0u;
+    out->lx = 128u; out->ly = 128u;
+    out->rx = 128u; out->ry = 128u;
+    out->l2 = 0u; out->r2 = 0u;
+    if (!ctx || !ctx->sdl_initialized) return;
+
+    int numkeys = 0;
+    const bool *keys = SDL_GetKeyboardState(&numkeys);
+    if (keys && numkeys > 0) {
+        #define KEY_DOWN(sc) ((sc) < numkeys && keys[(sc)])
+        if (KEY_DOWN(SDL_SCANCODE_RETURN) || KEY_DOWN(SDL_SCANCODE_SPACE) || KEY_DOWN(SDL_SCANCODE_Z)) {
+            out->buttons |= 0x00004000u; /* Cross */
+        }
+        if (KEY_DOWN(SDL_SCANCODE_BACKSPACE) || KEY_DOWN(SDL_SCANCODE_X)) {
+            out->buttons |= 0x00002000u; /* Circle */
+        }
+        if (KEY_DOWN(SDL_SCANCODE_C)) out->buttons |= 0x00008000u; /* Square */
+        if (KEY_DOWN(SDL_SCANCODE_V)) out->buttons |= 0x00001000u; /* Triangle */
+        if (KEY_DOWN(SDL_SCANCODE_TAB) || KEY_DOWN(SDL_SCANCODE_P)) {
+            out->buttons |= 0x00000008u; /* Options */
+        }
+        if (KEY_DOWN(SDL_SCANCODE_UP))    out->buttons |= 0x00000010u; /* D-Up */
+        if (KEY_DOWN(SDL_SCANCODE_RIGHT)) out->buttons |= 0x00000020u; /* D-Right */
+        if (KEY_DOWN(SDL_SCANCODE_DOWN))  out->buttons |= 0x00000040u; /* D-Down */
+        if (KEY_DOWN(SDL_SCANCODE_LEFT))  out->buttons |= 0x00000080u; /* D-Left */
+        if (KEY_DOWN(SDL_SCANCODE_Q))     out->buttons |= 0x00000400u; /* L1 */
+        if (KEY_DOWN(SDL_SCANCODE_E))     out->buttons |= 0x00000800u; /* R1 */
+        if (KEY_DOWN(SDL_SCANCODE_1)) { out->buttons |= 0x00000100u; out->l2 = 255u; } /* L2 */
+        if (KEY_DOWN(SDL_SCANCODE_3)) { out->buttons |= 0x00000200u; out->r2 = 255u; } /* R2 */
+        if (KEY_DOWN(SDL_SCANCODE_W)) out->ly = 0u;
+        if (KEY_DOWN(SDL_SCANCODE_S)) out->ly = 255u;
+        if (KEY_DOWN(SDL_SCANCODE_A)) out->lx = 0u;
+        if (KEY_DOWN(SDL_SCANCODE_D)) out->lx = 255u;
+        #undef KEY_DOWN
+    }
+
+    if (ctx->sdl_gamepad) {
+        SDL_Gamepad *gp = (SDL_Gamepad *)ctx->sdl_gamepad;
+        if (SDL_GetGamepadButton(gp, SDL_GAMEPAD_BUTTON_SOUTH))          out->buttons |= 0x00004000u;
+        if (SDL_GetGamepadButton(gp, SDL_GAMEPAD_BUTTON_EAST))           out->buttons |= 0x00002000u;
+        if (SDL_GetGamepadButton(gp, SDL_GAMEPAD_BUTTON_WEST))           out->buttons |= 0x00008000u;
+        if (SDL_GetGamepadButton(gp, SDL_GAMEPAD_BUTTON_NORTH))          out->buttons |= 0x00001000u;
+        if (SDL_GetGamepadButton(gp, SDL_GAMEPAD_BUTTON_START))          out->buttons |= 0x00000008u;
+        if (SDL_GetGamepadButton(gp, SDL_GAMEPAD_BUTTON_DPAD_UP))        out->buttons |= 0x00000010u;
+        if (SDL_GetGamepadButton(gp, SDL_GAMEPAD_BUTTON_DPAD_RIGHT))     out->buttons |= 0x00000020u;
+        if (SDL_GetGamepadButton(gp, SDL_GAMEPAD_BUTTON_DPAD_DOWN))      out->buttons |= 0x00000040u;
+        if (SDL_GetGamepadButton(gp, SDL_GAMEPAD_BUTTON_DPAD_LEFT))      out->buttons |= 0x00000080u;
+        if (SDL_GetGamepadButton(gp, SDL_GAMEPAD_BUTTON_LEFT_SHOULDER))  out->buttons |= 0x00000400u;
+        if (SDL_GetGamepadButton(gp, SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER)) out->buttons |= 0x00000800u;
+        if (SDL_GetGamepadButton(gp, SDL_GAMEPAD_BUTTON_LEFT_STICK))     out->buttons |= 0x00000002u;
+        if (SDL_GetGamepadButton(gp, SDL_GAMEPAD_BUTTON_RIGHT_STICK))    out->buttons |= 0x00000004u;
+        if (SDL_GetGamepadButton(gp, SDL_GAMEPAD_BUTTON_TOUCHPAD))       out->buttons |= 0x00100000u;
+
+        uint8_t glx = map_sdl_axis_u8(SDL_GetGamepadAxis(gp, SDL_GAMEPAD_AXIS_LEFTX));
+        uint8_t gly = map_sdl_axis_u8(SDL_GetGamepadAxis(gp, SDL_GAMEPAD_AXIS_LEFTY));
+        uint8_t grx = map_sdl_axis_u8(SDL_GetGamepadAxis(gp, SDL_GAMEPAD_AXIS_RIGHTX));
+        uint8_t gry = map_sdl_axis_u8(SDL_GetGamepadAxis(gp, SDL_GAMEPAD_AXIS_RIGHTY));
+        if (glx != 128u) out->lx = glx;
+        if (gly != 128u) out->ly = gly;
+        if (grx != 128u) out->rx = grx;
+        if (gry != 128u) out->ry = gry;
+
+        uint8_t gl2 = map_sdl_trigger_u8(SDL_GetGamepadAxis(gp, SDL_GAMEPAD_AXIS_LEFT_TRIGGER));
+        uint8_t gr2 = map_sdl_trigger_u8(SDL_GetGamepadAxis(gp, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER));
+        if (gl2 > out->l2) out->l2 = gl2;
+        if (gr2 > out->r2) out->r2 = gr2;
+        if (gl2 > 32u) out->buttons |= 0x00000100u;
+        if (gr2 > 32u) out->buttons |= 0x00000200u;
+    }
 }
 
 static bool ensure_staging_buffer(VkContext *ctx, VkDeviceSize needed) {

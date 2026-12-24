@@ -36,17 +36,33 @@ int main(void) {
     TEST_CHECK(set_tick(&dt, &tick) == ORBIS_OK);
     TEST_CHECK(dt.year == 2017 && dt.month == 11 && dt.day == 6 && dt.hour == 11);
 
-    /* Pad inject & read */
+    /* Pad ABI layout, inject/read, and controller info stack-canary guard */
+    TEST_CHECK(sizeof(OrbisPadData) == 0x78u);
+    TEST_CHECK(offsetof(OrbisPadData, connected) == 0x4Cu);
+    TEST_CHECK(sizeof(OrbisPadControllerInfo) == 0x20u);
+
     typedef int32_t (PS4_ABI *PadOpenFn)(int32_t, int32_t, int32_t, const void *);
     typedef int32_t (PS4_ABI *PadReadFn)(int32_t, OrbisPadData *, int32_t);
+    typedef int32_t (PS4_ABI *PadGetInfoFn)(int32_t, void *);
     PadOpenFn popen = (PadOpenFn)must_get(&reg, "libScePad", "libScePad", "xk0AcarP3V4");
     PadReadFn pread = (PadReadFn)must_get(&reg, "libScePad", "libScePad", "q1cHNfGycLI");
+    PadGetInfoFn pinfo = (PadGetInfoFn)must_get(&reg, "libScePad", "libScePad", "gjP9-KQzoUk");
     int32_t ph = popen(0x10000001, 0, 0, NULL);
     TEST_CHECK(ph == 1);
-    hle_pad_set_state(0x4000u, 200, 128, 128, 128, 0, 255);
+    hle_pad_set_state(ORBIS_PAD_BUTTON_CROSS, 200, 128, 128, 128, 0, 255);
     OrbisPadData pd;
     TEST_CHECK(pread(ph, &pd, 1) == 1);
-    TEST_CHECK(pd.buttons == 0x4000u && pd.lx == 200 && pd.r2 == 255 && pd.connected == 1);
+    TEST_CHECK(pd.buttons == ORBIS_PAD_BUTTON_CROSS && pd.lx == 200 && pd.r2 == 255 && pd.connected == 1);
+
+    struct {
+        OrbisPadControllerInfo info;
+        uint64_t guard;
+    } info_box;
+    info_box.guard = 0xDEADBEEFCAFEBABEULL;
+    TEST_CHECK(pinfo(ph, &info_box.info) == ORBIS_OK);
+    TEST_CHECK(info_box.guard == 0xDEADBEEFCAFEBABEULL);
+    TEST_CHECK(info_box.info.touch_res_x == 1920u && info_box.info.touch_res_y == 943u);
+    TEST_CHECK(info_box.info.connected == 1u && info_box.info.connected_count == 1u);
 
     /* PNG IHDR header parser */
     typedef int32_t (PS4_ABI *ImgParseFn)(const uint8_t *, uint32_t, OrbisImageInfo *);

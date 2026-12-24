@@ -1,6 +1,7 @@
 #include "core/log.h"
 #include "gpu/video_core.h"
 #include "gpu/vk_context.h"
+#include "hle/pad_input.h"
 #include "runtime/runtime.h"
 
 #include <stdio.h>
@@ -29,6 +30,7 @@ typedef struct FlipCtx {
     VideoCore *vc;
     const char *dump_frame_path;
     uint64_t dump_frame_index;
+    uint64_t auto_press_flip;
     uint64_t flip_seen;
     bool dumped_once;
     bool use_window;
@@ -49,13 +51,14 @@ static void print_gpu_stats(FILE *fp, const RuntimeContext *rt, const VideoCore 
     if (vc) {
         VideoCoreStats vcs;
         vc_get_stats(vc, &vcs);
-        fprintf(fp, "VideoCore  : draws=%llu skipped=%llu resolves=%llu clears=%llu pipes=%llu "
+        fprintf(fp, "VideoCore  : draws=%llu skipped=%llu resolves=%llu clears=%llu flushes=%llu pipes=%llu "
                 "sh_ok=%llu sh_fb=%llu sh_hit=%llu sh_miss=%llu rts=%llu tex=%llu bc=%llu "
                 "ind_tex=%llu rt_reuse=%llu pres_rt=%llu pres_fb=%llu\n",
                 (unsigned long long)vcs.draws_executed,
                 (unsigned long long)vcs.draws_skipped,
                 (unsigned long long)vcs.cb_resolves,
                 (unsigned long long)vcs.rt_clears,
+                (unsigned long long)vcs.frame_flushes,
                 (unsigned long long)vcs.graphics_pipelines_created,
                 (unsigned long long)vcs.shader_compile_ok,
                 (unsigned long long)vcs.shader_compile_fallbacks,
@@ -101,6 +104,9 @@ static void on_video_out_flip(void *udata,
         if (!vk_ctx_poll_events(fc->vk)) {
             _Exit(0);
         }
+        VkPadState ps;
+        vk_ctx_poll_pad_state(fc->vk, &ps);
+        hle_pad_set_state(ps.buttons, ps.lx, ps.ly, ps.rx, ps.ry, ps.l2, ps.r2);
         if (fc->vc) {
             if (slot) {
                 (void)vc_present_guest_buffer(fc->vc, slot->left_addr,
@@ -113,6 +119,18 @@ static void on_video_out_flip(void *udata,
             (void)vk_ctx_present_rgba8(fc->vk, slot->left_addr,
                                        slot->attr.width, slot->attr.height,
                                        slot->attr.pitch_in_pixel);
+        }
+    } else {
+        if (fc->auto_press_flip > 0u) {
+            if (fc->flip_seen >= fc->auto_press_flip && fc->flip_seen < fc->auto_press_flip + 15u) {
+                hle_pad_set_state(ORBIS_PAD_BUTTON_CROSS | ORBIS_PAD_BUTTON_OPTIONS,
+                                  128u, 128u, 128u, 128u, 0u, 0u);
+            } else if (fc->flip_seen == fc->auto_press_flip + 15u) {
+                hle_pad_set_state(0u, 128u, 128u, 128u, 128u, 0u, 0u);
+            }
+        }
+        if (fc->vc) {
+            vc_flush(fc->vc);
         }
     }
     if (fc->dump_frame_path && !fc->dumped_once && fc->vc &&
@@ -139,7 +157,7 @@ int main(int argc, char **argv) {
                 "Usage: %s <ps4_game_dir> [--user-dir <dir>] "
                 "[--stage link|libc|prx|eboot] [--log debug|info|warn|error] "
                 "[--timeout-ms <ms>] [--dump-pm4 <path>] [--dump-frame <path.ppm>] "
-                "[--dump-frame-index <N>] [--gpu] [--window] [--no-fs-patch]\n",
+                "[--dump-frame-index <N>] [--auto-press-flip <N>] [--gpu] [--window] [--no-fs-patch]\n",
                 argc > 0 ? argv[0] : "mlb17-run");
         return 2;
     }
@@ -153,6 +171,7 @@ int main(int argc, char **argv) {
     bool use_gpu = false;
     const char *dump_frame_path = NULL;
     uint64_t dump_frame_index = 30u;
+    uint64_t auto_press_flip = 0u;
 
     for (int i = 2; i < argc; ++i) {
         if (strcmp(argv[i], "--user-dir") == 0 && i + 1 < argc) {
@@ -176,6 +195,8 @@ int main(int argc, char **argv) {
             use_gpu = true;
         } else if (strcmp(argv[i], "--dump-frame-index") == 0 && i + 1 < argc) {
             dump_frame_index = strtoull(argv[++i], NULL, 10);
+        } else if (strcmp(argv[i], "--auto-press-flip") == 0 && i + 1 < argc) {
+            auto_press_flip = strtoull(argv[++i], NULL, 10);
         } else if (strcmp(argv[i], "--gpu") == 0) {
             use_gpu = true;
         } else if (strcmp(argv[i], "--window") == 0) {
@@ -221,6 +242,7 @@ int main(int argc, char **argv) {
         .vc = vc,
         .dump_frame_path = dump_frame_path,
         .dump_frame_index = dump_frame_index,
+        .auto_press_flip = auto_press_flip,
         .flip_seen = 0u,
         .dumped_once = false,
         .use_window = use_window
