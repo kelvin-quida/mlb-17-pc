@@ -95,6 +95,15 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/loader/self_elf.c")
     target_link_libraries(mlb17_loader PUBLIC mlb17_core)
 endif()
 
+# PM4 command processor library (shared cleanly between HLE GnmDriver and GPU backend)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/pm4.c")
+    add_library(mlb17_pm4 STATIC
+        src/gpu/pm4.c
+    )
+    target_include_directories(mlb17_pm4 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(mlb17_pm4 PUBLIC mlb17_core)
+endif()
+
 # HLE runtime library (Step 4+)
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/hle/vmem.c")
     add_library(mlb17_hle STATIC
@@ -103,23 +112,24 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/hle/vmem.c")
         src/hle/thread.c
         src/hle/vfs.c
         src/hle/hle_registry.c
-        $<$<BOOL:TRUE>:src/hle/libkernel_ext.c>
-        $<$<BOOL:TRUE>:src/hle/libc_internal.c>
-        $<$<BOOL:TRUE>:src/hle/json2.c>
+        src/hle/libkernel_ext.c
+        src/hle/libc_internal.c
+        src/hle/json2.c
+        src/hle/video_out.c
+        src/hle/gnm_driver.c
     )
     target_include_directories(mlb17_hle PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
-    target_link_libraries(mlb17_hle PUBLIC mlb17_core mlb17_loader)
+    target_link_libraries(mlb17_hle PUBLIC mlb17_core mlb17_loader mlb17_pm4)
 endif()
 
 # GPU foundation library (Step 5+)
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/pm4.c")
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/vk_context.c")
     add_library(mlb17_gpu STATIC
-        src/gpu/pm4.c
         src/gpu/gcn_decoder.c
         src/gpu/vk_context.c
     )
     target_include_directories(mlb17_gpu PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
-    target_link_libraries(mlb17_gpu PUBLIC mlb17_core Vulkan::Vulkan SDL3::SDL3)
+    target_link_libraries(mlb17_gpu PUBLIC mlb17_core mlb17_pm4 Vulkan::Vulkan SDL3::SDL3)
 endif()
 
 # Read-only game inspection CLI (Step 5+)
@@ -172,6 +182,12 @@ if(MLB17_BUILD_TESTS)
         add_executable(test_hle_json2 tests/test_hle_json2.c)
         target_link_libraries(test_hle_json2 PRIVATE mlb17_hle mlb17_loader mlb17_core)
         add_test(NAME hle_json2 COMMAND test_hle_json2)
+    endif()
+
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_hle_video_gnm.c")
+        add_executable(test_hle_video_gnm tests/test_hle_video_gnm.c)
+        target_link_libraries(test_hle_video_gnm PRIVATE mlb17_hle mlb17_pm4 mlb17_loader mlb17_core)
+        add_test(NAME hle_video_gnm COMMAND test_hle_video_gnm)
     endif()
 
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_pm4_gpu.c")

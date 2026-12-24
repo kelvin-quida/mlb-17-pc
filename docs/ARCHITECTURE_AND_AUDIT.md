@@ -81,15 +81,18 @@ Across `eboot.bin`, `libc.prx`, `libSceFios2.prx`, and `PS4\ffmpeg.prx` (excludi
 
 | Module / Library | Gap Details | Priority |
 |---|---|---|
-| `libSceGnmDriver` (85 total) | SDK 3.50/4.00 entry points (`sceGnmDrawInitToDefaultContextState400`, `sceGnmDrawInitDefaultHardwareState350`, `sceGnmSetPsShader350`, `sceGnmUpdatePsShader350`), mip-stats report APIs (`sceGnmSetupMipStatsReport`, `Disable`, `RequestAndReset`), workload streams (`sceGnm*Workload*`), plus 3 unknown NIDs: `5q95ravnueg`, `URDgJcXhQOs`, `f5QQLp9rzGk` | **Critical (Phase 2)** |
-| `libkernel` (module inspection / signals / mlock) | `sceKernelGetModuleList`, `sceKernelGetModuleInfo`, `sceKernelGetModuleInfoFromAddr`, `sceKernelGetModuleInfoForUnwind`, `sceKernelInternalMemoryGetModuleSegmentInfo`, `sceKernelMlock`, `msync`, `sigreturn`, `_is_signal_return`, unknown `Xjoosiw+XPI` | **High (Phase 2)** |
-| `libSceVideoOut` / `libSceHmd` | `sceVideoOutRegisterStereoBuffers` and 2 `libSceHmd` imports (PS VR queries) | Medium |
+| `libSceGnmDriver` (85 total) | **[VERIFIED — Phase 2.2]** **85/85 implemented & tested** (`src/hle/gnm_driver.c`), incl. SDK 3.50/4.00 entry points, mip-stats, workloads, and newly resolved NIDs: `5q95ravnueg` = `sceGnmDrawIndexIndirectMulti`, `URDgJcXhQOs` = `sceGnmInsertThreadTraceMarker`, `f5QQLp9rzGk` = `sceGnmDrawIndirectMulti` | Complete (HLE/PM4) |
+| `libkernel` + `libScePosix` (166 total) | **[VERIFIED — Phase 2.2]** **166/166 implemented & tested** (`src/hle/libkernel_ext.c`), incl. module inspection, unwind, signals, and newly resolved NID: `Xjoosiw+XPI` = `sceKernelUuidCreate` | Complete |
+| `libSceLibcInternal(+Ext)` (17 total) | **[VERIFIED — Phase 2.2]** **17/17 implemented & tested** (`src/hle/libc_internal.c`) | Complete |
+| `libSceJson2` (26 total) | **[VERIFIED — Phase 2.2]** **26/26 implemented & tested** (`src/hle/json2.c`), incl. newly resolved NID: `gLzCc67aTbw` = `_ZN3sce4Json5Value10referValueEm` | Complete |
+| `libSceVideoOut` (14 total) | **[VERIFIED — Phase 2.2]** **14/14 implemented & tested** (`src/hle/video_out.c`), incl. `sceVideoOutRegisterStereoBuffers` | Complete |
+| `libSceHmd` (2) | PS VR queries | Low |
 | `libSceNpManager` | Legacy async `"A"` APIs (`sceNpCheckNpAvailabilityA`, `sceNpGetParentalControlInfoA`, `sceNpRegisterStateCallbackA`, `sceNpUnregisterStateCallbackA`, `sceNpCreateRequest`, unknown `a8R9-75u4iM`) | Medium (Offline errors) |
 | `libSceAjm` | `sceAjmDecMp3ParseFrame` (USB custom music support) | Low–Medium |
 | `libSceNet` / `Ssl` / `NpWebApi` / `NpSignaling` | `sceNetGetMacAddress`, `sceNetGetSockInfo`, `sceSslGetSerialNumber`, `sceNpSignalingTerminateConnection`, 4 unknown `libSceNpWebApi` NIDs | Low (Offline errors) |
-| `libSceAppContentUtil` / `libSceUlt` / Misc | `sceAppContentInitialize`, `sceAppContentAppParamGetInt`, 1 `libSceUlt`, plus single unknown NIDs in `libGameCustomDataDialog` (`5TvttyRuU84`), `libSceAudio3d` (`Im+jOoa5WAI`), `libSceContentExport` (`FzEWeYnAFlI`), `libSceDiscMap` (`fJgP+wqifno`), `libSceSystemService` (`tPfQU2pD4-M`), `libSceJson2` (`gLzCc67aTbw`) | Resolve via binary/contract analysis |
+| `libSceAppContentUtil` / `libSceUlt` / Misc | `sceAppContentInitialize`, `sceAppContentAppParamGetInt`, 1 `libSceUlt`, plus single unknown NIDs in `libGameCustomDataDialog` (`5TvttyRuU84`), `libSceAudio3d` (`Im+jOoa5WAI`), `libSceContentExport` (`FzEWeYnAFlI`), `libSceSystemService` (`tPfQU2pD4-M`); note `fJgP+wqifno` verified as `libSceDiscMap` query in `show23-0.2.0` | Resolve in Phase 2.3 |
 
-**[HYPOTHESIS]** Several of the unknown NIDs (`5q95ravnueg`, `URDgJcXhQOs`, `f5QQLp9rzGk`, `Xjoosiw+XPI`, etc.) are SDK 4.00-specific or deprecated internal helpers that may never be reached in offline Exhibition; they must NOT be stubbed blindly — instead, the loader will halt or explicitly log caller context when invoked.
+**[HYPOTHESIS]** The remaining unknown NIDs (`5TvttyRuU84`, `Im+jOoa5WAI`, `FzEWeYnAFlI`, `tPfQU2pD4-M`, `a8R9-75u4iM`, etc.) belong to offline/auxiliary console services; they must NOT be stubbed blindly — instead, the loader will halt or explicitly log caller context when invoked.
 
 ---
 

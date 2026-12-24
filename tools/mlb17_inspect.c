@@ -1,5 +1,10 @@
 #include "core/log.h"
+#include "hle/gnm_driver.h"
 #include "hle/hle_registry.h"
+#include "hle/json2.h"
+#include "hle/libc_internal.h"
+#include "hle/libkernel_ext.h"
+#include "hle/video_out.h"
 #include "loader/module_manager.h"
 #include "loader/nid.h"
 #include "loader/param_sfo.h"
@@ -56,8 +61,13 @@ int main(int argc, char **argv) {
     printf("USB Dirs   : %s\n", sfo.usb_dir_list[0] ? sfo.usb_dir_list : "-");
 
     NidRegistry reg;
-    if (!nid_registry_init(&reg, 256)) return 1;
-    size_t hle_syms = hle_register_core_symbols(&reg);
+    if (!nid_registry_init(&reg, 1024)) return 1;
+    size_t hle_syms = 0;
+    hle_syms += hle_register_kernel_ext_symbols(&reg);
+    hle_syms += hle_register_libc_internal_symbols(&reg);
+    hle_syms += hle_register_json2_symbols(&reg);
+    hle_syms += hle_register_video_out_symbols(&reg);
+    hle_syms += hle_register_gnm_driver_symbols(&reg);
 
     ModuleManager mgr;
     modmgr_init(&mgr, &reg);
