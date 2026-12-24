@@ -274,3 +274,32 @@ Controlled via CMake option `MLB17_ENABLE_DIAGNOSTICS` (`ON` in `windows-diag`, 
 3. **Phase 2 — Full Recompiler Integration & Boot Bring-up**: Integrate `shadPS4` GCN→SPIR-V recompiler + `sirit` + `VMA` + `Zydis` SSE4a patcher, implement missing SDK 4.00 `GnmDriver`/`kernel` contracts, link `libc.prx`/`libSceFios2.prx`/`PS4/ffmpeg.prx`, and boot `eboot.bin` incrementally to title screen.
 4. **Phase 3 — Gameplay Stabilization & Measurement-Driven Optimization**: Fix root causes from diagnostic logs/breadcrumbs, implement `IT_GET_LOD_STATS` if triggered, batching/descriptor caching/pipeline prewarming, optimize hot paths proven by profiler percentiles.
 5. **Phase 4 — Future Enhancements (Post-Stabilization Only)**: Internal resolution scale, unlocked FPS with correct timestep, FSR, ultrawide, custom graphics settings, persistent shader cache, cross-vendor GPU validation, native Linux CI/build, and launcher integration.
+
+---
+
+## 9. Phase 4.2 — Live Boot Bring-Up Root Causes & Verified Metrics **[VERIFIED]**
+
+### Root Causes Diagnosed & Fixed
+
+| Symptom | Verified Root Cause | Fix |
+|---|---|---|
+| Stall at `LOADINGBALL.TX4` (`eboot+0x542818` infinite loop) | 1 MiB read buffer in demand-paged `MEM_RESERVE` heap caused Win32 `NtReadFile` (`_read`) to fail without triggering user-mode VEH | `hle_vmem_ensure_committed` + `modmgr_ensure_committed` before VFS read/pread/write/pwrite + `VfsStats` tracking |
+| Silent `0xC0000005` at `eboot+0x1155624` (`RBP - RSP = 0x101B0`) | PS4 ELF omits Windows `__chkstk`; 66 KiB stack frame jumped past Windows's 4 KiB stack guard page | Pre-committed 4 MiB main stack (`/STACK:4194304,4194304`) and 1 MiB worker thread stacks (`CreateThread`) |
+| `PM4 submit[0] failed: -2` (`PM4_ERR_TRUNCATED`) on Submit #3 | `sceGnmInsertPopMarker` wrote 2 dwords into an 18-dword DCB slot, leaving uninitialized tail garbage | Pad remaining reserved DCB dwords in `emit_type3` with `PM4_TYPE_2` NOPs (`0x80000000`) |
+| `scePthreadExit` returning into `ud2` (`eboot+0x10fcb85`) | Thread exit wrapper returned to guest instead of terminating host thread | Real `hle_thread_exit` calling key destructors + `ExitThread(0)` / `pthread_exit(ret)` |
+| `libSceFios2` `S_IFMT` (`0xF000`) stat checks failing | `OrbisKernelStat.st_mode` (`+0x08`) was zeroed | Exact 120-byte FreeBSD/PS4 `OrbisKernelStat` with `_Static_assert` and `fill_orbis_stat()` |
+| Sync handle pool exhaustion (`g_mutexes[256]`, etc.) | Fixed static arrays capped concurrent sync objects | Dynamic `calloc`/`free` handles + FreeBSD lazy init (`NULL` handle) |
+| SCREAM/BRB init crash at `eboot+0x82119` (`int 0x41`) | `sceKernelVirtualQuery` did not populate the 72-byte `OrbisKernelVirtualQueryInfo` (`flags`, `memory_type`, `name`, `FIND_NEXT`); `OrbisAudioOutSystemState.channels` was 0; `AUDIO_MAX_PORTS=8` (BRB opens up to 15) and `AUDIO3D_MAX_OBJS=64` (BRB supports 512) | Implemented 72-byte `OrbisKernelVirtualQueryInfo` + `hle_virtual_query_ex`, `AUDIO_MAX_PORTS=32`, `AUDIO3D_MAX_OBJS=512`, `OrbisAudioOutSystemState` (`channels=2`, `loudness=-70.0f`) |
+| Access violation inside `ajm_batch_start` (`WRITE` at `0x28`) | `libSceAjm` batch job & start/wait wrappers used wrong SysV ABI parameter order vs `eboot+0xf0b9d..0xf0dbc` | Exact signatures for `sceAjmBatchJobInlineBuffer`, `ControlBufferRa`, `RunSplitBufferRa`, `BatchStartBuffer` (6 args), and `BatchWait` (4 args) with atomic IDs |
+
+### Verified Live Boot Telemetry (`mlb17-run.exe "D:\mlb17\CUSA06387" --stage eboot`)
+
+- **6 s headless watchdog run (`--timeout-ms 6000`)**:
+  - Exit code `0` (zero fatal exceptions, zero unhandled faults).
+  - **42** tracked live threads (including `SceFios*`, `Display Engine`, `flipDisplay`, `kickCompletion`, `MainMultiTask`, `DataStream`, `BinkAsy2/4`, `Kinematics`, `brbDriver`, `brbClient`).
+  - **321** VideoOut flips (`cur_buf=2`, `last_arg=320`) — steady ~60 Hz pacing.
+  - **55,266** PM4 packets processed (`eop=331`, `eos=11`, `acquire=11`, `unknown=0`), **972,848 B** captured across **342** submits (`SET_CONTEXT_REG=39,303`, `SET_SH_REG=3,003`, `NOP=6,080`, `TYPE_2=5,496`, `IT_OP 0x2F=342`, `0x2A=341`).
+  - **VFS**: `opens=26 closes=25 reads=14 (1,441,792 B) preads=2,481 (239,892,650 B) read_err=0 pread_err=0 stats=74`.
+  - **VEH**: `fs=0 sse4a=0 vmem=7,134 bss=158 unhandled=0`.
+- **3 s windowed run (`--window --timeout-ms 3000`, AMD Radeon RX 6650 XT, Vulkan 1.4.315, SDL3 swapchain)**:
+  - Exit code `0`, **180** flips (~60 FPS), **30,780** PM4 packets, **39** tracked threads, `unhandled=0`.

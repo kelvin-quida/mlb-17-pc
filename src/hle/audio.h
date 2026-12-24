@@ -20,6 +20,14 @@ typedef struct OrbisAudioOutPortState {
     uint64_t reserved64[2];
 } OrbisAudioOutPortState;
 
+typedef struct OrbisAudioOutSystemState {
+    float loudness;
+    uint8_t channels;
+    uint8_t reserved[3];
+    uint32_t dim;
+    uint8_t reserved2[20];
+} OrbisAudioOutSystemState;
+
 typedef struct OrbisAudio3dOpenParameters {
     uint64_t size;
     uint32_t granularity;

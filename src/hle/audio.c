@@ -1,12 +1,13 @@
 #include "hle/audio.h"
+#include "core/log.h"
 #include "core/orbis_error.h"
 #include "core/platform.h"
 
 #include <string.h>
 
-#define AUDIO_MAX_PORTS 8u
+#define AUDIO_MAX_PORTS 32u
 #define AUDIO3D_MAX_PORTS 4u
-#define AUDIO3D_MAX_OBJS  64u
+#define AUDIO3D_MAX_OBJS  512u
 
 #define ORBIS_AUDIO_OUT_ERROR_INVALID_PORT ((int32_t)0x80260003)
 #define ORBIS_AUDIO_OUT_ERROR_PORT_FULL    ((int32_t)0x80260006)
@@ -43,7 +44,10 @@ static PS4_ABI int32_t ao_open(int32_t uid, int32_t type, int32_t idx, uint32_t 
             g_ao[i].freq = freq;
             g_ao[i].param = param;
             for (int c = 0; c < 8; ++c) g_ao[i].vol[c] = 32768;
-            return (int32_t)(i + 1);
+            int32_t handle = (int32_t)(i + 1);
+            LOG_DEBUG_MSG(LOG_CAT_HLE, "sceAudioOutOpen(uid=0x%x type=%d idx=%d len=%u freq=%u param=0x%x) -> %d",
+                          (unsigned)uid, type, idx, len, freq, param, handle);
+            return handle;
         }
     }
     return ORBIS_AUDIO_OUT_ERROR_PORT_FULL;
@@ -51,6 +55,7 @@ static PS4_ABI int32_t ao_open(int32_t uid, int32_t type, int32_t idx, uint32_t 
 static PS4_ABI int32_t ao_close(int32_t h) {
     if (h < 1 || h > (int32_t)AUDIO_MAX_PORTS || !g_ao[h - 1].open) return ORBIS_AUDIO_OUT_ERROR_INVALID_PORT;
     g_ao[h - 1].open = false;
+    LOG_DEBUG_MSG(LOG_CAT_HLE, "sceAudioOutClose(handle=%d) -> 0", h);
     return ORBIS_OK;
 }
 static PS4_ABI int32_t ao_output(int32_t h, const void *ptr) {
@@ -79,9 +84,12 @@ static PS4_ABI int32_t ao_get_port_state(int32_t h, OrbisAudioOutPortState *st) 
     st->volume = 127;
     return ORBIS_OK;
 }
-static PS4_ABI int32_t ao_get_sys_state(void *st) {
+static PS4_ABI int32_t ao_get_sys_state(OrbisAudioOutSystemState *st) {
     if (!st) return ORBIS_KERNEL_ERROR_EINVAL;
-    memset(st, 0, 32);
+    memset(st, 0, sizeof(*st));
+    st->loudness = -70.0f;
+    st->channels = 2u;
+    st->dim = 0u;
     return ORBIS_OK;
 }
 static PS4_ABI int32_t ao_master_init(uint32_t flag) { (void)flag; return ORBIS_OK; }
@@ -121,6 +129,8 @@ static PS4_ABI int32_t a3d_port_open(int32_t uid, const OrbisAudio3dOpenParamete
             g_a3d[i].granularity = p->granularity ? p->granularity : 256u;
             g_a3d[i].queue_depth = p->queue_depth ? p->queue_depth : 2u;
             *out_port = i + 1;
+            LOG_DEBUG_MSG(LOG_CAT_HLE, "sceAudio3dPortOpen(uid=0x%x gran=%u rate=%u max_obj=%u q=%u) -> %u",
+                          (unsigned)uid, p->granularity, p->rate, p->max_objects, p->queue_depth, *out_port);
             return ORBIS_OK;
         }
     }

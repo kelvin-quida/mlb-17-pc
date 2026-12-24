@@ -1,21 +1,24 @@
 #include "hle/ajm.h"
+#include "core/log.h"
 #include "core/orbis_error.h"
 #include "core/platform.h"
 
+#include <stdatomic.h>
 #include <string.h>
 
 #define AJM_MAX_INSTANCES 64u
 #define ORBIS_AJM_ERROR_INVALID_PARAM ((int32_t)0x80510002)
 #define ORBIS_AJM_ERROR_BAD_FRAME     ((int32_t)0x80510010)
 
-static uint32_t g_next_ctx = 1;
-static uint32_t g_next_batch = 1;
+static _Atomic uint32_t g_next_ctx = 1;
+static _Atomic uint32_t g_next_batch = 1;
 static struct { bool used; uint32_t codec; } g_inst[AJM_MAX_INSTANCES];
 
 static PS4_ABI int32_t ajm_init(int64_t reserved, uint32_t *out_ctx) {
     (void)reserved;
     if (!out_ctx) return ORBIS_AJM_ERROR_INVALID_PARAM;
-    *out_ctx = g_next_ctx++;
+    *out_ctx = atomic_fetch_add_explicit(&g_next_ctx, 1u, memory_order_relaxed);
+    LOG_DEBUG_MSG(LOG_CAT_HLE, "sceAjmInitialize() -> ctx=%u", *out_ctx);
     return ORBIS_OK;
 }
 static PS4_ABI int32_t ajm_fin(uint32_t ctx) { return ctx > 0 ? ORBIS_OK : ORBIS_AJM_ERROR_INVALID_PARAM; }
@@ -54,21 +57,52 @@ static PS4_ABI int32_t ajm_inst_destroy(uint32_t ctx, uint32_t inst) {
     g_inst[inst - 1].used = false;
     return ORBIS_OK;
 }
-static PS4_ABI int32_t ajm_batch_ok(void *batch, uint32_t inst, uint32_t flags, const void *a, size_t b, void *c) {
-    (void)inst; (void)flags; (void)a; (void)b; (void)c;
-    return batch ? ORBIS_OK : ORBIS_AJM_ERROR_INVALID_PARAM;
-}
-static PS4_ABI int32_t ajm_batch_start(uint32_t ctx, void *info, uint32_t prio, uint32_t *out_err, uint32_t *out_id) {
-    (void)info; (void)prio;
-    if (!ctx || !out_id) return ORBIS_AJM_ERROR_INVALID_PARAM;
-    if (out_err) *out_err = 0;
-    *out_id = g_next_batch++;
+static PS4_ABI int32_t ajm_batch_job_inline_buffer(void *pBuffer, const void *pData,
+                                                   size_t szSize, const void **ppOutAddr) {
+    if (!pBuffer) return ORBIS_AJM_ERROR_INVALID_PARAM;
+    uint8_t *dst = (uint8_t *)pBuffer + 8;
+    if (pData && szSize > 0) {
+        memcpy(dst, pData, szSize);
+    }
+    if (ppOutAddr) *ppOutAddr = dst;
     return ORBIS_OK;
 }
-static PS4_ABI int32_t ajm_batch_wait(uint32_t ctx, uint32_t id, uint32_t tmo, uint32_t *out_err) {
+static PS4_ABI int32_t ajm_batch_job_control_buffer_ra(void *pBuffer, uint32_t uiInstance,
+                                                       uint64_t uiFlags, const void *pSidebandInput,
+                                                       size_t szSidebandInputSize, void *pSidebandOutput,
+                                                       size_t szSidebandOutputSize, void *pReturnAddress) {
+    (void)uiInstance; (void)uiFlags; (void)pSidebandInput; (void)szSidebandInputSize; (void)pReturnAddress;
+    if (!pBuffer) return ORBIS_AJM_ERROR_INVALID_PARAM;
+    if (pSidebandOutput && szSidebandOutputSize > 0) {
+        memset(pSidebandOutput, 0, szSidebandOutputSize);
+    }
+    return ORBIS_OK;
+}
+static PS4_ABI int32_t ajm_batch_job_run_split_buffer_ra(void *pBuffer, uint32_t uiInstance,
+                                                         uint64_t uiFlags, const void *pInputDesc,
+                                                         size_t nInputDesc, const void *pOutputDesc,
+                                                         size_t nOutputDesc, void *pSidebandOutput,
+                                                         size_t szSidebandOutputSize, void *pReturnAddress) {
+    (void)uiInstance; (void)uiFlags; (void)pInputDesc; (void)nInputDesc;
+    (void)pOutputDesc; (void)nOutputDesc; (void)pReturnAddress;
+    if (!pBuffer) return ORBIS_AJM_ERROR_INVALID_PARAM;
+    if (pSidebandOutput && szSidebandOutputSize > 0) {
+        memset(pSidebandOutput, 0, szSidebandOutputSize);
+    }
+    return ORBIS_OK;
+}
+static PS4_ABI int32_t ajm_batch_start(uint32_t ctx, const void *pBatch, size_t szBatchSize,
+                                       int32_t iPriority, void *pBatchError, uint32_t *pBatchId) {
+    (void)pBatch; (void)szBatchSize; (void)iPriority;
+    if (!ctx || !pBatchId) return ORBIS_AJM_ERROR_INVALID_PARAM;
+    if (pBatchError) memset(pBatchError, 0, 32);
+    *pBatchId = atomic_fetch_add_explicit(&g_next_batch, 1u, memory_order_relaxed);
+    return ORBIS_OK;
+}
+static PS4_ABI int32_t ajm_batch_wait(uint32_t ctx, uint32_t id, uint32_t tmo, void *pBatchError) {
     (void)tmo;
     if (!ctx || !id) return ORBIS_AJM_ERROR_INVALID_PARAM;
-    if (out_err) *out_err = 0;
+    if (pBatchError) memset(pBatchError, 0, 32);
     return ORBIS_OK;
 }
 static PS4_ABI int32_t ajm_batch_err_dump(uint32_t ctx, const void *batch, const void *err) {
@@ -132,9 +166,9 @@ size_t hle_register_ajm_symbols(NidRegistry *reg) {
         { "pIpGiaYkHkM", "sceAjmMemoryUnregister",       (void *)&ajm_mem_unreg },
         { "AxoDrINp4J8", "sceAjmInstanceCreate",         (void *)&ajm_inst_create },
         { "RbLbuKv8zho", "sceAjmInstanceDestroy",        (void *)&ajm_inst_destroy },
-        { "dmDybN--Fn8", "sceAjmBatchJobControlBufferRa",(void *)&ajm_batch_ok },
-        { "7jdAXK+2fMo", "sceAjmBatchJobRunSplitBufferRa",(void *)&ajm_batch_ok },
-        { "stlghnic3Jc", "sceAjmBatchJobInlineBuffer",   (void *)&ajm_batch_ok },
+        { "dmDybN--Fn8", "sceAjmBatchJobControlBufferRa",(void *)&ajm_batch_job_control_buffer_ra },
+        { "7jdAXK+2fMo", "sceAjmBatchJobRunSplitBufferRa",(void *)&ajm_batch_job_run_split_buffer_ra },
+        { "stlghnic3Jc", "sceAjmBatchJobInlineBuffer",   (void *)&ajm_batch_job_inline_buffer },
         { "fFFkk0xfGWs", "sceAjmBatchStartBuffer",       (void *)&ajm_batch_start },
         { "-qLsfDAywIY", "sceAjmBatchWait",              (void *)&ajm_batch_wait },
         { "WfAiBW8Wcek", "sceAjmBatchErrorDump",         (void *)&ajm_batch_err_dump },
