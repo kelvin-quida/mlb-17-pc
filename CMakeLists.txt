@@ -175,6 +175,8 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/hle/vmem.c")
         src/hle/imagedec.c
         src/hle/audio.c
         src/hle/ajm.c
+        src/hle/net_offline.c
+        src/hle/dialogs_aux.c
     )
     target_include_directories(mlb17_hle PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_link_libraries(mlb17_hle PUBLIC mlb17_core mlb17_loader mlb17_pm4)
@@ -267,6 +269,12 @@ if(MLB17_BUILD_TESTS)
         add_executable(test_hle_audio_ajm tests/test_hle_audio_ajm.c)
         target_link_libraries(test_hle_audio_ajm PRIVATE mlb17_hle mlb17_loader mlb17_core)
         add_test(NAME hle_audio_ajm COMMAND test_hle_audio_ajm)
+    endif()
+
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_hle_net_dialogs.c")
+        add_executable(test_hle_net_dialogs tests/test_hle_net_dialogs.c)
+        target_link_libraries(test_hle_net_dialogs PRIVATE mlb17_hle mlb17_loader mlb17_core)
+        add_test(NAME hle_net_dialogs COMMAND test_hle_net_dialogs)
     endif()
 
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_cpu_patch_zydis.c" AND TARGET mlb17_cpu)
