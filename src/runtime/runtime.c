@@ -30,8 +30,8 @@
 #define rt_mkdir(p) mkdir((p), 0755)
 #endif
 
-#define RT_DEFAULT_ARENA_BYTES  (4ULL * 1024ULL * 1024ULL * 1024ULL)
-#define RT_DEFAULT_DIRECT_BYTES (4ULL * 1024ULL * 1024ULL * 1024ULL)
+#define RT_DEFAULT_ARENA_BYTES  (8ULL * 1024ULL * 1024ULL * 1024ULL)
+#define RT_DEFAULT_DIRECT_BYTES 0x120000000ULL /* 4.5 GiB base PS4 direct memory */
 #define RT_TCB_SIZE             0x100u
 #define RT_DEFAULT_CANARY       0x595E9FBD94FDA700ULL
 
@@ -351,6 +351,20 @@ static LONG CALLBACK runtime_veh_handler(EXCEPTION_POINTERS *ep) {
     CONTEXT *c = ep->ContextRecord;
     uint64_t rip = (uint64_t)c->Rip;
 
+    /* 0. Demand-paged VMem and module BSS commits (Windows overcommit emulation) */
+    if (er->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && er->NumberParameters >= 2) {
+        uintptr_t fault_va = (uintptr_t)er->ExceptionInformation[1];
+        bool is_write = (er->ExceptionInformation[0] == 1);
+        if (hle_vmem_handle_page_fault(&rt->vmem, fault_va, is_write)) {
+            atomic_fetch_add_explicit(&rt->stats.veh_vmem_faults, 1, memory_order_relaxed);
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+        if (modmgr_handle_page_fault(&rt->modmgr, fault_va, is_write)) {
+            atomic_fetch_add_explicit(&rt->stats.veh_bss_faults, 1, memory_order_relaxed);
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+    }
+
     /* 1. Fallback emulation for unpatched `mov r64/r32, fs:[disp]` instructions */
     if (er->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && is_readable_range(rip, 15)) {
         CpuFsAccessInfo info;
@@ -496,6 +510,8 @@ bool runtime_init(RuntimeContext *ctx, const RuntimeConfig *cfg) {
     cpu_detect_features(&ctx->stats.cpu);
     atomic_init(&ctx->stats.veh_fs_emulated, 0);
     atomic_init(&ctx->stats.veh_sse4a_emulated, 0);
+    atomic_init(&ctx->stats.veh_vmem_faults, 0);
+    atomic_init(&ctx->stats.veh_bss_faults, 0);
     atomic_init(&ctx->stats.veh_unhandled_faults, 0);
 
 #ifdef _WIN32
@@ -553,7 +569,10 @@ bool runtime_init(RuntimeContext *ctx, const RuntimeConfig *cfg) {
 #ifdef _WIN32
     if (ctx->config.enable_veh) {
         ctx->veh_handle = AddVectoredExceptionHandler(1, runtime_veh_handler);
-        if (!ctx->veh_handle) {
+        if (ctx->veh_handle) {
+            hle_vmem_set_demand_paging(&ctx->vmem, true);
+            modmgr_set_demand_page_bss(&ctx->modmgr, true);
+        } else {
             LOG_WARN_MSG(LOG_CAT_HLE, "AddVectoredExceptionHandler failed");
         }
     }

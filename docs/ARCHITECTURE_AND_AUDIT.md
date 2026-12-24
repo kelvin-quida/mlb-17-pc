@@ -137,6 +137,24 @@ Implemented in `src/cpu/cpu_patch.{h,c}`, `src/hle/thread.{h,c}`, `src/runtime/r
   - First real runtime fault captured cleanly by VEH: `EXCEPTION_ACCESS_VIOLATION` (`WRITE` at `0x6b0`) at **`eboot+0x535b07`** (`mov [rax+0x6B0], rdx`, `RAX=0`, `RDX="Persiste"`, `RBX=0xd3e00000`, `RDI=0x2795de00000`, stack canary `0x595e9fbd94fda700` intact).
   - **[HYPOTHESIS]** `eboot+0x535b07` dereferences `RAX=0` returned from an earlier allocation/init step inside `eboot`'s custom `"Persistent"` heap (`~0xd3e00000` requested — likely related to `sceKernelGetDirectMemorySize` / `allocate_direct_memory` exceeding our 4 GiB cap or a `malloc` pool contract). Must be investigated by disassembling `eboot+0x535b07` and tracing `libkernel` direct memory calls in Phase 3.3 (zero speculative patches applied).
 
+### Phase 3.3 — Demand-Paged VMem/BSS (Overcommit Emulation) & First Live `eboot.bin` Boot **[VERIFIED]**
+
+Root cause of `eboot+0x535b07` confirmed by disassembling `eboot+0x5358a0..0x535b5d` (`user_malloc_init`) and checking host `GlobalMemoryStatusEx` (`AvailPageFile = 389.1 MiB`):
+- Eager `MEM_COMMIT` of `eboot.bin`'s 184.5 MiB `.bss` (`filesz=0x14378`, `memsz=0xb8899c8`, `bss_relocs=0`) plus `sceKernelMapDirectMemory(0x13a00000 = 314 MiB)` hit Windows' commit limit, causing `sceKernelMapFlexibleMemory(0x0b200000 = 178 MiB, prot=0x32)` at `eboot+0x535a06` to return `ORBIS_KERNEL_ERROR_ENOMEM`, leaving the `"Persistent1F"` heap pointer at `0x9790af8` as `NULL`.
+- `eboot+0x5358c2` requests up to `0x120000000` (4.5 GiB base PS4 direct memory).
+
+Changes implemented in `src/hle/vmem.{h,c}`, `src/loader/module_manager.{h,c}`, `src/hle/libkernel_ext.c`, `src/runtime/runtime.{h,c}`, `tools/mlb17_run.c`, and `tests/test_runtime_boot.c`:
+- **Demand-paged `VmemManager` & module `.bss`**: reserves 8 GiB VA arena and 4.5 GiB (`0x120000000`) direct memory with zero upfront commit charge; commits 64 KiB pages on demand via VEH strictly when `!vi.committed && vi.reserved` and guest permissions allow. `orbis_prot_to_plat` treats write flags (`prot=0x32`) as read+write per PS4/x86-64 semantics.
+- **`hle_mprotect` partial-commit support**: updates protection only on committed sub-ranges while updating `mapping->prot` for future demand commits.
+
+Verified live boot probe results on `D:\mlb17\CUSA06387`:
+- **`--stage libc`**: **`rc=0`**, `libc.prx` `DT_PREINIT_ARRAY[0]` + `DT_INIT` returned `0` (`vmem_faults=11`, `bss_faults=4`, `unhandled_faults=0`, `fs_emulated=0`).
+- **`--stage prx`**: **`rc=0`**, `libc.prx`, `libSceFios2.prx`, and `PS4/ffmpeg.prx` all returned `0`, printing `"FFmpeg module_start called in sub-module"` (`vmem_faults=11`, `bss_faults=9`, `unhandled_faults=0`, `fs_emulated=0`).
+- **`--stage eboot` (10s timeout)**: **entered `eboot.bin` `_start` and `main()` cleanly with ZERO crashes!** Printed:
+  - `FFmpeg module_start called in sub-module`
+  - `FIOS2: built with SDK version 0x08x` (minor `%08x` formatting gap in `src/hle/libc_internal.c`)
+  - `AllocateDisplayFrameBuffers: sceVideoOutRegisterBuffers() error: 0x80290010` (`ORBIS_VIDEO_OUT_ERROR_SLOT_OCCUPIED` — next concrete HLE contract to inspect in Phase 3.4).
+
 ---
 
 ## 5. Proposed Modular Architecture

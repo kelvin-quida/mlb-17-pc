@@ -47,6 +47,8 @@ typedef struct RuntimeStats {
     bool gs_fast_path_verified;
     _Atomic uint64_t veh_fs_emulated;
     _Atomic uint64_t veh_sse4a_emulated;
+    _Atomic uint64_t veh_vmem_faults;
+    _Atomic uint64_t veh_bss_faults;
     _Atomic uint64_t veh_unhandled_faults;
     bool libc_initialized;
     bool fios2_initialized;

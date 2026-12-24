@@ -106,9 +106,12 @@ int main(int argc, char **argv) {
            rt.stats.ffmpeg_initialized ? 1 : 0,
            rt.stats.eboot_entered ? 1 : 0,
            rc);
-    printf("VEH Stats  : fs_emulated=%llu sse4a_emulated=%llu unhandled_faults=%llu\n",
+    printf("VEH Stats  : fs_emulated=%llu sse4a_emulated=%llu vmem_faults=%llu "
+           "bss_faults=%llu unhandled_faults=%llu\n",
            (unsigned long long)atomic_load(&rt.stats.veh_fs_emulated),
            (unsigned long long)atomic_load(&rt.stats.veh_sse4a_emulated),
+           (unsigned long long)atomic_load(&rt.stats.veh_vmem_faults),
+           (unsigned long long)atomic_load(&rt.stats.veh_bss_faults),
            (unsigned long long)atomic_load(&rt.stats.veh_unhandled_faults));
 
     runtime_destroy(&rt);

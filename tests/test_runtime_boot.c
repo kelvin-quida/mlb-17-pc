@@ -227,10 +227,49 @@ static void test_optional_live_mlb17_prepare(void) {
     cleanup_user_dir(usr_dir);
 }
 
+static void test_runtime_demand_paging(void) {
+    RuntimeConfig cfg;
+    runtime_config_default(&cfg);
+    cfg.vmem_arena_bytes = 2ULL * 1024ULL * 1024ULL * 1024ULL;
+    cfg.vmem_direct_bytes = 2ULL * 1024ULL * 1024ULL * 1024ULL;
+
+    RuntimeContext rt;
+    TEST_CHECK(runtime_init(&rt, &cfg));
+    TEST_CHECK(rt.vmem.demand_paging);
+    TEST_CHECK(rt.modmgr.demand_page_bss);
+
+    /* Map 1 GiB direct memory with prot=0x32 (write implies read); 0 commit upfront. */
+    const uint64_t one_gib = 1024ULL * 1024ULL * 1024ULL;
+    uint64_t off = 0;
+    TEST_CHECK(hle_allocate_direct_memory(&rt.vmem, 0, 0, one_gib, 0x200000ULL, 0, &off) == ORBIS_OK);
+    void *addr = NULL;
+    TEST_CHECK(hle_map_direct_memory(&rt.vmem, &addr, one_gib, 0x32u, off, 0x200000ULL, "dp_1g") == ORBIS_OK);
+    TEST_CHECK(addr != NULL);
+
+    PlatVmRegionInfo vi;
+    TEST_CHECK(plat_vm_query(addr, &vi));
+    TEST_CHECK(!vi.committed && vi.reserved);
+
+    volatile uint64_t *p0 = (volatile uint64_t *)addr;
+    volatile uint64_t *p1 = (volatile uint64_t *)((uint8_t *)addr + 512ULL * 1024ULL * 1024ULL);
+    *p0 = 0x1122334455667788ULL;
+    *p1 = 0xCAFEBABEDEADBEEFULL;
+    TEST_CHECK(*p0 == 0x1122334455667788ULL);
+    TEST_CHECK(*p1 == 0xCAFEBABEDEADBEEFULL);
+    TEST_CHECK(atomic_load(&rt.stats.veh_vmem_faults) >= 2u);
+
+    /* mprotect across partially committed subrange must succeed */
+    TEST_CHECK(hle_mprotect(&rt.vmem, addr, 1024ULL * 1024ULL, ORBIS_PROT_CPU_READ) == ORBIS_OK);
+    TEST_CHECK(hle_munmap(&rt.vmem, addr, one_gib) == ORBIS_OK);
+    TEST_CHECK(hle_release_direct_memory(&rt.vmem, off, one_gib) == ORBIS_OK);
+    runtime_destroy(&rt);
+}
+
 int main(void) {
     log_init(LOG_INFO, false);
     test_cpu_fs_helpers();
     test_runtime_gs_veh_and_vfs();
+    test_runtime_demand_paging();
     test_optional_live_mlb17_prepare();
     LOG_INFO_MSG(LOG_CAT_LOADER, "test_runtime_boot PASSED");
     return 0;
