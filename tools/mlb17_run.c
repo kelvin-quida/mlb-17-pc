@@ -1,9 +1,11 @@
 #include "core/log.h"
+#include "core/platform.h"
 #include "gpu/video_core.h"
 #include "gpu/vk_context.h"
 #include "hle/pad_input.h"
 #include "runtime/runtime.h"
 
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -101,12 +103,6 @@ static void on_video_out_flip(void *udata,
     if (!fc) return;
     fc->flip_seen++;
     if (fc->use_window && fc->vk && fc->vk->initialized) {
-        if (!vk_ctx_poll_events(fc->vk)) {
-            _Exit(0);
-        }
-        VkPadState ps;
-        vk_ctx_poll_pad_state(fc->vk, &ps);
-        hle_pad_set_state(ps.buttons, ps.lx, ps.ly, ps.rx, ps.ry, ps.l2, ps.r2);
         if (fc->vc) {
             if (slot) {
                 (void)vc_present_guest_buffer(fc->vc, slot->left_addr,
@@ -149,6 +145,23 @@ static void on_video_out_flip(void *udata,
             }
         }
     }
+}
+
+typedef struct GuestMainArgs {
+    RuntimeContext *rt;
+    RuntimeBootStage max_stage;
+    int rc;
+    _Atomic bool done;
+} GuestMainArgs;
+
+static void *guest_main_thread_fn(void *arg) {
+    GuestMainArgs *ga = (GuestMainArgs *)arg;
+    plat_thread_set_name("guest_main");
+    runtime_init_current_thread_tcb();
+    ga->rc = runtime_execute_stages(ga->rt, ga->max_stage);
+    runtime_teardown_current_thread_tcb();
+    atomic_store_explicit(&ga->done, true, memory_order_release);
+    return NULL;
 }
 
 int main(int argc, char **argv) {
@@ -295,7 +308,36 @@ int main(int argc, char **argv) {
            rt.stats.fs_patch_total.other_fs_sites);
     fflush(stdout);
 
-    int rc = runtime_execute_stages(&rt, cfg.max_stage);
+    int rc = 0;
+    if (use_window) {
+        (void)vk_ctx_poll_events(&vk);
+        GuestMainArgs ga = {
+            .rt = &rt,
+            .max_stage = cfg.max_stage,
+            .rc = -1,
+            .done = false
+        };
+        PlatThread guest_thread;
+        if (!plat_thread_create(&guest_thread, guest_main_thread_fn, &ga)) {
+            fprintf(stderr, "Failed to create guest_main thread\n");
+            runtime_destroy(&rt);
+            if (vc) vc_destroy(vc);
+            vk_ctx_destroy(&vk);
+            return 1;
+        }
+        while (!atomic_load_explicit(&ga.done, memory_order_acquire)) {
+            if (!vk_ctx_wait_events(&vk, 4)) {
+                _Exit(0);
+            }
+            VkPadState ps;
+            vk_ctx_poll_pad_state(&vk, &ps);
+            hle_pad_set_state(ps.buttons, ps.lx, ps.ly, ps.rx, ps.ry, ps.l2, ps.r2);
+        }
+        (void)plat_thread_join(&guest_thread, NULL);
+        rc = ga.rc;
+    } else {
+        rc = runtime_execute_stages(&rt, cfg.max_stage);
+    }
 
     if (dump_frame_path && !flip_ctx.dumped_once && vc) {
         uint64_t last_rt = vc_get_last_render_target_addr(vc);

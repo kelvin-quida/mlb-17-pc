@@ -55,6 +55,9 @@ typedef struct VkContext {
     VkCaps caps;
     void *sdl_window;
     void *sdl_gamepad;
+    volatile uint32_t window_w;
+    volatile uint32_t window_h;
+    volatile int resize_pending;
     bool sdl_initialized;
     bool quit_requested;
     bool headless;
@@ -73,6 +76,7 @@ bool vk_ctx_init(VkContext *ctx, bool headless, const char *window_title, int wi
 void vk_ctx_destroy(VkContext *ctx);
 void vk_ctx_check_result(VkResult res, const char *op);
 bool vk_ctx_poll_events(VkContext *ctx);
+bool vk_ctx_wait_events(VkContext *ctx, int timeout_ms);
 void vk_ctx_poll_pad_state(VkContext *ctx, VkPadState *out);
 bool vk_ctx_present_rgba8(VkContext *ctx,
                           const void *pixels,

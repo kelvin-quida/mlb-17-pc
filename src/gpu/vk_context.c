@@ -36,6 +36,117 @@ static uint32_t find_mem_type(VkPhysicalDevice phys, uint32_t type_bits, VkMemor
     return UINT32_MAX;
 }
 
+static bool create_swapchain_locked(VkContext *ctx, int fallback_w, int fallback_h) {
+    if (!ctx || !ctx->device || !ctx->phys_device || !ctx->surface) return false;
+
+    VkSurfaceCapabilitiesKHR scaps;
+    VkResult r = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(ctx->phys_device, ctx->surface, &scaps);
+    if (r != VK_SUCCESS) {
+        vk_ctx_check_result(r, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR");
+        return false;
+    }
+
+    VkExtent2D extent = scaps.currentExtent;
+    if (extent.width == UINT32_MAX) {
+        uint32_t w = ctx->window_w > 0 ? ctx->window_w
+                                       : (uint32_t)(fallback_w > 0 ? fallback_w : 1280);
+        uint32_t h = ctx->window_h > 0 ? ctx->window_h
+                                       : (uint32_t)(fallback_h > 0 ? fallback_h : 720);
+        extent.width = w;
+        extent.height = h;
+        if (extent.width < scaps.minImageExtent.width) extent.width = scaps.minImageExtent.width;
+        if (extent.width > scaps.maxImageExtent.width) extent.width = scaps.maxImageExtent.width;
+        if (extent.height < scaps.minImageExtent.height) extent.height = scaps.minImageExtent.height;
+        if (extent.height > scaps.maxImageExtent.height) extent.height = scaps.maxImageExtent.height;
+    }
+    if (extent.width == 0 || extent.height == 0) {
+        return false;
+    }
+
+    uint32_t fmt_count = 0;
+    vkGetPhysicalDeviceSurfaceFormatsKHR(ctx->phys_device, ctx->surface, &fmt_count, NULL);
+    VkSurfaceFormatKHR *fmts = fmt_count
+        ? (VkSurfaceFormatKHR *)calloc(fmt_count, sizeof(VkSurfaceFormatKHR))
+        : NULL;
+    if (fmts) vkGetPhysicalDeviceSurfaceFormatsKHR(ctx->phys_device, ctx->surface, &fmt_count, fmts);
+
+    VkSurfaceFormatKHR chosen_fmt = { VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR };
+    if (fmts && fmt_count > 0) {
+        chosen_fmt = fmts[0];
+        for (uint32_t i = 0; i < fmt_count; ++i) {
+            if (fmts[i].format == VK_FORMAT_B8G8R8A8_UNORM ||
+                fmts[i].format == VK_FORMAT_R8G8B8A8_UNORM) {
+                chosen_fmt = fmts[i];
+                break;
+            }
+        }
+    }
+    free(fmts);
+
+    uint32_t img_count = scaps.minImageCount + 1u;
+    if (scaps.maxImageCount > 0 && img_count > scaps.maxImageCount) {
+        img_count = scaps.maxImageCount;
+    }
+
+    VkSwapchainKHR old_swapchain = ctx->swapchain;
+    VkSwapchainCreateInfoKHR swci = {
+        .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
+        .surface = ctx->surface,
+        .minImageCount = img_count,
+        .imageFormat = chosen_fmt.format,
+        .imageColorSpace = chosen_fmt.colorSpace,
+        .imageExtent = extent,
+        .imageArrayLayers = 1,
+        .imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+        .imageSharingMode = VK_SHARING_MODE_EXCLUSIVE,
+        .preTransform = scaps.currentTransform,
+        .compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,
+        .presentMode = VK_PRESENT_MODE_FIFO_KHR,
+        .clipped = VK_TRUE,
+        .oldSwapchain = old_swapchain
+    };
+    VkSwapchainKHR new_swapchain = VK_NULL_HANDLE;
+    r = vkCreateSwapchainKHR(ctx->device, &swci, NULL, &new_swapchain);
+    if (r != VK_SUCCESS) {
+        vk_ctx_check_result(r, "vkCreateSwapchainKHR");
+        return false;
+    }
+
+    uint32_t new_count = 0;
+    vkGetSwapchainImagesKHR(ctx->device, new_swapchain, &new_count, NULL);
+    VkImage *new_images = new_count ? (VkImage *)calloc(new_count, sizeof(VkImage)) : NULL;
+    if (new_count > 0 && !new_images) {
+        vkDestroySwapchainKHR(ctx->device, new_swapchain, NULL);
+        return false;
+    }
+    if (new_images) {
+        vkGetSwapchainImagesKHR(ctx->device, new_swapchain, &new_count, new_images);
+    }
+
+    if (old_swapchain != VK_NULL_HANDLE) {
+        vkDestroySwapchainKHR(ctx->device, old_swapchain, NULL);
+    }
+    free(ctx->swapchain_images);
+
+    ctx->swapchain = new_swapchain;
+    ctx->swapchain_format = chosen_fmt.format;
+    ctx->swapchain_extent = extent;
+    ctx->swapchain_image_count = new_count;
+    ctx->swapchain_images = new_images;
+    return true;
+}
+
+static bool recreate_swapchain_locked(VkContext *ctx) {
+    if (!ctx || !ctx->device || !ctx->surface) return false;
+    (void)vkDeviceWaitIdle(ctx->device);
+    ctx->resize_pending = 0;
+    if (!create_swapchain_locked(ctx, (int)ctx->window_w, (int)ctx->window_h)) {
+        ctx->resize_pending = 1;
+        return false;
+    }
+    return true;
+}
+
 bool vk_ctx_init(VkContext *ctx, bool headless, const char *window_title, int width, int height) {
     if (!ctx) return false;
     memset(ctx, 0, sizeof(*ctx));
@@ -264,77 +375,12 @@ bool vk_ctx_init(VkContext *ctx, bool headless, const char *window_title, int wi
     vkGetDeviceQueue(ctx->device, family, 0, &ctx->compute_queue);
 
     if (!headless && ctx->surface != VK_NULL_HANDLE) {
-        VkSurfaceCapabilitiesKHR scaps;
-        r = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(chosen, ctx->surface, &scaps);
-        if (r != VK_SUCCESS) {
-            vk_ctx_check_result(r, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR");
+        ctx->window_w = (uint32_t)(width > 0 ? width : 1280);
+        ctx->window_h = (uint32_t)(height > 0 ? height : 720);
+        ctx->resize_pending = 0;
+        if (!create_swapchain_locked(ctx, width, height)) {
             vk_ctx_destroy(ctx);
             return false;
-        }
-
-        uint32_t fmt_count = 0;
-        vkGetPhysicalDeviceSurfaceFormatsKHR(chosen, ctx->surface, &fmt_count, NULL);
-        VkSurfaceFormatKHR *fmts = fmt_count
-            ? (VkSurfaceFormatKHR *)calloc(fmt_count, sizeof(VkSurfaceFormatKHR))
-            : NULL;
-        if (fmts) vkGetPhysicalDeviceSurfaceFormatsKHR(chosen, ctx->surface, &fmt_count, fmts);
-
-        VkSurfaceFormatKHR chosen_fmt = { VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR };
-        if (fmts && fmt_count > 0) {
-            chosen_fmt = fmts[0];
-            for (uint32_t i = 0; i < fmt_count; ++i) {
-                if (fmts[i].format == VK_FORMAT_B8G8R8A8_UNORM ||
-                    fmts[i].format == VK_FORMAT_R8G8B8A8_UNORM) {
-                    chosen_fmt = fmts[i];
-                    break;
-                }
-            }
-        }
-        free(fmts);
-
-        VkExtent2D extent = scaps.currentExtent;
-        if (extent.width == UINT32_MAX) {
-            extent.width = (uint32_t)(width > 0 ? width : 1280);
-            extent.height = (uint32_t)(height > 0 ? height : 720);
-            if (extent.width < scaps.minImageExtent.width) extent.width = scaps.minImageExtent.width;
-            if (extent.width > scaps.maxImageExtent.width) extent.width = scaps.maxImageExtent.width;
-            if (extent.height < scaps.minImageExtent.height) extent.height = scaps.minImageExtent.height;
-            if (extent.height > scaps.maxImageExtent.height) extent.height = scaps.maxImageExtent.height;
-        }
-        uint32_t img_count = scaps.minImageCount + 1u;
-        if (scaps.maxImageCount > 0 && img_count > scaps.maxImageCount) {
-            img_count = scaps.maxImageCount;
-        }
-
-        VkSwapchainCreateInfoKHR swci = {
-            .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
-            .surface = ctx->surface,
-            .minImageCount = img_count,
-            .imageFormat = chosen_fmt.format,
-            .imageColorSpace = chosen_fmt.colorSpace,
-            .imageExtent = extent,
-            .imageArrayLayers = 1,
-            .imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
-            .imageSharingMode = VK_SHARING_MODE_EXCLUSIVE,
-            .preTransform = scaps.currentTransform,
-            .compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,
-            .presentMode = VK_PRESENT_MODE_FIFO_KHR,
-            .clipped = VK_TRUE
-        };
-        r = vkCreateSwapchainKHR(ctx->device, &swci, NULL, &ctx->swapchain);
-        if (r != VK_SUCCESS) {
-            vk_ctx_check_result(r, "vkCreateSwapchainKHR");
-            vk_ctx_destroy(ctx);
-            return false;
-        }
-        ctx->swapchain_format = chosen_fmt.format;
-        ctx->swapchain_extent = extent;
-
-        vkGetSwapchainImagesKHR(ctx->device, ctx->swapchain, &ctx->swapchain_image_count, NULL);
-        ctx->swapchain_images = (VkImage *)calloc(ctx->swapchain_image_count, sizeof(VkImage));
-        if (ctx->swapchain_images) {
-            vkGetSwapchainImagesKHR(ctx->device, ctx->swapchain,
-                                    &ctx->swapchain_image_count, ctx->swapchain_images);
         }
 
         VkSemaphoreCreateInfo sci = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
@@ -421,26 +467,55 @@ void vk_ctx_destroy(VkContext *ctx) {
     memset(ctx, 0, sizeof(*ctx));
 }
 
+static void handle_sdl_event(VkContext *ctx, const SDL_Event *ev) {
+    if (ev->type == SDL_EVENT_QUIT) {
+        ctx->quit_requested = true;
+    } else if (ev->type == SDL_EVENT_KEY_DOWN && ev->key.key == SDLK_ESCAPE) {
+        ctx->quit_requested = true;
+    } else if (ev->type == SDL_EVENT_WINDOW_RESIZED ||
+               ev->type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED ||
+               ev->type == SDL_EVENT_WINDOW_MAXIMIZED ||
+               ev->type == SDL_EVENT_WINDOW_RESTORED) {
+        if (ctx->sdl_window) {
+            int pw = 0, ph = 0;
+            SDL_GetWindowSizeInPixels((SDL_Window *)ctx->sdl_window, &pw, &ph);
+            if (pw > 0 && ph > 0) {
+                ctx->window_w = (uint32_t)pw;
+                ctx->window_h = (uint32_t)ph;
+            }
+        }
+        ctx->resize_pending = 1;
+    } else if (ev->type == SDL_EVENT_GAMEPAD_ADDED && !ctx->sdl_gamepad) {
+        ctx->sdl_gamepad = SDL_OpenGamepad(ev->gdevice.which);
+        if (ctx->sdl_gamepad) {
+            LOG_INFO_MSG(LOG_CAT_VK, "Gamepad connected: %s",
+                         SDL_GetGamepadName((SDL_Gamepad *)ctx->sdl_gamepad));
+        }
+    } else if (ev->type == SDL_EVENT_GAMEPAD_REMOVED && ctx->sdl_gamepad) {
+        SDL_Gamepad *cur = (SDL_Gamepad *)ctx->sdl_gamepad;
+        if (SDL_GetGamepadID(cur) == ev->gdevice.which) {
+            SDL_CloseGamepad(cur);
+            ctx->sdl_gamepad = NULL;
+        }
+    }
+}
+
 bool vk_ctx_poll_events(VkContext *ctx) {
     if (!ctx || !ctx->sdl_initialized) return true;
     SDL_Event ev;
     while (SDL_PollEvent(&ev)) {
-        if (ev.type == SDL_EVENT_QUIT) {
-            ctx->quit_requested = true;
-        } else if (ev.type == SDL_EVENT_KEY_DOWN && ev.key.key == SDLK_ESCAPE) {
-            ctx->quit_requested = true;
-        } else if (ev.type == SDL_EVENT_GAMEPAD_ADDED && !ctx->sdl_gamepad) {
-            ctx->sdl_gamepad = SDL_OpenGamepad(ev.gdevice.which);
-            if (ctx->sdl_gamepad) {
-                LOG_INFO_MSG(LOG_CAT_VK, "Gamepad connected: %s",
-                             SDL_GetGamepadName((SDL_Gamepad *)ctx->sdl_gamepad));
-            }
-        } else if (ev.type == SDL_EVENT_GAMEPAD_REMOVED && ctx->sdl_gamepad) {
-            SDL_Gamepad *cur = (SDL_Gamepad *)ctx->sdl_gamepad;
-            if (SDL_GetGamepadID(cur) == ev.gdevice.which) {
-                SDL_CloseGamepad(cur);
-                ctx->sdl_gamepad = NULL;
-            }
+        handle_sdl_event(ctx, &ev);
+    }
+    return !ctx->quit_requested;
+}
+
+bool vk_ctx_wait_events(VkContext *ctx, int timeout_ms) {
+    if (!ctx || !ctx->sdl_initialized) return true;
+    SDL_Event ev;
+    if (SDL_WaitEventTimeout(&ev, timeout_ms)) {
+        handle_sdl_event(ctx, &ev);
+        while (SDL_PollEvent(&ev)) {
+            handle_sdl_event(ctx, &ev);
         }
     }
     return !ctx->quit_requested;
@@ -580,26 +655,38 @@ bool vk_ctx_present_rgba8(VkContext *ctx,
                           uint32_t width,
                           uint32_t height,
                           uint32_t pitch_pixels) {
-    if (!ctx || !ctx->initialized || ctx->headless || ctx->swapchain == VK_NULL_HANDLE) {
+    if (!ctx || !ctx->initialized || ctx->headless || ctx->surface == VK_NULL_HANDLE) {
         return false;
     }
     if (ctx->queue_lock_init) plat_mutex_lock(&ctx->queue_lock);
     VkDevice dev = ctx->device;
-    (void)vkWaitForFences(dev, 1, &ctx->present_fence, VK_TRUE, UINT64_MAX);
-    (void)vkResetFences(dev, 1, &ctx->present_fence);
+    if (ctx->resize_pending != 0 || ctx->swapchain == VK_NULL_HANDLE) {
+        if (!recreate_swapchain_locked(ctx)) {
+            if (ctx->queue_lock_init) plat_mutex_unlock(&ctx->queue_lock);
+            return true;
+        }
+    }
 
     uint32_t img_idx = 0;
     VkResult r = vkAcquireNextImageKHR(dev, ctx->swapchain, UINT64_MAX,
                                        ctx->img_avail_sem, VK_NULL_HANDLE, &img_idx);
     if (r == VK_ERROR_OUT_OF_DATE_KHR) {
-        if (ctx->queue_lock_init) plat_mutex_unlock(&ctx->queue_lock);
-        return true;
-    }
-    if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) {
+        if (!recreate_swapchain_locked(ctx)) {
+            if (ctx->queue_lock_init) plat_mutex_unlock(&ctx->queue_lock);
+            return true;
+        }
+        r = vkAcquireNextImageKHR(dev, ctx->swapchain, UINT64_MAX,
+                                  ctx->img_avail_sem, VK_NULL_HANDLE, &img_idx);
+        if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) {
+            if (ctx->queue_lock_init) plat_mutex_unlock(&ctx->queue_lock);
+            return true;
+        }
+    } else if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) {
         vk_ctx_check_result(r, "vkAcquireNextImageKHR");
         if (ctx->queue_lock_init) plat_mutex_unlock(&ctx->queue_lock);
         return false;
     }
+    bool need_recreate = (r == VK_SUBOPTIMAL_KHR);
 
     VkImage dst_img = ctx->swapchain_images[img_idx];
     VkCommandBufferAllocateInfo cbai = {
@@ -694,6 +781,7 @@ bool vk_ctx_present_rgba8(VkContext *ctx,
         .signalSemaphoreCount = 1,
         .pSignalSemaphores = &ctx->render_done_sem
     };
+    (void)vkResetFences(dev, 1, &ctx->present_fence);
     r = vkQueueSubmit(ctx->compute_queue, 1, &si, ctx->present_fence);
     if (r != VK_SUCCESS) {
         vk_ctx_check_result(r, "vkQueueSubmit(present)");
@@ -713,8 +801,13 @@ bool vk_ctx_present_rgba8(VkContext *ctx,
     r = vkQueuePresentKHR(ctx->compute_queue, &pi);
     (void)vkWaitForFences(dev, 1, &ctx->present_fence, VK_TRUE, UINT64_MAX);
     vkFreeCommandBuffers(dev, ctx->cmd_pool, 1, &cmd);
+    bool hard_err = (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR && r != VK_ERROR_OUT_OF_DATE_KHR);
+    if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR ||
+        need_recreate || ctx->resize_pending != 0) {
+        (void)recreate_swapchain_locked(ctx);
+    }
     if (ctx->queue_lock_init) plat_mutex_unlock(&ctx->queue_lock);
-    if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR && r != VK_ERROR_OUT_OF_DATE_KHR) {
+    if (hard_err) {
         vk_ctx_check_result(r, "vkQueuePresentKHR");
         return false;
     }
@@ -726,27 +819,39 @@ bool vk_ctx_present_vk_image(VkContext *ctx,
                              VkImageLayout src_layout,
                              uint32_t src_w,
                              uint32_t src_h) {
-    if (!ctx || !ctx->initialized || ctx->headless || ctx->swapchain == VK_NULL_HANDLE ||
+    if (!ctx || !ctx->initialized || ctx->headless || ctx->surface == VK_NULL_HANDLE ||
         src_img == VK_NULL_HANDLE || src_w == 0u || src_h == 0u) {
         return false;
     }
     if (ctx->queue_lock_init) plat_mutex_lock(&ctx->queue_lock);
     VkDevice dev = ctx->device;
-    (void)vkWaitForFences(dev, 1, &ctx->present_fence, VK_TRUE, UINT64_MAX);
-    (void)vkResetFences(dev, 1, &ctx->present_fence);
+    if (ctx->resize_pending != 0 || ctx->swapchain == VK_NULL_HANDLE) {
+        if (!recreate_swapchain_locked(ctx)) {
+            if (ctx->queue_lock_init) plat_mutex_unlock(&ctx->queue_lock);
+            return true;
+        }
+    }
 
     uint32_t img_idx = 0;
     VkResult r = vkAcquireNextImageKHR(dev, ctx->swapchain, UINT64_MAX,
                                        ctx->img_avail_sem, VK_NULL_HANDLE, &img_idx);
     if (r == VK_ERROR_OUT_OF_DATE_KHR) {
-        if (ctx->queue_lock_init) plat_mutex_unlock(&ctx->queue_lock);
-        return true;
-    }
-    if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) {
+        if (!recreate_swapchain_locked(ctx)) {
+            if (ctx->queue_lock_init) plat_mutex_unlock(&ctx->queue_lock);
+            return true;
+        }
+        r = vkAcquireNextImageKHR(dev, ctx->swapchain, UINT64_MAX,
+                                  ctx->img_avail_sem, VK_NULL_HANDLE, &img_idx);
+        if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) {
+            if (ctx->queue_lock_init) plat_mutex_unlock(&ctx->queue_lock);
+            return true;
+        }
+    } else if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) {
         vk_ctx_check_result(r, "vkAcquireNextImageKHR(vk_image)");
         if (ctx->queue_lock_init) plat_mutex_unlock(&ctx->queue_lock);
         return false;
     }
+    bool need_recreate = (r == VK_SUBOPTIMAL_KHR);
 
     VkImage dst_img = ctx->swapchain_images[img_idx];
     VkCommandBufferAllocateInfo cbai = {
@@ -842,6 +947,7 @@ bool vk_ctx_present_vk_image(VkContext *ctx,
         .signalSemaphoreCount = 1,
         .pSignalSemaphores = &ctx->render_done_sem
     };
+    (void)vkResetFences(dev, 1, &ctx->present_fence);
     r = vkQueueSubmit(ctx->compute_queue, 1, &si, ctx->present_fence);
     if (r != VK_SUCCESS) {
         vk_ctx_check_result(r, "vkQueueSubmit(present_vk_image)");
@@ -861,8 +967,13 @@ bool vk_ctx_present_vk_image(VkContext *ctx,
     r = vkQueuePresentKHR(ctx->compute_queue, &pi);
     (void)vkWaitForFences(dev, 1, &ctx->present_fence, VK_TRUE, UINT64_MAX);
     vkFreeCommandBuffers(dev, ctx->cmd_pool, 1, &cmd);
+    bool hard_err = (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR && r != VK_ERROR_OUT_OF_DATE_KHR);
+    if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR ||
+        need_recreate || ctx->resize_pending != 0) {
+        (void)recreate_swapchain_locked(ctx);
+    }
     if (ctx->queue_lock_init) plat_mutex_unlock(&ctx->queue_lock);
-    if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR && r != VK_ERROR_OUT_OF_DATE_KHR) {
+    if (hard_err) {
         vk_ctx_check_result(r, "vkQueuePresentKHR(vk_image)");
         return false;
     }
