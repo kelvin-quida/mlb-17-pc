@@ -409,7 +409,16 @@ static PS4_ABI int32_t k_alloc_direct(int64_t s0, int64_t s1, uint64_t len, uint
     if (!g_vmem) return ORBIS_KERNEL_ERROR_ENOSYS;
     uint64_t off = 0;
     int32_t rc = hle_allocate_direct_memory(g_vmem, (uint64_t)s0, (uint64_t)s1, len, align, mtype, &off);
-    if (rc == ORBIS_OK && out_off) *out_off = (int64_t)off;
+    if (rc == ORBIS_OK) {
+        if (out_off) *out_off = (int64_t)off;
+        LOG_DEBUG_MSG(LOG_CAT_VMEM,
+                      "sceKernelAllocateDirectMemory(len=0x%llx align=0x%llx type=%d) -> off=0x%llx",
+                      (unsigned long long)len, (unsigned long long)align, mtype, (unsigned long long)off);
+    } else {
+        LOG_WARN_MSG(LOG_CAT_VMEM,
+                     "sceKernelAllocateDirectMemory(len=0x%llx align=0x%llx type=%d) failed: 0x%08x",
+                     (unsigned long long)len, (unsigned long long)align, mtype, (unsigned)rc);
+    }
     return rc;
 }
 static PS4_ABI int32_t k_release_direct(int64_t off, uint64_t len) {
@@ -418,19 +427,49 @@ static PS4_ABI int32_t k_release_direct(int64_t off, uint64_t len) {
 static PS4_ABI int32_t k_map_direct(void **addr, uint64_t len, int32_t prot, int32_t flags,
                                     int64_t off, uint64_t align) {
     (void)flags;
-    return g_vmem ? hle_map_direct_memory(g_vmem, addr, len, (uint32_t)prot, (uint64_t)off, align, "direct")
-                  : ORBIS_KERNEL_ERROR_ENOSYS;
+    if (!g_vmem) return ORBIS_KERNEL_ERROR_ENOSYS;
+    int32_t rc = hle_map_direct_memory(g_vmem, addr, len, (uint32_t)prot, (uint64_t)off, align, "direct");
+    if (rc == ORBIS_OK) {
+        LOG_DEBUG_MSG(LOG_CAT_VMEM,
+                      "sceKernelMapDirectMemory(len=0x%llx prot=0x%x off=0x%llx) -> %p",
+                      (unsigned long long)len, (unsigned)prot, (unsigned long long)off, addr ? *addr : NULL);
+    } else {
+        LOG_WARN_MSG(LOG_CAT_VMEM,
+                     "sceKernelMapDirectMemory(len=0x%llx prot=0x%x off=0x%llx) failed: 0x%08x",
+                     (unsigned long long)len, (unsigned)prot, (unsigned long long)off, (unsigned)rc);
+    }
+    return rc;
 }
 static PS4_ABI int32_t k_map_flexible(void **addr, uint64_t len, int32_t prot, int32_t flags) {
     (void)flags;
-    return g_vmem ? hle_map_flexible_memory(g_vmem, addr, len, (uint32_t)prot, "flex")
-                  : ORBIS_KERNEL_ERROR_ENOSYS;
+    if (!g_vmem) return ORBIS_KERNEL_ERROR_ENOSYS;
+    int32_t rc = hle_map_flexible_memory(g_vmem, addr, len, (uint32_t)prot, "flex");
+    if (rc == ORBIS_OK) {
+        LOG_DEBUG_MSG(LOG_CAT_VMEM,
+                      "sceKernelMapFlexibleMemory(len=0x%llx prot=0x%x) -> %p",
+                      (unsigned long long)len, (unsigned)prot, addr ? *addr : NULL);
+    } else {
+        LOG_WARN_MSG(LOG_CAT_VMEM,
+                     "sceKernelMapFlexibleMemory(len=0x%llx prot=0x%x) failed: 0x%08x",
+                     (unsigned long long)len, (unsigned)prot, (unsigned)rc);
+    }
+    return rc;
 }
 static PS4_ABI int32_t k_map_named_flexible(void **addr, uint64_t len, int32_t prot,
                                             int32_t flags, const char *name) {
     (void)flags;
-    return g_vmem ? hle_map_flexible_memory(g_vmem, addr, len, (uint32_t)prot, name)
-                  : ORBIS_KERNEL_ERROR_ENOSYS;
+    if (!g_vmem) return ORBIS_KERNEL_ERROR_ENOSYS;
+    int32_t rc = hle_map_flexible_memory(g_vmem, addr, len, (uint32_t)prot, name);
+    if (rc == ORBIS_OK) {
+        LOG_DEBUG_MSG(LOG_CAT_VMEM,
+                      "sceKernelMapNamedFlexibleMemory(name=%s len=0x%llx prot=0x%x) -> %p",
+                      name ? name : "", (unsigned long long)len, (unsigned)prot, addr ? *addr : NULL);
+    } else {
+        LOG_WARN_MSG(LOG_CAT_VMEM,
+                     "sceKernelMapNamedFlexibleMemory(name=%s len=0x%llx prot=0x%x) failed: 0x%08x",
+                     name ? name : "", (unsigned long long)len, (unsigned)prot, (unsigned)rc);
+    }
+    return rc;
 }
 static PS4_ABI int32_t k_munmap(void *addr, uint64_t len) {
     return g_vmem ? hle_munmap(g_vmem, addr, len) : ORBIS_KERNEL_ERROR_ENOSYS;

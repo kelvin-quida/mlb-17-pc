@@ -8,7 +8,10 @@
 
 static uint32_t orbis_prot_to_plat(uint32_t p) {
     uint32_t out = PLAT_PROT_NONE;
-    if (p & (ORBIS_PROT_CPU_READ | ORBIS_PROT_GPU_READ)) out |= PLAT_PROT_READ;
+    if (p & (ORBIS_PROT_CPU_READ | ORBIS_PROT_GPU_READ |
+             ORBIS_PROT_CPU_WRITE | ORBIS_PROT_GPU_WRITE)) {
+        out |= PLAT_PROT_READ;
+    }
     if (p & (ORBIS_PROT_CPU_WRITE | ORBIS_PROT_GPU_WRITE)) out |= PLAT_PROT_WRITE;
     if (p & ORBIS_PROT_CPU_EXEC) out |= PLAT_PROT_EXEC;
     return out;
@@ -56,8 +59,77 @@ int32_t hle_vmem_init(VmemManager *vm, size_t arena_size, uint64_t direct_total)
         memset(vm, 0, sizeof(*vm));
         return ORBIS_KERNEL_ERROR_ENOMEM;
     }
+    atomic_init(&vm->demand_faults, 0);
+    atomic_init(&vm->demand_committed_bytes, 0);
+    vm->demand_paging = false;
     vm->initialized = true;
     return ORBIS_OK;
+}
+
+void hle_vmem_set_demand_paging(VmemManager *vm, bool enabled) {
+    if (!vm || !vm->initialized) return;
+    lock_vm(vm);
+    vm->demand_paging = enabled;
+    unlock_vm(vm);
+}
+
+bool hle_vmem_handle_page_fault(VmemManager *vm, uintptr_t fault_addr, bool is_write) {
+    if (!vm || !vm->initialized || !vm->demand_paging) return false;
+    uintptr_t base = (uintptr_t)vm->arena_base;
+    if (fault_addr < base || fault_addr >= base + vm->arena_size) return false;
+
+    PlatVmRegionInfo vi;
+    if (!plat_vm_query((const void *)fault_addr, &vi)) return false;
+    /* Only handle reserved-but-uncommitted pages; never loop on real protection faults. */
+    if (vi.committed || !vi.reserved) return false;
+
+    lock_vm(vm);
+    const VmemMapping *hit = NULL;
+    for (size_t i = 0; i < vm->mapping_count; ++i) {
+        const VmemMapping *m = &vm->mappings[i];
+        if (fault_addr >= m->start && fault_addr < m->end) {
+            hit = m;
+            break;
+        }
+        if (m->start > fault_addr) break;
+    }
+    if (!hit) {
+        unlock_vm(vm);
+        return false;
+    }
+
+    uint32_t p = hit->prot;
+    if (is_write) {
+        if ((p & (ORBIS_PROT_CPU_WRITE | ORBIS_PROT_GPU_WRITE)) == 0) {
+            unlock_vm(vm);
+            return false;
+        }
+    } else {
+        if ((p & (ORBIS_PROT_CPU_READ | ORBIS_PROT_CPU_WRITE |
+                  ORBIS_PROT_GPU_READ | ORBIS_PROT_GPU_WRITE)) == 0) {
+            unlock_vm(vm);
+            return false;
+        }
+    }
+
+    uint64_t chunk_start = plat_align_down((uint64_t)fault_addr, MLB17_PS4_PAGE_SIZE);
+    if (chunk_start < hit->start) chunk_start = hit->start;
+    uint64_t chunk_end = chunk_start + MLB17_PS4_PAGE_SIZE;
+    if (chunk_end > hit->end) chunk_end = hit->end;
+    size_t chunk_sz = (size_t)(chunk_end - chunk_start);
+
+    if (!plat_vm_commit((void *)(uintptr_t)chunk_start, chunk_sz, orbis_prot_to_plat(p))) {
+        LOG_ERROR_MSG(LOG_CAT_VMEM,
+                      "Demand commit failed at 0x%llx (size=0x%zx, name=%s)",
+                      (unsigned long long)chunk_start, chunk_sz, hit->name);
+        unlock_vm(vm);
+        return false;
+    }
+
+    atomic_fetch_add_explicit(&vm->demand_faults, 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&vm->demand_committed_bytes, (uint64_t)chunk_sz, memory_order_relaxed);
+    unlock_vm(vm);
+    return true;
 }
 
 void hle_vmem_destroy(VmemManager *vm) {
@@ -247,9 +319,11 @@ static int32_t map_region_internal(VmemManager *vm,
         }
     }
 
-    if (!plat_vm_commit((void *)(uintptr_t)target, (size_t)len, orbis_prot_to_plat(prot))) {
-        unlock_vm(vm);
-        return ORBIS_KERNEL_ERROR_ENOMEM;
+    if (!vm->demand_paging) {
+        if (!plat_vm_commit((void *)(uintptr_t)target, (size_t)len, orbis_prot_to_plat(prot))) {
+            unlock_vm(vm);
+            return ORBIS_KERNEL_ERROR_ENOMEM;
+        }
     }
 
     VmemMapping nm;
@@ -262,7 +336,9 @@ static int32_t map_region_internal(VmemManager *vm,
     if (name) strncpy(nm.name, name, sizeof(nm.name) - 1);
 
     if (!insert_mapping_sorted_locked(vm, &nm)) {
-        (void)plat_vm_decommit((void *)(uintptr_t)target, (size_t)len);
+        if (!vm->demand_paging) {
+            (void)plat_vm_decommit((void *)(uintptr_t)target, (size_t)len);
+        }
         unlock_vm(vm);
         return ORBIS_KERNEL_ERROR_ENOMEM;
     }
@@ -320,9 +396,31 @@ int32_t hle_mprotect(VmemManager *vm, const void *addr, uint64_t len, uint32_t p
     lock_vm(vm);
     for (size_t i = 0; i < vm->mapping_count; ++i) {
         if (start >= vm->mappings[i].start && end <= vm->mappings[i].end) {
-            if (!plat_vm_protect((void *)(uintptr_t)start, (size_t)len, orbis_prot_to_plat(prot))) {
-                unlock_vm(vm);
-                return ORBIS_KERNEL_ERROR_EACCES;
+            uint32_t new_prot = orbis_prot_to_plat(prot);
+            if (!vm->demand_paging) {
+                if (!plat_vm_protect((void *)(uintptr_t)start, (size_t)len, new_prot)) {
+                    unlock_vm(vm);
+                    return ORBIS_KERNEL_ERROR_EACCES;
+                }
+            } else {
+                uint64_t cur = start;
+                while (cur < end) {
+                    PlatVmRegionInfo vi;
+                    if (!plat_vm_query((const void *)(uintptr_t)cur, &vi) || vi.size == 0) {
+                        unlock_vm(vm);
+                        return ORBIS_KERNEL_ERROR_EACCES;
+                    }
+                    uint64_t reg_end = vi.base + vi.size;
+                    if (reg_end > end) reg_end = end;
+                    if (vi.committed) {
+                        if (!plat_vm_protect((void *)(uintptr_t)cur,
+                                             (size_t)(reg_end - cur), new_prot)) {
+                            unlock_vm(vm);
+                            return ORBIS_KERNEL_ERROR_EACCES;
+                        }
+                    }
+                    cur = reg_end;
+                }
             }
             vm->mappings[i].prot = prot;
             unlock_vm(vm);

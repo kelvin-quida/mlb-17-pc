@@ -66,10 +66,13 @@ typedef struct ModuleManager {
     LoadedModule modules[MLB17_MAX_MODULES];
     size_t module_count;
     NidRegistry *registry;
+    bool demand_page_bss;
 } ModuleManager;
 
 bool modmgr_init(ModuleManager *mgr, NidRegistry *registry);
 void modmgr_destroy(ModuleManager *mgr);
+void modmgr_set_demand_page_bss(ModuleManager *mgr, bool enabled);
+bool modmgr_handle_page_fault(const ModuleManager *mgr, uintptr_t fault_addr, bool is_write);
 
 /* Maps PT_LOAD and PT_SCE_RELRO segments of a parsed image into virtual memory
  * as RW so relocations can be applied before calling modmgr_protect_module(). */

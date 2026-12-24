@@ -20,7 +20,46 @@ bool modmgr_init(ModuleManager *mgr, NidRegistry *registry) {
     if (!mgr || !registry) return false;
     memset(mgr, 0, sizeof(*mgr));
     mgr->registry = registry;
+    mgr->demand_page_bss = false;
     return true;
+}
+
+void modmgr_set_demand_page_bss(ModuleManager *mgr, bool enabled) {
+    if (!mgr) return;
+    mgr->demand_page_bss = enabled;
+}
+
+bool modmgr_handle_page_fault(const ModuleManager *mgr, uintptr_t fault_addr, bool is_write) {
+    (void)is_write;
+    if (!mgr || !mgr->demand_page_bss) return false;
+
+    PlatVmRegionInfo vi;
+    if (!plat_vm_query((const void *)fault_addr, &vi)) return false;
+    if (vi.committed || !vi.reserved) return false;
+
+    for (size_t i = 0; i < mgr->module_count; ++i) {
+        const LoadedModule *m = &mgr->modules[i];
+        if (!m->active || m->base_addr == 0) continue;
+        if (fault_addr < m->base_addr || fault_addr >= m->base_addr + m->mapped_size) continue;
+
+        uint64_t rel = (uint64_t)(fault_addr - m->base_addr);
+        for (size_t s = 0; s < m->segment_count; ++s) {
+            const LoadedSegment *seg = &m->segments[s];
+            if (seg->type != PT_LOAD || (seg->elf_flags & 2u) == 0 || seg->memsz == 0) continue;
+            uint64_t seg_start = plat_align_down(seg->vaddr, MLB17_HOST_PAGE_SIZE);
+            uint64_t seg_end = plat_align_up(seg->vaddr + seg->memsz, MLB17_HOST_PAGE_SIZE);
+            if (rel >= seg_start && rel < seg_end) {
+                uint64_t chunk_start = plat_align_down(rel, MLB17_PS4_PAGE_SIZE);
+                if (chunk_start < seg_start) chunk_start = seg_start;
+                uint64_t chunk_end = chunk_start + MLB17_PS4_PAGE_SIZE;
+                if (chunk_end > seg_end) chunk_end = seg_end;
+                return plat_vm_commit((void *)(uintptr_t)(m->base_addr + chunk_start),
+                                      (size_t)(chunk_end - chunk_start),
+                                      PLAT_PROT_READ | PLAT_PROT_WRITE);
+            }
+        }
+    }
+    return false;
 }
 
 void modmgr_destroy(ModuleManager *mgr) {
@@ -48,6 +87,10 @@ bool modmgr_protect_module(LoadedModule *mod, bool protect_relro) {
         if (s->memsz == 0) continue;
         uint64_t seg_start = plat_align_down(s->vaddr, MLB17_HOST_PAGE_SIZE);
         uint64_t seg_end = plat_align_up(s->vaddr + s->memsz, MLB17_HOST_PAGE_SIZE);
+        if (s->type == PT_LOAD && (s->elf_flags & 2u) != 0 && (s->elf_flags & 1u) == 0) {
+            /* Writable data/BSS segment stays RW; uncommitted BSS tail keeps MEM_RESERVE. */
+            continue;
+        }
         uint32_t final_prot = PLAT_PROT_NONE;
         if (s->type == PT_SCE_RELRO) {
             final_prot = protect_relro ? PLAT_PROT_READ : (PLAT_PROT_READ | PLAT_PROT_WRITE);
@@ -113,8 +156,14 @@ bool modmgr_register_image(ModuleManager *mgr,
             if (!is_loadable_segment(s->type) || s->memsz == 0) continue;
             uint64_t seg_start = plat_align_down(s->vaddr, MLB17_HOST_PAGE_SIZE);
             uint64_t seg_end = plat_align_up(s->vaddr + s->memsz, MLB17_HOST_PAGE_SIZE);
+            uint64_t commit_end = seg_end;
+            if (mgr->demand_page_bss && s->type == PT_LOAD && (s->flags & 2u) != 0 &&
+                s->memsz > s->filesz) {
+                uint64_t file_end = plat_align_up(s->vaddr + s->filesz, MLB17_PS4_PAGE_SIZE);
+                if (file_end < commit_end) commit_end = file_end;
+            }
             void *seg_ptr = (uint8_t *)base + seg_start;
-            if (!plat_vm_commit(seg_ptr, (size_t)(seg_end - seg_start),
+            if (!plat_vm_commit(seg_ptr, (size_t)(commit_end - seg_start),
                                 PLAT_PROT_READ | PLAT_PROT_WRITE)) {
                 (void)plat_vm_release(base, (size_t)mapped_size);
                 memset(mod, 0, sizeof(*mod));

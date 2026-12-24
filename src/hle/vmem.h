@@ -3,6 +3,7 @@
 
 #include "core/platform.h"
 
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -67,11 +68,16 @@ typedef struct VmemManager {
 
     uint64_t pool_capacity;
     uint64_t pool_committed;
+    bool demand_paging;
+    _Atomic uint64_t demand_faults;
+    _Atomic uint64_t demand_committed_bytes;
     bool initialized;
 } VmemManager;
 
 int32_t hle_vmem_init(VmemManager *vm, size_t arena_size, uint64_t direct_total);
 void hle_vmem_destroy(VmemManager *vm);
+void hle_vmem_set_demand_paging(VmemManager *vm, bool enabled);
+bool hle_vmem_handle_page_fault(VmemManager *vm, uintptr_t fault_addr, bool is_write);
 
 int32_t hle_allocate_direct_memory(VmemManager *vm,
                                    uint64_t search_start,
