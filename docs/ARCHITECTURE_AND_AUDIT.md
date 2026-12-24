@@ -433,5 +433,35 @@ Controlled via CMake option `MLB17_ENABLE_DIAGNOSTICS` (`ON` in `windows-diag`, 
   - **Flip 1000 (`25 s`, `phase47_post_legal.png`)**: Clean **Auto-Save / Loading Splash Screen** featuring **Anthony Rizzo #44** (Chicago Cubs), skyline double-exposure, signature, crisp logo, auto-save text, and baseball loading spinner (`nonblack=908138`, **`unique=129200`**, `maxRGB=(255, 255, 255)`, `flips=1337`, `draws=2202`, `dispatches=104`, `tex=159`, `bc=152`, `ind_tex=182`, `skipped=0`, `sh_ok=5`, `sh_fb=0`, `unhandled=0`, `unknown=0`, `VFS preads=1.83 GB`).
   - **UI Engine entry confirmed in log**: Immediately after flip 1000, the game entered the live Frontend UI engine screens: `[Miscellaneous\Topbar->Topbar (0)]`, `[Miscellaneous\Background->Background (0)]`, and `[Online\OnLine_icons and Ticker->Online Icons (0)]`.
 
+---
+
+## 15. Phase 4.8 — Fast VMem Check, Persistent Buffer Cache, Dynamic Depth Rendering, Structured GCN CFG & Live Frontend Menu **[VERIFIED]**
+
+### Root Causes Diagnosed & Fixed
+
+| Bottleneck / Symptom | Verified Root Cause | Fix |
+|---|---|---|
+| Frontend stalled at `flips=1062` / `~92 ms/draw` (`2510` draws in `65 s`) | `runtime_is_guest_mapped` looped over Windows `VirtualQuery` across fragmented 64 KB demand-paged direct-memory pages on every draw (caught in 3 of 4 snapshots: `T17416`, `T6296`, `T27636`) | Upgraded `hle_vmem_is_mapped` in `src/hle/vmem.c` to walk contiguous sorted readable `VmemMapping`s; added zero-syscall VMem + loaded-module fast paths to `runtime_is_guest_mapped` in `src/runtime/runtime.c` (with regression checks in `tests/test_vmem.c`) |
+| `157` full Vulkan queue stalls in `324` 3D draws | Every mesh draw blindly re-uploaded large shared vertex/index buffers into a 16 MiB ring buffer, forcing constant `vkQueueSubmit` + `vkWaitForFences` flushes | Expanded batching to `2048` descriptor sets + `64 MiB` ring buffer, added a persistent content-hashed VMA large-buffer cache (`>= 4 KiB`, `512 MiB` cap) with per-frame ring deduplication (`< 4 KiB`) and hazard-free two-phase upload in `src/gpu/video_core.cpp` |
+| `360` skipped depth-only draws (`Submit #1042`) & missing Z-buffering | PM4 did not decode `DB_Z_INFO`/`DB_Z_WRITE_BASE`/`DB_HTILE_DATA_BASE`, and `VideoCore` only supported color attachments | Decoded `DB_Z_INFO (0x10)`, `DB_Z_READ_BASE (0x12)`, `DB_Z_WRITE_BASE (0x14)`, `DB_HTILE_DATA_BASE (0x05)`, `DB_DEPTH_CONTROL (0x200)`, and `CB_COLORx_CMASK` in `src/gpu/pm4.{h,c}`; added `VK_FORMAT_D16_UNORM` / `VK_FORMAT_D32_SFLOAT` dynamic depth targets, depth-only/color+depth pipelines, and depth-as-texture sampling in `src/gpu/video_core.cpp` |
+| Black Frontend menu (`nonblack=0` on flips `1350..1910`) | Frontend composite/UI/DOF shaders (`DOF.FXBPS4` `OrbShdr[3]`, `SPRITE.FXBPS4` `OrbShdr[5]/[77]`, composite PS `0x111dd5a900`) use `SOPP` branches, `SOPC`/`SOPK` compares, 64-bit `s_*_saveexec_b64` / `SOP2` mask ops, `EXEC` predication, and `MIMG 0x25` explicit LOD; `gcn_measure_shader_dwords` also truncated multi-exit shaders at the first `S_ENDPGM` | Updated `gcn_measure_shader_dwords` in `src/gpu/gcn_decoder.c` to track forward branch targets past early `S_ENDPGM`; added structured SPIR-V 1.3 CFG dispatcher (`OpLoopMerge` + `OpSelectionMerge` + `OpSwitch`), `SOPC`/`SOPK`/`SOP2` 64-bit mask ops, `s_*_saveexec_b64`, `EXEC`-predicated VGPR writes, and `MIMG 0x25` (`image_sample_l`) in `src/gpu/gcn_recompiler.cpp` |
+| Indiscriminate HDR wipes (`clears=45026`), depth-clear clobbering UI RT, & hardcoded blend | `vc_on_dispatch` cleared all `R16G16B16A16_SFLOAT` RTs on every `gx=48\|384` dispatch; depth-clear draws used `cb_target_mask=0x0` while `CB0` pointed to UI RT; UI draws used premultiplied alpha (`CB_BLEND0_CONTROL = 0x65010501`) | Matched exact `CMASK`/`HTILE` addresses from `cs.user_data[0..1]` in `vc_on_dispatch` (with targeted fallback), honored `CB_TARGET_MASK`, decoded full GCN `CB_BLEND0_CONTROL` factors/ops/separate-alpha into `GfxPipelineKey` in `src/gpu/video_core.cpp`, and fixed the watchdog/flip PPM truncation race in `tools/mlb17_run.c` |
+
+### Verified Tests & Live Metrics
+
+- **Build & CTest**: `windows-diag` **16/16 (100%)** and `windows-prod` **16/16 (100%)**, 0 warnings.
+- **Shader & GPU tests (`test_video_core_sirit_vma`)**:
+  - `SIMPLE.FXBPS4`: **2/2** compiled + `spirv-val --target-env vulkan1.3` validated.
+  - `SPRITE.FXBPS4`: **36/36** compiled + `spirv-val` validated (including branched multi-exit `OrbShdr[5]` and `exec`-masked `OrbShdr[77]` + `MIMG 0x25`, plus `BinkAlpha`/`BinkOpaque`).
+  - `DOF.FXBPS4`: **6/6** compiled + `spirv-val` validated (including 7-branch `OrbShdr[3]`).
+  - Synthetic Step 8 (8 KiB IB persistent cache reuse + depth-only / color+depth rendering): **PASSED (`draws=2, buf_hits=1, flushes=1`)**.
+- **Live Frontend Menu (`windows-prod`, `45 s`, `--auto-press-flip 450`, visually inspected)**:
+  - **`phase48_menu_cfg.png` (`flip=1450`, `rt=0x1112a08000`)**: First live rendered **MLB The Show 17** Frontend interactive screen — **"CHOOSE YOUR EXPERIENCE LEVEL"** (`VETERAN PLAYER` highlighted in gold with **`⊗ SELECT`**, `NOVICE PLAYER`, `<-- CHOOSE -->`, **THE SHOW 17** logo, **Seattle Space Needle**, and **Ken Griffey Jr.** backdrop).
+  - Metrics: `nonblack=571199`, `unique=8172`, `maxRGB=(255, 243, 243)`, **`flips=1931`**, **`draws=68376` (~27× more than pre-Phase 4.8)**, **`flushes=1704`** (~40 draws/flush), **`clears=1484`** (down **30×** from `45026`!), `resolves=1198`, `pipes=75`, **`sh_ok=73`**, **`sh_fb=0`**, `sh_hit=134283`, `sh_miss=73`, `rts=89`, **`tex=761`** (**`bc=737`**), `ind_tex=268553`, `rt_reuse=121672`, **`unhandled=0`**, **`unknown=0`**.
+- **Non-regression (`windows-prod`, visually inspected)**:
+  - **Loading/Auto-Save (`phase48_nonreg_cfg_1000.png`, `flip=1000`, `28 s`)**: Crisp **Toronto Blue Jays** loading screen (`nonblack=921588/921600`, `unique=128228`, `maxRGB=(255, 255, 255)`, `flips=1463`, `draws=49299`, `clears=1012`, `sh_fb=0`, `unhandled=0`, `unknown=0`).
+  - **Live FMV (`phase48_frontend_menu.png`, `flip=1450`, `45 s`)**: Crisp close-up scoreboard cinematic frame (`nonblack=690864`, `unique=54581`, `maxRGB=(231, 233, 215)`, `flips=2243`, **`flushes=2242` (1.00 flush/frame)**, `clears=1881`, `skipped=0`, `sh_fb=0`, `unhandled=0`).
+
+
 
 
