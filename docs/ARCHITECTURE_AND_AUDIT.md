@@ -105,6 +105,21 @@ Verified `mlb17-inspect.exe "D:\mlb17\CUSA06387"` results:
 
 **[HYPOTHESIS]** Static import resolution reaching 100% is a prerequisite for offline linking and boot bring-up (Phase 3); runtime ABI nuances, optional `sce_module` PRXs (`libSceFace`, `libSceS3DConversion`, `libSceSmart`), full `stb_image` / `LibAtrac9` / SDL3 audio playback, and full graphics command translation will be validated incrementally during execution.
 
+### Phase 3.1 — Offline Multi-Module Linker & Relocation Engine **[VERIFIED]**
+
+Implemented in `src/loader/{self_elf,module_manager,linker}.{h,c}` with CLI support (`mlb17-inspect <game_dir> --link [--manifest <path>]`) and unit/integration tests in `tests/test_linker_reloc.c`:
+
+- **1:1 raw symbol indexing (`SelfRawSym`)**: keeps exact ELF `r_sym` indices alongside NID-filtered `SelfImage::symbols`.
+- **`DT_INIT=0x0` correctness**: tracks `has_init`/`has_fini` flags explicitly because `libc.prx`, `libSceFios2.prx`, and `ffmpeg.prx` place valid init code at offset `0x0`.
+- **`PT_SCE_RELRO` (`0x61000010`) lifecycle**: mapped RW during Pass 1/Pass 2 relocations, then locked to `PLAT_PROT_READ` via `modmgr_protect_module`.
+- **TLS module IDs & `.tdata` initialization**: handles `R_X86_64_DTPMOD64` against `sym_idx=1` (`STT_SECTION`, empty name, `shndx=0`) without overwriting adjacent static `ti_offset` qwords; aligns per-thread TLS blocks to `max(16, tls_align)` and resets thread-local blocks in `modmgr_destroy`.
+- **Two-pass strict offline linking (`libc.prx`, `libSceFios2.prx`, `PS4/ffmpeg.prx`, `eboot.bin`)**:
+  - `libc.prx` (0.96 MiB): `RELATIVE=527`, `R_X86_64_64=1064`, `JUMP_SLOT=80`, `DTPMOD64=13` (`total=1684`, `unresolved=0`)
+  - `libSceFios2.prx` (1.53 MiB): `RELATIVE=240`, `R_X86_64_64=4`, `JUMP_SLOT=78`, `DTPMOD64=3` (`total=325`, `unresolved=0`, static `ti_offset` `8/0/56` preserved)
+  - `PS4/ffmpeg.prx` (14.60 MiB): `RELATIVE=11032`, `R_X86_64_64=16`, `JUMP_SLOT=123`, `DTPMOD64=0` (`total=11171`, `unresolved=0`)
+  - `eboot.bin` (209.82 MiB): `RELATIVE=45318`, `R_X86_64_64=172`, `JUMP_SLOT=714`, `DTPMOD64=0` (`total=46204`, `unresolved=0`)
+  - **Grand total: `59,384` relocations applied, `0` unresolved, `0` unsupported, `0` OOB.**
+
 ---
 
 ## 5. Proposed Modular Architecture

@@ -134,6 +134,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/loader/self_elf.c")
         src/loader/nid.c
         src/loader/self_elf.c
         src/loader/module_manager.c
+        src/loader/linker.c
     )
     target_include_directories(mlb17_loader PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_link_libraries(mlb17_loader PUBLIC mlb17_core)
@@ -221,6 +222,12 @@ if(MLB17_BUILD_TESTS)
         add_executable(test_loader_nid tests/test_loader_nid.c)
         target_link_libraries(test_loader_nid PRIVATE mlb17_loader mlb17_core)
         add_test(NAME loader_nid COMMAND test_loader_nid)
+    endif()
+
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_linker_reloc.c")
+        add_executable(test_linker_reloc tests/test_linker_reloc.c)
+        target_link_libraries(test_linker_reloc PRIVATE mlb17_hle mlb17_loader mlb17_core)
+        add_test(NAME loader_linker_reloc COMMAND test_linker_reloc)
     endif()
 
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_vmem.c")
