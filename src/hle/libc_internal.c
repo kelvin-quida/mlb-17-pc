@@ -131,63 +131,178 @@ static uint64_t sysv_next_gp(SysvVaList *ap) {
     return 0;
 }
 
+static double sysv_next_fp(SysvVaList *ap) {
+    if (ap->fp_offset <= 160u && ap->reg_save_area) {
+        double v = 0.0;
+        memcpy(&v, ap->reg_save_area + ap->fp_offset, sizeof(v));
+        ap->fp_offset += 16u;
+        return v;
+    }
+    if (ap->overflow_arg_area) {
+        double v = 0.0;
+        memcpy(&v, ap->overflow_arg_area, sizeof(v));
+        ap->overflow_arg_area += 8u;
+        return v;
+    }
+    return 0.0;
+}
+
+static void append_char(char *out, size_t cap, size_t *pos, char ch) {
+    if (out && *pos + 1 < cap) out[*pos] = ch;
+    (*pos)++;
+}
+
+static void append_bytes(char *out, size_t cap, size_t *pos, const char *s, size_t len) {
+    for (size_t i = 0; i < len; ++i) {
+        append_char(out, cap, pos, s[i]);
+    }
+}
+
 static int format_simple_sysv(char *out, size_t cap, const char *fmt, SysvVaList *ap) {
     if (!fmt) return 0;
     size_t pos = 0;
     for (const char *p = fmt; *p; ++p) {
         if (*p != '%') {
-            if (out && pos + 1 < cap) out[pos] = *p;
-            pos++;
+            append_char(out, cap, &pos, *p);
             continue;
         }
         p++;
-        int is_long = 0;
-        while (*p == 'l') { is_long++; p++; }
         if (!*p) break;
-        char tmp[64];
-        const char *ins = tmp;
-        int ilen = 0;
-        switch (*p) {
-        case '%': tmp[0] = '%'; tmp[1] = '\0'; ilen = 1; break;
-        case 'd':
-        case 'i': {
-            uint64_t raw = sysv_next_gp(ap);
-            long long v = is_long ? (long long)raw : (long long)(int32_t)raw;
-            ilen = snprintf(tmp, sizeof(tmp), "%lld", v);
-            break;
+        if (*p == '%') {
+            append_char(out, cap, &pos, '%');
+            continue;
         }
-        case 'u': {
-            uint64_t raw = sysv_next_gp(ap);
-            unsigned long long v = is_long ? (unsigned long long)raw : (unsigned long long)(uint32_t)raw;
-            ilen = snprintf(tmp, sizeof(tmp), "%llu", v);
-            break;
+
+        /* Collect flags */
+        char spec[64];
+        size_t sp = 0;
+        spec[sp++] = '%';
+        while (*p == '-' || *p == '+' || *p == ' ' || *p == '#' || *p == '0') {
+            if (sp + 1 < sizeof(spec) - 16) spec[sp++] = *p;
+            p++;
         }
-        case 'x': {
-            uint64_t raw = sysv_next_gp(ap);
-            unsigned long long v = is_long ? (unsigned long long)raw : (unsigned long long)(uint32_t)raw;
-            ilen = snprintf(tmp, sizeof(tmp), "%llx", v);
-            break;
-        }
-        case 'p': {
-            void *v = (void *)(uintptr_t)sysv_next_gp(ap);
-            ilen = snprintf(tmp, sizeof(tmp), "%p", v);
-            break;
-        }
-        case 's': {
-            const char *s = (const char *)(uintptr_t)sysv_next_gp(ap);
-            ins = s ? s : "(null)";
-            ilen = (int)strlen(ins);
-            break;
-        }
-        default:
-            tmp[0] = *p; tmp[1] = '\0'; ilen = 1;
-            break;
-        }
-        if (ilen > 0) {
-            for (int i = 0; i < ilen; ++i) {
-                if (out && pos + 1 < cap) out[pos] = ins[i];
-                pos++;
+
+        /* Width */
+        int dyn_width = 0;
+        bool has_dyn_width = false;
+        if (*p == '*') {
+            has_dyn_width = true;
+            dyn_width = (int)(int32_t)sysv_next_gp(ap);
+            if (sp + 1 < sizeof(spec) - 16) spec[sp++] = '*';
+            p++;
+        } else {
+            while (*p >= '0' && *p <= '9') {
+                if (sp + 1 < sizeof(spec) - 16) spec[sp++] = *p;
+                p++;
             }
+        }
+
+        /* Precision */
+        int dyn_prec = 0;
+        bool has_dyn_prec = false;
+        bool has_prec = false;
+        int parsed_prec = 0;
+        if (*p == '.') {
+            has_prec = true;
+            if (sp + 1 < sizeof(spec) - 16) spec[sp++] = '.';
+            p++;
+            if (*p == '*') {
+                has_dyn_prec = true;
+                dyn_prec = (int)(int32_t)sysv_next_gp(ap);
+                if (sp + 1 < sizeof(spec) - 16) spec[sp++] = '*';
+                p++;
+            } else {
+                while (*p >= '0' && *p <= '9') {
+                    parsed_prec = parsed_prec * 10 + (*p - '0');
+                    if (sp + 1 < sizeof(spec) - 16) spec[sp++] = *p;
+                    p++;
+                }
+            }
+        }
+
+        /* Length modifier */
+        int len_kind = 0; /* 0=default, -2=hh, -1=h, 1=l, 2=ll/z/t/j */
+        if (*p == 'h') {
+            p++;
+            if (*p == 'h') { len_kind = -2; p++; }
+            else len_kind = -1;
+        } else if (*p == 'l') {
+            p++;
+            if (*p == 'l') { len_kind = 2; p++; }
+            else len_kind = 1;
+        } else if (*p == 'z' || *p == 't' || *p == 'j') {
+            len_kind = 2;
+            p++;
+        }
+        if (!*p) break;
+        char conv = *p;
+
+        if (conv == 's') {
+            const char *s = (const char *)(uintptr_t)sysv_next_gp(ap);
+            if (!s) s = "(null)";
+            size_t slen = strlen(s);
+            int max_len = has_dyn_prec ? dyn_prec : (has_prec ? parsed_prec : -1);
+            if (max_len >= 0 && (size_t)max_len < slen) slen = (size_t)max_len;
+            append_bytes(out, cap, &pos, s, slen);
+            continue;
+        }
+
+        char tmp[128];
+        int ilen = 0;
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wformat-nonliteral"
+#endif
+        if (conv == 'd' || conv == 'i') {
+            uint64_t raw = sysv_next_gp(ap);
+            long long v = (len_kind >= 1) ? (long long)raw
+                        : (len_kind == -1) ? (long long)(short)raw
+                        : (len_kind == -2) ? (long long)(signed char)raw
+                        : (long long)(int32_t)raw;
+            spec[sp++] = 'l'; spec[sp++] = 'l'; spec[sp++] = conv; spec[sp] = '\0';
+            if (has_dyn_width && has_dyn_prec)      ilen = snprintf(tmp, sizeof(tmp), spec, dyn_width, dyn_prec, v);
+            else if (has_dyn_width)                 ilen = snprintf(tmp, sizeof(tmp), spec, dyn_width, v);
+            else if (has_dyn_prec)                  ilen = snprintf(tmp, sizeof(tmp), spec, dyn_prec, v);
+            else                                    ilen = snprintf(tmp, sizeof(tmp), spec, v);
+        } else if (conv == 'u' || conv == 'x' || conv == 'X' || conv == 'o') {
+            uint64_t raw = sysv_next_gp(ap);
+            unsigned long long v = (len_kind >= 1) ? (unsigned long long)raw
+                                 : (len_kind == -1) ? (unsigned long long)(unsigned short)raw
+                                 : (len_kind == -2) ? (unsigned long long)(unsigned char)raw
+                                 : (unsigned long long)(uint32_t)raw;
+            spec[sp++] = 'l'; spec[sp++] = 'l'; spec[sp++] = conv; spec[sp] = '\0';
+            if (has_dyn_width && has_dyn_prec)      ilen = snprintf(tmp, sizeof(tmp), spec, dyn_width, dyn_prec, v);
+            else if (has_dyn_width)                 ilen = snprintf(tmp, sizeof(tmp), spec, dyn_width, v);
+            else if (has_dyn_prec)                  ilen = snprintf(tmp, sizeof(tmp), spec, dyn_prec, v);
+            else                                    ilen = snprintf(tmp, sizeof(tmp), spec, v);
+        } else if (conv == 'c') {
+            int ch = (int)(unsigned char)sysv_next_gp(ap);
+            spec[sp++] = 'c'; spec[sp] = '\0';
+            if (has_dyn_width) ilen = snprintf(tmp, sizeof(tmp), spec, dyn_width, ch);
+            else               ilen = snprintf(tmp, sizeof(tmp), spec, ch);
+        } else if (conv == 'p') {
+            void *vp = (void *)(uintptr_t)sysv_next_gp(ap);
+            spec[sp++] = 'p'; spec[sp] = '\0';
+            if (has_dyn_width) ilen = snprintf(tmp, sizeof(tmp), spec, dyn_width, vp);
+            else               ilen = snprintf(tmp, sizeof(tmp), spec, vp);
+        } else if (conv == 'f' || conv == 'F' || conv == 'e' || conv == 'E' ||
+                   conv == 'g' || conv == 'G') {
+            double dv = sysv_next_fp(ap);
+            spec[sp++] = conv; spec[sp] = '\0';
+            if (has_dyn_width && has_dyn_prec)      ilen = snprintf(tmp, sizeof(tmp), spec, dyn_width, dyn_prec, dv);
+            else if (has_dyn_width)                 ilen = snprintf(tmp, sizeof(tmp), spec, dyn_width, dv);
+            else if (has_dyn_prec)                  ilen = snprintf(tmp, sizeof(tmp), spec, dyn_prec, dv);
+            else                                    ilen = snprintf(tmp, sizeof(tmp), spec, dv);
+        } else {
+            tmp[0] = conv; tmp[1] = '\0'; ilen = 1;
+        }
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#endif
+
+        if (ilen > 0) {
+            size_t copy = ((size_t)ilen < sizeof(tmp)) ? (size_t)ilen : (sizeof(tmp) - 1u);
+            append_bytes(out, cap, &pos, tmp, copy);
         }
     }
     if (out && cap > 0) {

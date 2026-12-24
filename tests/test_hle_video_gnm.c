@@ -68,6 +68,45 @@ int main(void) {
     };
     TEST_CHECK(vo_stereo(handle, 0, pair, 2, &attr) == 0);
 
+    /* Unregister attribute set 0 must free BOTH slots 0 and 1, allowing re-registration at 0 */
+    typedef int32_t (PS4_ABI *VoUnregFn)(int32_t, int32_t);
+    typedef int32_t (PS4_ABI *VoRegFn)(int32_t, int32_t, void *const *, int32_t, const OrbisVideoOutBufferAttribute *);
+    VoUnregFn vo_unreg = (VoUnregFn)must_resolve(&reg, "libSceVideoOut", "N5KDtkIjjJ4");
+    VoRegFn vo_reg = (VoRegFn)must_resolve(&reg, "libSceVideoOut", "w3BY+tAEiQY");
+
+    void *bufs[2] = { (void *)0x5000, (void *)0x6000 };
+    TEST_CHECK(vo_reg(handle, 1, bufs, 1, &attr) == ORBIS_VIDEO_OUT_ERROR_SLOT_OCCUPIED);
+    TEST_CHECK(vo_unreg(handle, 0) == ORBIS_OK);
+    int32_t set_id = vo_reg(handle, 0, bufs, 2, &attr);
+    TEST_CHECK(set_id == 0);
+    int32_t set_id2 = vo_reg(handle, 4, bufs, 2, &attr);
+    TEST_CHECK(set_id2 == 1);
+    TEST_CHECK(vo_unreg(handle, set_id2) == ORBIS_OK);
+    /* Slot 4 and 5 are free again */
+    TEST_CHECK(vo_reg(handle, 5, bufs, 1, &attr) == 1);
+
+    /* Verify GnmDriver EOP event triggers equeue on submit */
+    typedef int32_t (PS4_ABI *GnmAddEqFn)(HleEqueue *, uint32_t, void *);
+    typedef int32_t (PS4_ABI *GnmSubFn)(uint32_t, const void *const *, const uint32_t *,
+                                        const void *const *, const uint32_t *);
+    GnmAddEqFn gnm_addeq = (GnmAddEqFn)must_resolve(&reg, "libSceGnmDriver", "b0xyllnVY-I");
+    GnmSubFn gnm_sub = (GnmSubFn)must_resolve(&reg, "libSceGnmDriver", "zwY0YV91TTI");
+    HleEqueue eop_eq;
+    TEST_CHECK(hle_equeue_create(&eop_eq, "eop_eq") == ORBIS_OK);
+    TEST_CHECK(gnm_addeq(&eop_eq, 0x40u, (void *)0xEE00) == ORBIS_OK);
+    const uint32_t eop_dcb[] = {
+        pm4_make_type3_header(PM4_IT_EVENT_WRITE_EOP, 5), 0x14u, 0u, 0u, 0u, 0u
+    };
+    const void *eop_dcbs[1] = { eop_dcb };
+    uint32_t eop_sz[1] = { (uint32_t)sizeof(eop_dcb) };
+    TEST_CHECK(gnm_sub(1, eop_dcbs, eop_sz, NULL, NULL) == ORBIS_OK);
+    HleKevent eop_ev;
+    int eop_got = 0;
+    uint32_t eop_tmo = 10000;
+    TEST_CHECK(hle_equeue_wait(&eop_eq, &eop_ev, 1, &eop_got, &eop_tmo) == ORBIS_OK);
+    TEST_CHECK(eop_got == 1 && eop_ev.udata == (void *)0xEE00);
+    hle_equeue_delete(&eop_eq);
+
     HleEqueue eq;
     TEST_CHECK(hle_equeue_create(&eq, "vo_eq") == ORBIS_OK);
     TEST_CHECK(vo_addev(&eq, handle, (void *)0xABCD) == ORBIS_OK);

@@ -2,6 +2,7 @@
 #define MLB17_HLE_GNM_DRIVER_H
 
 #include "gpu/pm4.h"
+#include "hle/sync.h"
 #include "loader/nid.h"
 
 #include <stdbool.h>
@@ -37,6 +38,9 @@ typedef struct GnmDriverState {
     Pm4Processor *pm4;
     GnmComputeQueue queues[GNM_MAX_COMPUTE_QUEUES];
     GnmWorkloadStream workloads[GNM_MAX_WORKLOAD_STREAMS];
+    HleEqueue *eop_equeue;
+    uintptr_t eop_event_id;
+    void *eop_event_udata;
     uint64_t submit_count;
     uint64_t submit_flip_count;
     uint64_t mip_stats_reports;

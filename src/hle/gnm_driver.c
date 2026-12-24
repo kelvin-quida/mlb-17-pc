@@ -201,6 +201,7 @@ static int32_t submit_dcb_array(uint32_t count, const void *const *dcbs, const u
     if (count > 0 && (!dcbs || !sizes_bytes)) return ORBIS_KERNEL_ERROR_EINVAL;
 
     if (g_gnm->pm4) {
+        uint64_t eop_before = g_gnm->pm4->stats.eop_events;
         for (uint32_t i = 0; i < count; ++i) {
             if (!dcbs[i] || sizes_bytes[i] == 0) continue;
             Pm4Result pr = pm4_process_stream(g_gnm->pm4,
@@ -211,6 +212,11 @@ static int32_t submit_dcb_array(uint32_t count, const void *const *dcbs, const u
                 return ORBIS_KERNEL_ERROR_EINVAL;
             }
         }
+        if (g_gnm->pm4->stats.eop_events > eop_before && g_gnm->eop_equeue) {
+            (void)hle_equeue_trigger_user_event(g_gnm->eop_equeue,
+                                                g_gnm->eop_event_id,
+                                                g_gnm->eop_event_udata);
+        }
     }
     g_gnm->submit_count++;
     return ORBIS_OK;
@@ -219,12 +225,16 @@ static int32_t submit_dcb_array(uint32_t count, const void *const *dcbs, const u
 static PS4_ABI int32_t gnm_submit(uint32_t count, const void *const *dcbs, const uint32_t *dcb_sz,
                                   const void *const *ccbs, const uint32_t *ccb_sz) {
     (void)ccbs; (void)ccb_sz;
+    LOG_DEBUG_MSG(LOG_CAT_PM4, "sceGnmSubmitCommandBuffers(count=%u)", count);
     return submit_dcb_array(count, dcbs, dcb_sz);
 }
 static PS4_ABI int32_t gnm_submit_and_flip(uint32_t count, const void *const *dcbs, const uint32_t *dcb_sz,
                                            const void *const *ccbs, const uint32_t *ccb_sz,
                                            int32_t vo_handle, int32_t buf_idx, int32_t flip_mode, int64_t flip_arg) {
     (void)ccbs; (void)ccb_sz; (void)flip_mode;
+    LOG_DEBUG_MSG(LOG_CAT_PM4,
+                  "sceGnmSubmitAndFlipCommandBuffers(count=%u vo=%d buf=%d arg=%lld)",
+                  count, vo_handle, buf_idx, (long long)flip_arg);
     int32_t rc = submit_dcb_array(count, dcbs, dcb_sz);
     if (rc != ORBIS_OK) return rc;
     g_gnm->submit_flip_count++;
@@ -233,6 +243,9 @@ static PS4_ABI int32_t gnm_submit_and_flip(uint32_t count, const void *const *dc
 static PS4_ABI int32_t gnm_submit_done(void) { return ORBIS_OK; }
 static PS4_ABI int32_t gnm_req_flip_and_done(int32_t vo_handle, int32_t buf_idx, int32_t mode, int64_t arg) {
     (void)mode;
+    LOG_DEBUG_MSG(LOG_CAT_PM4,
+                  "sceGnmRequestFlipAndSubmitDone(vo=%d buf=%d arg=%lld)",
+                  vo_handle, buf_idx, (long long)arg);
     return hle_video_out_do_flip(vo_handle, buf_idx, arg);
 }
 static PS4_ABI int32_t gnm_are_submits_allowed(void) { return 1; }
@@ -340,9 +353,20 @@ static PS4_ABI void gnm_ding_dong_for_workload(uint64_t wl_id, uint32_t vqueue_i
 
 /* ---- EQ Events, Hardware Queries & Razor ---- */
 static PS4_ABI int32_t gnm_add_eq_event(HleEqueue *eq, uint32_t event_type, void *udata) {
-    return hle_equeue_add_user_event(eq, (uintptr_t)(0x474E0000u + event_type), udata);
+    uintptr_t eid = (uintptr_t)(0x474E0000u + event_type);
+    if (g_gnm && event_type == 0x40u) {
+        g_gnm->eop_equeue = eq;
+        g_gnm->eop_event_id = eid;
+        g_gnm->eop_event_udata = udata;
+    }
+    return hle_equeue_add_user_event(eq, eid, udata);
 }
 static PS4_ABI int32_t gnm_del_eq_event(HleEqueue *eq, uint32_t event_type) {
+    if (g_gnm && event_type == 0x40u && g_gnm->eop_equeue == eq) {
+        g_gnm->eop_equeue = NULL;
+        g_gnm->eop_event_id = 0;
+        g_gnm->eop_event_udata = NULL;
+    }
     return hle_equeue_delete_user_event(eq, (uintptr_t)(0x474E0000u + event_type));
 }
 static PS4_ABI int32_t gnm_get_eq_event_type(const HleKevent *ev) {

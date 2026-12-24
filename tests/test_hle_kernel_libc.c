@@ -84,6 +84,38 @@ int main(void) {
     TEST_CHECK(p != NULL);
     lfree(p);
 
+    /* Test libSceLibcInternal vsnprintf SysV formatting (%08x, %X, %zu, %s, %.1f, %%) */
+#if defined(_WIN32) && defined(__clang__) && (defined(__x86_64__) || defined(_M_X64))
+    char vsn_nid[12];
+    nid_from_name("vsnprintf", vsn_nid);
+    typedef struct TestSysvVa {
+        uint32_t gp_offset;
+        uint32_t fp_offset;
+        uint8_t *overflow_arg_area;
+        uint8_t *reg_save_area;
+    } TestSysvVa;
+    typedef int32_t (PS4_ABI *VsnFn)(char *, size_t, const char *, TestSysvVa *);
+    VsnFn lvsn = (VsnFn)nid_registry_resolve(&reg, "libSceLibcInternal", "libSceLibcInternal", vsn_nid, &rn);
+    TEST_CHECK(lvsn != NULL);
+    uint8_t save[176];
+    memset(save, 0, sizeof(save));
+    uint64_t a0 = 0x04008131ULL;
+    uint64_t a1 = 0xABCDULL;
+    uint64_t a2 = 42ULL;
+    const char *a3 = "hello";
+    double f0 = 3.5;
+    memcpy(save + 0,  &a0, 8);
+    memcpy(save + 8,  &a1, 8);
+    memcpy(save + 16, &a2, 8);
+    memcpy(save + 24, &a3, 8);
+    memcpy(save + 48, &f0, 8);
+    TestSysvVa ap = { 0u, 48u, NULL, save };
+    char out_buf[128];
+    int32_t n = lvsn(out_buf, sizeof(out_buf), "SDK 0x%08x %X %zu %s %.1f %%", &ap);
+    TEST_CHECK(n > 0);
+    TEST_CHECK(strcmp(out_buf, "SDK 0x04008131 ABCD 42 hello 3.5 %") == 0);
+#endif
+
     hle_vfs_destroy(&vfs);
     hle_vmem_destroy(&vm);
     modmgr_destroy(&mgr);

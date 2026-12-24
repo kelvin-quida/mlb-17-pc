@@ -40,6 +40,51 @@ static void test_pm4_decoder(void) {
     /* Truncated packet must return PM4_ERR_TRUNCATED */
     const uint32_t bad[] = { pm4_make_type3_header(PM4_IT_DISPATCH_DIRECT, 4), 1u, 2u };
     TEST_CHECK(pm4_process_stream(&proc, bad, sizeof(bad) / sizeof(bad[0])) == PM4_ERR_TRUNCATED);
+
+    /* Test execute_memory_ops = true on real guest-like addresses */
+    Pm4Processor mp;
+    pm4_init(&mp);
+    mp.execute_memory_ops = true;
+
+    volatile uint32_t fence32 = 0;
+    volatile uint64_t fence64 = 0;
+    volatile uint32_t eos32 = 0;
+    volatile uint32_t wdata[2] = { 0, 0 };
+
+    uint64_t a_f32 = (uint64_t)(uintptr_t)&fence32;
+    uint64_t a_f64 = (uint64_t)(uintptr_t)&fence64;
+    uint64_t a_eos = (uint64_t)(uintptr_t)&eos32;
+    uint64_t a_wd  = (uint64_t)(uintptr_t)&wdata[0];
+
+    const uint32_t ib_body[] = {
+        pm4_make_type3_header(PM4_IT_EVENT_WRITE_EOS, 4),
+            0x28u, (uint32_t)a_eos, ((uint32_t)(a_eos >> 32) & 0xFFFFu) | (2u << 29), 0xBEEFu,
+        pm4_make_type3_header(PM4_IT_INDEX_TYPE, 1), 1u,
+        pm4_make_type3_header(PM4_IT_NUM_INSTANCES, 1), 5u,
+        pm4_make_type3_header(PM4_IT_ACQUIRE_MEM, 6), 0u, 0u, 0u, 0u, 0u, 0u
+    };
+    uint64_t a_ib = (uint64_t)(uintptr_t)ib_body;
+    uint32_t ib_dw = (uint32_t)(sizeof(ib_body) / sizeof(ib_body[0]));
+
+    const uint32_t main_stream[] = {
+        pm4_make_type3_header(PM4_IT_EVENT_WRITE_EOP, 5),
+            0x14u, (uint32_t)a_f32, ((uint32_t)(a_f32 >> 32) & 0xFFFFu) | (1u << 29), 0x12345678u, 0u,
+        pm4_make_type3_header(PM4_IT_EVENT_WRITE_EOP, 5),
+            0x14u, (uint32_t)a_f64, ((uint32_t)(a_f64 >> 32) & 0xFFFFu) | (2u << 29), 0xAABBCCDDu, 0x11223344u,
+        pm4_make_type3_header(PM4_IT_WRITE_DATA, 5),
+            (5u << 8), (uint32_t)a_wd, (uint32_t)(a_wd >> 32) & 0xFFFFu, 0xCAFEu, 0xBABEu,
+        pm4_make_type3_header(PM4_IT_INDIRECT_BUFFER, 3),
+            (uint32_t)a_ib, (uint32_t)(a_ib >> 32) & 0xFFFFu, ib_dw
+    };
+    TEST_CHECK(pm4_process_stream(&mp, main_stream, sizeof(main_stream) / sizeof(main_stream[0])) == PM4_OK);
+    TEST_CHECK(fence32 == 0x12345678u);
+    TEST_CHECK(fence64 == 0x11223344AABBCCDDULL);
+    TEST_CHECK(eos32 == 0xBEEFu);
+    TEST_CHECK(wdata[0] == 0xCAFEu && wdata[1] == 0xBABEu);
+    TEST_CHECK(mp.index_type == 1u && mp.last_draw_instances == 5u);
+    TEST_CHECK(mp.stats.eop_events == 2u && mp.stats.eos_events == 1u);
+    TEST_CHECK(mp.stats.write_data_ops == 1u && mp.stats.indirect_buffers == 1u);
+    TEST_CHECK(mp.stats.acquire_mem_ops == 1u);
 }
 
 static void test_gcn_decoder_and_spirv(uint32_t *out_spv, size_t cap, size_t *out_words) {

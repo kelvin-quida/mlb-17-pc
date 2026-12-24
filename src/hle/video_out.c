@@ -1,4 +1,5 @@
 #include "hle/video_out.h"
+#include "core/log.h"
 #include "core/orbis_error.h"
 #include "core/platform.h"
 #include "core/profiler.h"
@@ -86,6 +87,8 @@ static PS4_ABI int32_t vo_open(int32_t user_id, int32_t bus_type, int32_t index,
             p->height = g_vo->default_height;
             p->current_buffer = -1;
             plat_mutex_unlock(&g_vo->lock);
+            LOG_DEBUG_MSG(LOG_CAT_GCN, "sceVideoOutOpen(user=%d bus=%d) -> handle=%u",
+                          user_id, bus_type, i + 1u);
             return (int32_t)(i + 1);
         }
     }
@@ -107,6 +110,13 @@ static PS4_ABI void vo_set_buf_attr(OrbisVideoOutBufferAttribute *attr,
     attr->pitch_in_pixel = pitch;
 }
 
+static int32_t alloc_attr_set_id(VideoOutPort *p) {
+    for (int32_t s = 0; s < (int32_t)VIDEO_OUT_MAX_BUFFERS; ++s) {
+        if (!p->attr_sets_used[s]) return s;
+    }
+    return -1;
+}
+
 static PS4_ABI int32_t vo_register_buffers(int32_t handle, int32_t start_idx,
                                            void *const *addrs, int32_t num,
                                            const OrbisVideoOutBufferAttribute *attr) {
@@ -119,22 +129,37 @@ static PS4_ABI int32_t vo_register_buffers(int32_t handle, int32_t start_idx,
     if (!p) { plat_mutex_unlock(&g_vo->lock); return ORBIS_VIDEO_OUT_ERROR_INVALID_HANDLE; }
     for (int32_t i = 0; i < num; ++i) {
         if (p->buffers[start_idx + i].registered) {
+            int32_t old_set = p->buffers[start_idx + i].attr_set_id;
             plat_mutex_unlock(&g_vo->lock);
+            LOG_WARN_MSG(LOG_CAT_GCN,
+                         "sceVideoOutRegisterBuffers collision: handle=%d start=%d num=%d "
+                         "slot=%d already registered (set=%d)",
+                         handle, start_idx, num, start_idx + i, old_set);
             return ORBIS_VIDEO_OUT_ERROR_SLOT_OCCUPIED;
         }
     }
+    int32_t set_id = alloc_attr_set_id(p);
+    if (set_id < 0) {
+        plat_mutex_unlock(&g_vo->lock);
+        return ORBIS_VIDEO_OUT_ERROR_NO_EMPTY_SLOT;
+    }
+    p->attr_sets_used[set_id] = true;
     for (int32_t i = 0; i < num; ++i) {
         VideoOutBufferSlot *s = &p->buffers[start_idx + i];
         s->left_addr = addrs[i];
         s->right_addr = NULL;
         s->attr = *attr;
+        s->attr_set_id = set_id;
         s->stereo = false;
         s->registered = true;
     }
     p->width = attr->width;
     p->height = attr->height;
     plat_mutex_unlock(&g_vo->lock);
-    return start_idx;
+    LOG_DEBUG_MSG(LOG_CAT_GCN,
+                  "sceVideoOutRegisterBuffers(handle=%d start=%d num=%d %ux%u fmt=%d) -> set=%d",
+                  handle, start_idx, num, attr->width, attr->height, attr->pixel_format, set_id);
+    return set_id;
 }
 
 static PS4_ABI int32_t vo_register_stereo_buffers(int32_t handle, int32_t start_idx,
@@ -152,22 +177,37 @@ static PS4_ABI int32_t vo_register_stereo_buffers(int32_t handle, int32_t start_
     if (!p) { plat_mutex_unlock(&g_vo->lock); return ORBIS_VIDEO_OUT_ERROR_INVALID_HANDLE; }
     for (int32_t i = 0; i < num; ++i) {
         if (p->buffers[start_idx + i].registered) {
+            int32_t old_set = p->buffers[start_idx + i].attr_set_id;
             plat_mutex_unlock(&g_vo->lock);
+            LOG_WARN_MSG(LOG_CAT_GCN,
+                         "sceVideoOutRegisterStereoBuffers collision: handle=%d start=%d num=%d "
+                         "slot=%d already registered (set=%d)",
+                         handle, start_idx, num, start_idx + i, old_set);
             return ORBIS_VIDEO_OUT_ERROR_SLOT_OCCUPIED;
         }
     }
+    int32_t set_id = alloc_attr_set_id(p);
+    if (set_id < 0) {
+        plat_mutex_unlock(&g_vo->lock);
+        return ORBIS_VIDEO_OUT_ERROR_NO_EMPTY_SLOT;
+    }
+    p->attr_sets_used[set_id] = true;
     for (int32_t i = 0; i < num; ++i) {
         VideoOutBufferSlot *s = &p->buffers[start_idx + i];
         s->left_addr = pairs[i].left;
         s->right_addr = pairs[i].right;
         s->attr = *attr;
+        s->attr_set_id = set_id;
         s->stereo = true;
         s->registered = true;
     }
     p->width = attr->width;
     p->height = attr->height;
     plat_mutex_unlock(&g_vo->lock);
-    return start_idx;
+    LOG_DEBUG_MSG(LOG_CAT_GCN,
+                  "sceVideoOutRegisterStereoBuffers(handle=%d start=%d num=%d %ux%u) -> set=%d",
+                  handle, start_idx, num, attr->width, attr->height, set_id);
+    return set_id;
 }
 
 static PS4_ABI int32_t vo_unregister_buffers(int32_t handle, int32_t attr_idx) {
@@ -177,14 +217,26 @@ static PS4_ABI int32_t vo_unregister_buffers(int32_t handle, int32_t attr_idx) {
     plat_mutex_lock(&g_vo->lock);
     VideoOutPort *p = get_port(handle);
     if (!p) { plat_mutex_unlock(&g_vo->lock); return ORBIS_VIDEO_OUT_ERROR_INVALID_HANDLE; }
-    memset(&p->buffers[attr_idx], 0, sizeof(p->buffers[attr_idx]));
+    int32_t cleared = 0;
+    for (int32_t i = 0; i < (int32_t)VIDEO_OUT_MAX_BUFFERS; ++i) {
+        if (p->buffers[i].registered && p->buffers[i].attr_set_id == attr_idx) {
+            memset(&p->buffers[i], 0, sizeof(p->buffers[i]));
+            cleared++;
+        }
+    }
+    p->attr_sets_used[attr_idx] = false;
     plat_mutex_unlock(&g_vo->lock);
+    LOG_DEBUG_MSG(LOG_CAT_GCN,
+                  "sceVideoOutUnregisterBuffers(handle=%d set=%d) cleared=%d",
+                  handle, attr_idx, cleared);
     return ORBIS_OK;
 }
 
 static PS4_ABI int32_t vo_submit_flip(int32_t handle, int32_t buffer_idx,
                                       int32_t flip_mode, int64_t flip_arg) {
     (void)flip_mode;
+    LOG_DEBUG_MSG(LOG_CAT_GCN, "sceVideoOutSubmitFlip(handle=%d buf=%d arg=%lld)",
+                  handle, buffer_idx, (long long)flip_arg);
     return hle_video_out_do_flip(handle, buffer_idx, flip_arg);
 }
 
@@ -239,6 +291,7 @@ static PS4_ABI int32_t vo_add_flip_event(HleEqueue *eq, int32_t handle, void *ud
     p->flip_event_id = eid;
     p->flip_event_udata = udata;
     plat_mutex_unlock(&g_vo->lock);
+    LOG_DEBUG_MSG(LOG_CAT_GCN, "sceVideoOutAddFlipEvent(handle=%d eq=%p)", handle, (void *)eq);
     return hle_equeue_add_user_event(eq, eid, udata);
 }
 

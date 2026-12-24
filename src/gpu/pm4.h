@@ -16,17 +16,21 @@ extern "C" {
 
 /* Key PM4 Type-3 opcodes */
 #define PM4_IT_NOP                  0x10u
-#define PM4_IT_INDIRECT_BUFFER      0x3Fu
-#define PM4_IT_WAIT_REG_MEM         0x3Cu
-#define PM4_IT_WRITE_DATA           0x37u
-#define PM4_IT_DRAW_INDEX_AUTO      0x2Du
-#define PM4_IT_DRAW_INDEX_2         0x27u
-#define PM4_IT_DRAW_INDEX_INDIRECT  0x25u
 #define PM4_IT_DISPATCH_DIRECT      0x15u
 #define PM4_IT_DISPATCH_INDIRECT    0x16u
+#define PM4_IT_DRAW_INDEX_INDIRECT  0x25u
+#define PM4_IT_DRAW_INDEX_2         0x27u
+#define PM4_IT_INDEX_TYPE           0x2Au
+#define PM4_IT_DRAW_INDEX_AUTO      0x2Du
+#define PM4_IT_NUM_INSTANCES        0x2Fu
+#define PM4_IT_WRITE_DATA           0x37u
+#define PM4_IT_WAIT_REG_MEM         0x3Cu
+#define PM4_IT_INDIRECT_BUFFER      0x3Fu
 #define PM4_IT_EVENT_WRITE          0x46u
 #define PM4_IT_EVENT_WRITE_EOP      0x47u
+#define PM4_IT_EVENT_WRITE_EOS      0x48u
 #define PM4_IT_DMA_DATA             0x50u
+#define PM4_IT_ACQUIRE_MEM          0x58u
 #define PM4_IT_SET_CONTEXT_REG      0x69u
 #define PM4_IT_SET_SH_REG           0x76u
 #define PM4_IT_SET_UCONFIG_REG      0x79u
@@ -54,6 +58,8 @@ typedef struct Pm4Stats {
     uint64_t draw_calls;
     uint64_t compute_dispatches;
     uint64_t eop_events;
+    uint64_t eos_events;
+    uint64_t acquire_mem_ops;
     uint64_t dma_transfers;
     uint64_t write_data_ops;
     uint64_t lod_stats_queries;
@@ -73,6 +79,8 @@ typedef struct Pm4Processor {
     uint32_t last_dispatch_z;
     uint32_t last_draw_verts;
     uint32_t last_draw_instances;
+    uint32_t index_type;
+    bool execute_memory_ops;
 } Pm4Processor;
 
 typedef enum Pm4Result {

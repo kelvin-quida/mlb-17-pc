@@ -67,6 +67,7 @@ typedef struct VideoOutBufferSlot {
     const void *left_addr;
     const void *right_addr;
     OrbisVideoOutBufferAttribute attr;
+    int32_t attr_set_id;
     bool stereo;
     bool registered;
 } VideoOutBufferSlot;
@@ -85,6 +86,7 @@ typedef struct VideoOutPort {
     HleEqueue *flip_equeue;
     uintptr_t flip_event_id;
     void *flip_event_udata;
+    bool attr_sets_used[VIDEO_OUT_MAX_BUFFERS];
     VideoOutBufferSlot buffers[VIDEO_OUT_MAX_BUFFERS];
 } VideoOutPort;
 
