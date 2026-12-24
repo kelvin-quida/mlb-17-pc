@@ -210,7 +210,7 @@ bool gcn_recompile_cs_sirit(const GcnRecompileInput *input, GcnRecompileOutput *
     mod.OpReturn();
     mod.OpFunctionEnd();
 
-    mod.AddEntryPoint(spv::ExecutionModel::GLCompute, fn_main, "main", v_gid, v_buf);
+    mod.AddEntryPoint(spv::ExecutionModel::GLCompute, fn_main, "main", v_gid);
     mod.AddExecutionMode(fn_main, spv::ExecutionMode::LocalSize, lx, ly, lz);
 
     std::vector<uint32_t> spv = mod.Assemble();

@@ -123,13 +123,19 @@ tests/
 
 | Component | Role | License | Status |
 |---|---|---|---|
-| Vulkan SDK 1.4 (`vulkan-1`, `vma`, `glslang`, `spirv-val`) | Graphics/compute backend & SPIR-V validation | Apache-2.0 / MIT | Integrated / Available |
-| SDL3 | Windowing, surface creation, input, audio | zlib | Integrated / Available |
-| `sirit` + `shadPS4` GCN recompiler | Production GCN→SPIR-V translation | BSD-3 / GPL-2.0+ | Planned (Phase 2) |
-| `Zydis` | x86-64 disassembly for SSE4a instruction patching | MIT | Planned (Phase 2) |
-| `LibAtrac9` | ATRAC9 audio decoding | MIT | Planned (Phase 2) |
-| `stb_image` | `libScePngDec` / `libSceJpegDec` | Public Domain / MIT | Planned (Phase 2) |
-| `miniz` / `xxHash` | Compression & fast shader/resource hashing | MIT / BSD-2 | Planned (Phase 2) |
+| Vulkan SDK 1.4 (`vulkan-1`, `vma`, `glslang`, `spirv-val`) | Graphics/compute backend & SPIR-V validation | Apache-2.0 / MIT | Integrated |
+| SDL3 | Windowing, surface creation, input, audio | zlib | Integrated |
+| `sirit` (`third_party/sirit`, `ea1c8221`) | Structured SPIR-V 1.3 emitter for GCN→SPIR-V | BSD-3-Clause | **Integrated (Phase 2.1)** |
+| `VulkanMemoryAllocator` (via Vulkan SDK) | Buffer/image VRAM allocation & budget tracking | MIT | **Integrated (Phase 2.1)** |
+| `Zydis` (`third_party/zydis`, `v4.1.1`) | x86-64 disassembly for SSE4a detection/patching | MIT | **Integrated (Phase 2.1)** |
+| `LibAtrac9` | ATRAC9 audio decoding | MIT | Planned (Phase 2.3) |
+| `stb_image` | `libScePngDec` / `libSceJpegDec` | Public Domain / MIT | Planned (Phase 2.3) |
+| `miniz` / `xxHash` | Compression & fast shader/resource hashing | MIT / BSD-2 | Planned (Phase 2.3) |
+
+### Verified Host CPU & MLB 17 Zydis Instruction Scan **[VERIFIED — Phase 2.1]**
+- Host CPU: `AuthenticAMD` (`sse4a=1`, `avx2=1`, `bmi1=1`, `movbe=1`, `popcnt=1`, `lzcnt=1`).
+- `eboot.bin` `PT_LOAD[0]` (first 2 MiB scanned via Zydis `v4.1.1`): `536,276` decoded instructions, `5` invalid bytes, `extrq=0/0`, `insertq=0/0`, `bextr=1,048`, `movbe=63`.
+- Raw byte scan of entire `PT_LOAD[0]` (25.99 MiB) also found `0` candidates for `66 0F 78/79` and `F2 0F 78/79` (`EXTRQ`/`INSERTQ`). Older Intel CPUs lacking BMI1/MOVBE would need `BEXTR`/`MOVBE` handling.
 
 ---
 

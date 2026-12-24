@@ -182,6 +182,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/vk_context.c")
         src/gpu/vk_context.c
         src/gpu/vma_allocator.cpp
         src/gpu/gcn_recompiler.cpp
+        src/gpu/video_core.cpp
     )
     target_include_directories(mlb17_gpu PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_link_libraries(mlb17_gpu PUBLIC mlb17_core mlb17_pm4 Vulkan::Vulkan SDL3::SDL3)
@@ -255,6 +256,16 @@ if(MLB17_BUILD_TESTS)
         add_executable(test_cpu_patch_zydis tests/test_cpu_patch_zydis.c)
         target_link_libraries(test_cpu_patch_zydis PRIVATE mlb17_cpu mlb17_loader mlb17_core)
         add_test(NAME cpu_patch_zydis COMMAND test_cpu_patch_zydis)
+    endif()
+
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_video_core_sirit_vma.cpp" AND TARGET sirit)
+        add_executable(test_video_core_sirit_vma tests/test_video_core_sirit_vma.cpp)
+        target_link_libraries(test_video_core_sirit_vma PRIVATE mlb17_gpu mlb17_core Vulkan::Vulkan SDL3::SDL3)
+        if(MLB17_SPIRV_VAL)
+            target_compile_definitions(test_video_core_sirit_vma PRIVATE MLB17_SPIRV_VAL_PATH="${MLB17_SPIRV_VAL}")
+        endif()
+        mlb17_copy_runtime_dlls(test_video_core_sirit_vma)
+        add_test(NAME video_core_sirit_vma COMMAND test_video_core_sirit_vma)
     endif()
 
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_pm4_gpu.c")
