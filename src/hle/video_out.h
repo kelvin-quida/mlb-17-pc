@@ -90,17 +90,26 @@ typedef struct VideoOutPort {
     VideoOutBufferSlot buffers[VIDEO_OUT_MAX_BUFFERS];
 } VideoOutPort;
 
+typedef void (*VideoOutFlipCallback)(void *udata,
+                                     int32_t handle,
+                                     int32_t buffer_idx,
+                                     const VideoOutBufferSlot *slot,
+                                     int64_t flip_arg);
+
 typedef struct VideoOutState {
     PlatMutex lock;
     VideoOutPort ports[VIDEO_OUT_MAX_PORTS];
     uint32_t default_width;
     uint32_t default_height;
+    VideoOutFlipCallback flip_cb;
+    void *flip_cb_udata;
     bool initialized;
 } VideoOutState;
 
 int32_t hle_video_out_init(VideoOutState *state, uint32_t default_w, uint32_t default_h);
 void hle_video_out_destroy(VideoOutState *state);
 void hle_video_out_attach(VideoOutState *state);
+void hle_video_out_set_flip_callback(VideoOutState *state, VideoOutFlipCallback fn, void *udata);
 
 /* Internal helper invoked by libSceGnmDriver SubmitAndFlip */
 int32_t hle_video_out_do_flip(int32_t handle, int32_t buffer_idx, int64_t flip_arg);

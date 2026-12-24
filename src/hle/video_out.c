@@ -12,6 +12,14 @@ void hle_video_out_attach(VideoOutState *state) {
     g_vo = state;
 }
 
+void hle_video_out_set_flip_callback(VideoOutState *state, VideoOutFlipCallback fn, void *udata) {
+    if (!state || !state->initialized) return;
+    plat_mutex_lock(&state->lock);
+    state->flip_cb = fn;
+    state->flip_cb_udata = udata;
+    plat_mutex_unlock(&state->lock);
+}
+
 int32_t hle_video_out_init(VideoOutState *state, uint32_t default_w, uint32_t default_h) {
     if (!state) return ORBIS_VIDEO_OUT_ERROR_INVALID_VALUE;
     memset(state, 0, sizeof(*state));
@@ -63,8 +71,14 @@ int32_t hle_video_out_do_flip(int32_t handle, int32_t buffer_idx, int64_t flip_a
     HleEqueue *eq = p->flip_equeue;
     uintptr_t eid = p->flip_event_id;
     void *udata = p->flip_event_udata;
+    VideoOutBufferSlot slot_copy = p->buffers[buffer_idx];
+    VideoOutFlipCallback cb = g_vo->flip_cb;
+    void *cb_udata = g_vo->flip_cb_udata;
     plat_mutex_unlock(&g_vo->lock);
 
+    if (cb) {
+        cb(cb_udata, handle, buffer_idx, &slot_copy, flip_arg);
+    }
     if (eq) {
         (void)hle_equeue_trigger_user_event(eq, eid, udata);
     }

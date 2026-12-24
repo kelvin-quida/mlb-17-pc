@@ -220,7 +220,8 @@ endif()
 # Instrumented boot bring-up runner (Phase 3.2+)
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/mlb17_run.c" AND TARGET mlb17_runtime)
     add_executable(mlb17-run tools/mlb17_run.c)
-    target_link_libraries(mlb17-run PRIVATE mlb17_runtime mlb17_hle mlb17_cpu mlb17_loader mlb17_core)
+    target_link_libraries(mlb17-run PRIVATE mlb17_runtime mlb17_gpu mlb17_hle mlb17_cpu mlb17_loader mlb17_core)
+    mlb17_copy_runtime_dlls(mlb17-run)
 endif()
 
 # Automated tests

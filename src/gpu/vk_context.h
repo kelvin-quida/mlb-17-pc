@@ -36,9 +36,23 @@ typedef struct VkContext {
     VkCommandPool cmd_pool;
     VkQueryPool query_pool;
     VkPipelineCache pipeline_cache;
+    VkSurfaceKHR surface;
+    VkSwapchainKHR swapchain;
+    VkFormat swapchain_format;
+    VkExtent2D swapchain_extent;
+    VkImage *swapchain_images;
+    uint32_t swapchain_image_count;
+    VkSemaphore img_avail_sem;
+    VkSemaphore render_done_sem;
+    VkFence present_fence;
+    VkBuffer staging_buf;
+    VkDeviceMemory staging_mem;
+    VkDeviceSize staging_size;
+    void *staging_mapped;
     VkCaps caps;
     void *sdl_window;
     bool sdl_initialized;
+    bool quit_requested;
     bool headless;
     bool initialized;
 } VkContext;
@@ -46,6 +60,12 @@ typedef struct VkContext {
 bool vk_ctx_init(VkContext *ctx, bool headless, const char *window_title, int width, int height);
 void vk_ctx_destroy(VkContext *ctx);
 void vk_ctx_check_result(VkResult res, const char *op);
+bool vk_ctx_poll_events(VkContext *ctx);
+bool vk_ctx_present_rgba8(VkContext *ctx,
+                          const void *pixels,
+                          uint32_t width,
+                          uint32_t height,
+                          uint32_t pitch_pixels);
 
 /* Executes a SPIR-V compute shader over a uint32 storage buffer (set=0, binding=0).
  * Measures GPU execution time via timestamp queries and tracks pipeline cache hit/miss. */

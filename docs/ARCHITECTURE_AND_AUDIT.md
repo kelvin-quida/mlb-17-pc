@@ -175,6 +175,29 @@ Verified live `--stage eboot --log debug` probe results on `D:\mlb17\CUSA06387`:
   - `T10528`: `sceVideoOutSubmitFlip(handle=1 buf=0 arg=0)`, `(buf=1 arg=1)`, `(buf=2 arg=2)`
 - **[HYPOTHESIS]** After `buf=2 arg=2`, the process stays alive past 10 s without faulting — likely waiting on the next real boot dependency (e.g., flip/VSync pacing, `libSceFios2` async I/O, or first real shader/Vulkan present). Next step (Phase 4): connect live Vulkan+SDL3 window presentation and trace `T22024`/`T10528` wait points.
 
+### Phase 4.1 — Live Watchdog Thread Sampler, PM4 Stream Capture & SDL3+Vulkan Swapchain **[VERIFIED]**
+
+Implemented in `src/gpu/pm4.{h,c}`, `src/gpu/vk_context.{h,c}`, `src/hle/{video_out,libkernel_ext}.{h,c}`, `src/runtime/runtime.{h,c}`, `tools/mlb17_run.c`, `CMakeLists.txt`, and `tests/test_runtime_boot.c`:
+- **Live watchdog thread sampler (`--timeout-ms`)**: tracks all guest threads via TCB lifecycle hooks, snapshots handles lock-free before `SuspendThread`/`GetThreadContext`, formats disassembly via Zydis into a stack buffer before `ResumeThread` (preventing CRT/stdio lock deadlocks).
+- **PM4 binary capture (`--dump-pm4`)**: records top-level `MPM4` packets emitted by `sceGnmSubmitCommandBuffers`.
+- **Decoupled SDL3 + Vulkan swapchain presentation (`--window`)**: `hle_video_out_set_flip_callback` keeps `mlb17_hle` free of Vulkan/SDL3; `vk_ctx_present_rgba8` uploads or clears swapchain images (`VK_PRESENT_MODE_FIFO_KHR`) and pumps SDL3 quit/Escape events.
+
+Verified 4-second live diagnostic run on `D:\mlb17\CUSA06387` (`--stage eboot --timeout-ms 4000 --dump-pm4 ... --log debug`):
+- **11 concurrent guest threads active**:
+  - Main thread (`T10264`), 7 `libSceFios2` workers (`SceFiosCallback`, `SceFiosIO`), `Display Engine`, `flipDisplay`, and `kickCompletion`.
+- **Real VFS file opens & stats succeeded through `libSceFios2.prx`**:
+  - `/app0/BOOT/CONFIG_MAIN.TXT` (`size=1718`)
+  - `/app0/PS4/LOADINGSCREENBACKGROUNDS/LOADINGBALL.TX4` (`size=19598032`)
+- **Captured `probe_pm4.bin` (3 submits, 8,124 bytes, 477 packets, 0 unknown opcodes)**:
+  - `IT_SET_CONTEXT_REG (0x69)`: 288 | `IT_NOP (0x10)`: 57 | `TYPE0`: 42 | `IT_SET_SH_REG (0x76)`: 21
+  - `IT_EVENT_WRITE (0x46)`: 15 | `IT_DMA_DATA (0x50)`: 15 | `IT_WAIT_REG_MEM (0x3C)`: 12
+  - `IT_EVENT_WRITE_EOS (0x48)`: 6 (`cmd=2`, 40-bit VA `0x11_2b52_9a68`) | `IT_EVENT_WRITE_EOP (0x47)`: 6 (`data_sel=1/2` to `0x10_1ec0_0040`) | `IT_ACQUIRE_MEM (0x58)`: 6
+  - `IT_SET_UCONFIG_REG (0x79)`: 3 | `IT_INDEX_TYPE (0x2A)`: 3 | `IT_NUM_INSTANCES (0x2F)`: 3
+  - `draws=0`, `dispatches=0`, `VideoOut flips=3 (cur_buf=2, last_arg=2)`.
+- **Exact stall site captured by watchdog**:
+  - All 10 worker threads parked cleanly in OS wait (`ret` in `ntdll`), while `T10264` was executing **`libSceFios2+0x28f12` (`inc rax`)** — part of a string/path canonicalization loop (`mov bl, [rax]; inc rax; test bl, bl; jne 0x28fc0`, `RAX=0x112b27a50d`, `RDI=0x112b1883cd`, `RSI=0x41`).
+  - **[HYPOTHESIS]** `T10264` either stalled in a `libSceFios2` path loop (possibly triggered by `k_stat` missing `st_mode` / `st_nlink` / `st_mtime` or `0x400`-byte buffer handling) or spun waiting on a condition; must be verified by disassembling `libSceFios2+0x28fc0..0x29040` and logging `k_read`/`k_pread` in Phase 4.2.
+
 ---
 
 ## 5. Proposed Modular Architecture

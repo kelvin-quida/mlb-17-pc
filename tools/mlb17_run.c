@@ -1,7 +1,9 @@
 #include "core/log.h"
+#include "gpu/vk_context.h"
 #include "runtime/runtime.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static bool parse_stage(const char *s, RuntimeBootStage *out) {
@@ -20,11 +22,32 @@ static bool parse_log_level(const char *s, LogLevel *out) {
     return false;
 }
 
+static void on_video_out_flip(void *udata,
+                              int32_t handle,
+                              int32_t buffer_idx,
+                              const VideoOutBufferSlot *slot,
+                              int64_t flip_arg) {
+    (void)handle; (void)buffer_idx; (void)flip_arg;
+    VkContext *vk = (VkContext *)udata;
+    if (!vk || !vk->initialized || vk->headless) return;
+    if (!vk_ctx_poll_events(vk)) {
+        _Exit(0);
+    }
+    if (slot) {
+        (void)vk_ctx_present_rgba8(vk, slot->left_addr,
+                                   slot->attr.width, slot->attr.height,
+                                   slot->attr.pitch_in_pixel);
+    } else {
+        (void)vk_ctx_present_rgba8(vk, NULL, 0, 0, 0);
+    }
+}
+
 int main(int argc, char **argv) {
     if (argc < 2) {
         fprintf(stderr,
                 "Usage: %s <ps4_game_dir> [--user-dir <dir>] "
-                "[--stage link|libc|prx|eboot] [--log debug|info|warn|error] [--no-fs-patch]\n",
+                "[--stage link|libc|prx|eboot] [--log debug|info|warn|error] "
+                "[--timeout-ms <ms>] [--dump-pm4 <path>] [--window] [--no-fs-patch]\n",
                 argc > 0 ? argv[0] : "mlb17-run");
         return 2;
     }
@@ -34,6 +57,7 @@ int main(int argc, char **argv) {
     cfg.game_dir = argv[1];
     cfg.user_data_dir = "mlb17_userdata";
     LogLevel log_level = LOG_INFO;
+    bool use_window = false;
 
     for (int i = 2; i < argc; ++i) {
         if (strcmp(argv[i], "--user-dir") == 0 && i + 1 < argc) {
@@ -48,6 +72,12 @@ int main(int argc, char **argv) {
                 fprintf(stderr, "Invalid --log value: %s\n", argv[i]);
                 return 2;
             }
+        } else if (strcmp(argv[i], "--timeout-ms") == 0 && i + 1 < argc) {
+            cfg.timeout_ms = (uint32_t)strtoul(argv[++i], NULL, 10);
+        } else if (strcmp(argv[i], "--dump-pm4") == 0 && i + 1 < argc) {
+            cfg.pm4_dump_path = argv[++i];
+        } else if (strcmp(argv[i], "--window") == 0) {
+            use_window = true;
         } else if (strcmp(argv[i], "--no-fs-patch") == 0) {
             cfg.patch_fs_to_gs = false;
         } else {
@@ -58,10 +88,25 @@ int main(int argc, char **argv) {
 
     log_init(log_level, false);
 
+    VkContext vk;
+    memset(&vk, 0, sizeof(vk));
+    if (use_window) {
+        if (!vk_ctx_init(&vk, false, "MLB The Show 17 (compat)", 1280, 720)) {
+            fprintf(stderr, "vk_ctx_init (windowed) failed\n");
+            return 1;
+        }
+    }
+
     RuntimeContext rt;
     if (!runtime_init(&rt, &cfg)) {
         fprintf(stderr, "runtime_init failed\n");
+        if (use_window) vk_ctx_destroy(&vk);
         return 1;
+    }
+
+    if (use_window) {
+        hle_video_out_set_flip_callback(&rt.video_out, on_video_out_flip, &vk);
+        (void)vk_ctx_present_rgba8(&vk, NULL, 0, 0, 0);
     }
 
     printf("=== MLB17 RUNTIME RUNNER ===\n");
@@ -84,6 +129,7 @@ int main(int argc, char **argv) {
     if (!runtime_prepare_modules(&rt)) {
         fprintf(stderr, "runtime_prepare_modules failed\n");
         runtime_destroy(&rt);
+        if (use_window) vk_ctx_destroy(&vk);
         return 1;
     }
 
@@ -128,5 +174,6 @@ int main(int argc, char **argv) {
            (unsigned long long)rt.video_out.ports[0].flip_count);
 
     runtime_destroy(&rt);
+    if (use_window) vk_ctx_destroy(&vk);
     return (rc == 0) ? 0 : 1;
 }
