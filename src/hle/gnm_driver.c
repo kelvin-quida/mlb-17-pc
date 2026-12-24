@@ -28,6 +28,11 @@ static uint32_t emit_type3(uint32_t *cmdbuf, uint32_t num_dw, uint32_t opcode,
     for (uint32_t i = 0; i < body_dw; ++i) {
         cmdbuf[1u + i] = body ? body[i] : 0u;
     }
+    if (num_dw <= 4096u) {
+        for (uint32_t i = total; i < num_dw; ++i) {
+            cmdbuf[i] = pm4_make_type2_nop();
+        }
+    }
     return total;
 }
 

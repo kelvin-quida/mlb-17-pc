@@ -185,6 +185,22 @@ int main(void) {
     TEST_CHECK(enwl(wl_id) == ORBIS_OK);
     TEST_CHECK(dswl(stream) == ORBIS_OK);
 
+    /* Regression test: tail dwords unused by sceGnm* emitters must be padded with
+     * PM4_TYPE_2 NOPs so advancing DCB pointer by num_dw never exposes stale garbage. */
+    typedef uint32_t (PS4_ABI *PopMarkerFn)(uint32_t *, uint32_t);
+    PopMarkerFn pop_marker = (PopMarkerFn)must_resolve(&reg, "libSceGnmDriver", "7qZVNgEu+SY");
+    uint32_t pad_dcb[28];
+    for (size_t i = 0; i < 28u; ++i) pad_dcb[i] = 0xDEADBEEFu;
+    TEST_CHECK(pop_marker(pad_dcb, 18u) == 2u);
+    TEST_CHECK(draw_auto(pad_dcb + 18u, 10u, 3u, 1u) == 3u);
+    for (size_t i = 0; i < 28u; ++i) {
+        TEST_CHECK(pad_dcb[i] != 0xDEADBEEFu);
+    }
+    Pm4Processor pad_pm4;
+    pm4_init(&pad_pm4);
+    TEST_CHECK(pm4_process_stream(&pad_pm4, pad_dcb, 28u) == PM4_OK);
+    TEST_CHECK(pad_pm4.stats.draw_calls == 1u && pad_pm4.last_draw_verts == 3u);
+
     hle_equeue_delete(&eq);
     hle_video_out_destroy(&vo);
     nid_registry_destroy(&reg);
