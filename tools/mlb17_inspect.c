@@ -1,9 +1,16 @@
 #include "core/log.h"
+#include "hle/ajm.h"
+#include "hle/audio.h"
+#include "hle/dialogs_aux.h"
 #include "hle/gnm_driver.h"
 #include "hle/hle_registry.h"
+#include "hle/imagedec.h"
 #include "hle/json2.h"
 #include "hle/libc_internal.h"
 #include "hle/libkernel_ext.h"
+#include "hle/net_offline.h"
+#include "hle/pad_input.h"
+#include "hle/sys_services.h"
 #include "hle/video_out.h"
 #include "loader/module_manager.h"
 #include "loader/nid.h"
@@ -61,13 +68,20 @@ int main(int argc, char **argv) {
     printf("USB Dirs   : %s\n", sfo.usb_dir_list[0] ? sfo.usb_dir_list : "-");
 
     NidRegistry reg;
-    if (!nid_registry_init(&reg, 1024)) return 1;
+    if (!nid_registry_init(&reg, 2048)) return 1;
     size_t hle_syms = 0;
     hle_syms += hle_register_kernel_ext_symbols(&reg);
     hle_syms += hle_register_libc_internal_symbols(&reg);
     hle_syms += hle_register_json2_symbols(&reg);
     hle_syms += hle_register_video_out_symbols(&reg);
     hle_syms += hle_register_gnm_driver_symbols(&reg);
+    hle_syms += hle_register_sys_services_symbols(&reg);
+    hle_syms += hle_register_pad_input_symbols(&reg);
+    hle_syms += hle_register_imagedec_symbols(&reg);
+    hle_syms += hle_register_audio_symbols(&reg);
+    hle_syms += hle_register_ajm_symbols(&reg);
+    hle_syms += hle_register_net_offline_symbols(&reg);
+    hle_syms += hle_register_dialogs_aux_symbols(&reg);
 
     ModuleManager mgr;
     modmgr_init(&mgr, &reg);
