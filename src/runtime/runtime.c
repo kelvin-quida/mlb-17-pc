@@ -541,6 +541,7 @@ bool runtime_init(RuntimeContext *ctx, const RuntimeConfig *cfg) {
         return false;
     }
     pm4_init(&ctx->pm4);
+    ctx->pm4.execute_memory_ops = true;
     hle_gnm_init(&ctx->gnm, &ctx->pm4);
 
     if (!nid_registry_init(&ctx->registry, 2048)) {

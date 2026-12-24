@@ -193,6 +193,8 @@ static void test_optional_live_mlb17_prepare(void) {
 
     const LoadedModule *eboot = modmgr_find(&rt.modmgr, "eboot");
     TEST_CHECK(eboot != NULL);
+    TEST_CHECK(((uint64_t)(uintptr_t)rt.vmem.arena_base + rt.vmem.arena_size) <= 0x0000010000000000ULL);
+    TEST_CHECK((eboot->base_addr + eboot->mapped_size) <= 0x0000010000000000ULL);
 
     /* Confirm RX on PH[0] and RO on PT_SCE_RELRO */
     PlatVmRegionInfo vi;
@@ -237,6 +239,7 @@ static void test_runtime_demand_paging(void) {
     TEST_CHECK(runtime_init(&rt, &cfg));
     TEST_CHECK(rt.vmem.demand_paging);
     TEST_CHECK(rt.modmgr.demand_page_bss);
+    TEST_CHECK(((uint64_t)(uintptr_t)rt.vmem.arena_base + rt.vmem.arena_size) <= 0x0000010000000000ULL);
 
     /* Map 1 GiB direct memory with prot=0x32 (write implies read); 0 commit upfront. */
     const uint64_t one_gib = 1024ULL * 1024ULL * 1024ULL;

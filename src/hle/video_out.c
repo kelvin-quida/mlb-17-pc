@@ -226,6 +226,7 @@ static PS4_ABI int32_t vo_unregister_buffers(int32_t handle, int32_t attr_idx) {
     }
     p->attr_sets_used[attr_idx] = false;
     plat_mutex_unlock(&g_vo->lock);
+    (void)cleared;
     LOG_DEBUG_MSG(LOG_CAT_GCN,
                   "sceVideoOutUnregisterBuffers(handle=%d set=%d) cleared=%d",
                   handle, attr_idx, cleared);

@@ -39,7 +39,19 @@ int32_t hle_vmem_init(VmemManager *vm, size_t arena_size, uint64_t direct_total)
     direct_total = plat_align_up(direct_total, MLB17_PS4_PAGE_SIZE);
 
     if (!plat_mutex_init(&vm->lock)) return ORBIS_KERNEL_ERROR_ENOMEM;
-    vm->arena_base = (uint8_t *)plat_vm_reserve(NULL, arena_size);
+
+    /* PS4 / AMD Liverpool GPU virtual addresses (EOP/EOS fences, V#/T#, shader bases)
+     * are strictly 40-bit (< 1 TiB). Probe fixed hints below 0x100_0000_0000 first. */
+    const uint64_t gpu_va_limit = 0x0000010000000000ULL;
+    for (uint64_t hint = 0x0000001000000000ULL;
+         hint + (uint64_t)arena_size <= gpu_va_limit;
+         hint += 0x0000000040000000ULL) {
+        vm->arena_base = (uint8_t *)plat_vm_reserve((void *)(uintptr_t)hint, arena_size);
+        if (vm->arena_base) break;
+    }
+    if (!vm->arena_base) {
+        vm->arena_base = (uint8_t *)plat_vm_reserve(NULL, arena_size);
+    }
     if (!vm->arena_base) {
         plat_mutex_destroy(&vm->lock);
         return ORBIS_KERNEL_ERROR_ENOMEM;

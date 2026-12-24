@@ -141,7 +141,19 @@ bool modmgr_register_image(ModuleManager *mgr,
     mod->active = true;
 
     if (map_memory && mapped_size > 0) {
-        void *base = plat_vm_reserve(NULL, (size_t)mapped_size);
+        /* Reserve module images below 1 TiB (40-bit GPU VA limit) so embedded
+         * shaders, rodata, and static buffers remain GPU-addressable on PS4/GCN. */
+        void *base = NULL;
+        const uint64_t mod_va_limit = 0x0000001000000000ULL; /* 64 GiB (below Vmem arena) */
+        for (uint64_t hint = 0x0000000200000000ULL;
+             hint + mapped_size <= mod_va_limit;
+             hint += 0x0000000010000000ULL) {
+            base = plat_vm_reserve((void *)(uintptr_t)hint, (size_t)mapped_size);
+            if (base) break;
+        }
+        if (!base) {
+            base = plat_vm_reserve(NULL, (size_t)mapped_size);
+        }
         if (!base) {
             LOG_ERROR_MSG(LOG_CAT_LOADER, "Failed to reserve %llu bytes for %s",
                           (unsigned long long)mapped_size, name);

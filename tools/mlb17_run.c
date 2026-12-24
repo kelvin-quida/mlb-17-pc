@@ -113,6 +113,19 @@ int main(int argc, char **argv) {
            (unsigned long long)atomic_load(&rt.stats.veh_vmem_faults),
            (unsigned long long)atomic_load(&rt.stats.veh_bss_faults),
            (unsigned long long)atomic_load(&rt.stats.veh_unhandled_faults));
+    printf("PM4 Stats  : pkts=%llu draws=%llu dispatches=%llu eop=%llu eos=%llu "
+           "wdata=%llu ib=%llu acquire=%llu unknown=%llu\n",
+           (unsigned long long)rt.pm4.stats.packets,
+           (unsigned long long)rt.pm4.stats.draw_calls,
+           (unsigned long long)rt.pm4.stats.compute_dispatches,
+           (unsigned long long)rt.pm4.stats.eop_events,
+           (unsigned long long)rt.pm4.stats.eos_events,
+           (unsigned long long)rt.pm4.stats.write_data_ops,
+           (unsigned long long)rt.pm4.stats.indirect_buffers,
+           (unsigned long long)rt.pm4.stats.acquire_mem_ops,
+           (unsigned long long)rt.pm4.stats.unknown_opcodes);
+    printf("VideoOut   : flips=%llu\n",
+           (unsigned long long)rt.video_out.ports[0].flip_count);
 
     runtime_destroy(&rt);
     return (rc == 0) ? 0 : 1;

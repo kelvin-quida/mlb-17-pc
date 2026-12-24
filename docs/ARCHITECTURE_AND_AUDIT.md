@@ -155,6 +155,26 @@ Verified live boot probe results on `D:\mlb17\CUSA06387`:
   - `FIOS2: built with SDK version 0x08x` (minor `%08x` formatting gap in `src/hle/libc_internal.c`)
   - `AllocateDisplayFrameBuffers: sceVideoOutRegisterBuffers() error: 0x80290010` (`ORBIS_VIDEO_OUT_ERROR_SLOT_OCCUPIED` — next concrete HLE contract to inspect in Phase 3.4).
 
+### Phase 3.4 — 40-Bit GPU VA Range, PM4 Fence/WriteData Execution, VideoOut Attr Sets & Multi-Threaded Flip Cycles **[VERIFIED]**
+
+Root causes identified and fixed in `src/gpu/pm4.{h,c}`, `src/hle/{gnm_driver,video_out}.{h,c}`, `src/hle/libc_internal.c`, `src/hle/vmem.c`, `src/loader/module_manager.c`, `src/runtime/runtime.c`, and `tools/mlb17_run.c`:
+1. **PM4 execution (`execute_memory_ops`)**: implemented `IT_EVENT_WRITE_EOP (0x47)` (32/64-bit/TSC/ns writeback + `0x40` EOP equeue wakeup), `IT_EVENT_WRITE_EOS (0x48)` (40-bit `addr_hi & 0xFF`, `cmd=2` writeback), `IT_WRITE_DATA (0x37)`, recursive `IT_INDIRECT_BUFFER (0x3F)` (depth limit 8), `IT_INDEX_TYPE (0x2A)`, `IT_NUM_INSTANCES (0x2F)`, and `IT_ACQUIRE_MEM (0x58)`.
+2. **40-bit GPU VA guarantee (`< 1 TiB`)**: AMD Liverpool / PS4 GCN GPU packets encode 40-bit addresses (`< 0x100_0000_0000`). Windows previously allocated the VMem arena at `0x21a_05a0_0000`, truncating `IT_EVENT_WRITE_EOS` writes to `0x01b_30f2_9a68`. Fixed by probing module bases in `[8 GiB, 64 GiB)` (`libc@0x200000000`, `libSceFios2@0x210000000`, `ffmpeg@0x220000000`, `eboot@0x230000000`) and the VMem arena in `[64 GiB, 960 GiB)` (`0x1000000000`).
+3. **VideoOut attribute-set lifecycle**: `sceVideoOutRegisterBuffers`/`StereoBuffers` now allocate and return `attr_set_id`, and `sceVideoOutUnregisterBuffers` clears every slot belonging to that set (resolving `0x80290010` completely).
+4. **`libSceLibcInternal` SysV `vsnprintf`/`vprintf`**: upgraded to full C99 flag/width/precision/length/float formatting (`%08x`, `%X`, `%zu`, `%.1f`, etc.).
+
+Verified live `--stage eboot --log debug` probe results on `D:\mlb17\CUSA06387`:
+- **`FIOS2: built with SDK version 0x04008131`** (exact match).
+- **`sceVideoOutRegisterBuffers` error `0x80290010` eliminated**:
+  - `RegisterBuffers(start=0 num=3 1920x1080) -> set=0`
+  - `RegisterBuffers(start=3 num=3 1280x720) -> set=1`
+  - `UnregisterBuffers(set=0) cleared=3`
+  - `RegisterBuffers(start=0 num=3 1280x720) -> set=0`
+- **3 complete multi-threaded GPU submit + VideoOut flip cycles executed with ZERO crashes, ZERO unresolved imports, and ZERO unknown PM4 opcodes**:
+  - `T22024`: `sceGnmSubmitCommandBuffers(count=1)` × 3
+  - `T10528`: `sceVideoOutSubmitFlip(handle=1 buf=0 arg=0)`, `(buf=1 arg=1)`, `(buf=2 arg=2)`
+- **[HYPOTHESIS]** After `buf=2 arg=2`, the process stays alive past 10 s without faulting — likely waiting on the next real boot dependency (e.g., flip/VSync pacing, `libSceFios2` async I/O, or first real shader/Vulkan present). Next step (Phase 4): connect live Vulkan+SDL3 window presentation and trace `T22024`/`T10528` wait points.
+
 ---
 
 ## 5. Proposed Modular Architecture

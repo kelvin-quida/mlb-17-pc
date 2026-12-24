@@ -176,8 +176,9 @@ static Pm4Result pm4_process_stream_depth(Pm4Processor *proc,
         case PM4_IT_EVENT_WRITE_EOS:
             if (body_count < 4) return PM4_ERR_TRUNCATED;
             {
+                /* AMD GCN EVENT_WRITE_EOS encodes a 40-bit GPU VA (addr_hi = bits [7:0]). */
                 uint64_t addr = (uint64_t)(body[1] & ~3u) |
-                                ((uint64_t)(body[2] & 0xFFFFu) << 32);
+                                ((uint64_t)(body[2] & 0xFFu) << 32);
                 uint32_t cmd = (body[2] >> 29) & 7u;
                 proc->stats.eos_events++;
                 if (proc->execute_memory_ops && addr >= 0x10000ULL && cmd == 2u) {
