@@ -35,6 +35,7 @@ int32_t hle_thread_create(HleThreadHandle **out_thread,
                           const char *name);
 int32_t hle_thread_join(HleThreadHandle *thread, void **out_ret);
 int32_t hle_thread_detach(HleThreadHandle *thread);
+void hle_thread_exit(void *ret);
 void hle_thread_yield(void);
 uint64_t hle_thread_self_id(void);
 int32_t hle_thread_once(HleOnce *once, void (PS4_ABI *init_fn)(void));

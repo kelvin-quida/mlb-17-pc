@@ -73,6 +73,7 @@ bool modmgr_init(ModuleManager *mgr, NidRegistry *registry);
 void modmgr_destroy(ModuleManager *mgr);
 void modmgr_set_demand_page_bss(ModuleManager *mgr, bool enabled);
 bool modmgr_handle_page_fault(const ModuleManager *mgr, uintptr_t fault_addr, bool is_write);
+bool modmgr_ensure_committed(const ModuleManager *mgr, const void *addr, uint64_t size, bool is_write);
 
 /* Maps PT_LOAD and PT_SCE_RELRO segments of a parsed image into virtual memory
  * as RW so relocations can be applied before calling modmgr_protect_module(). */

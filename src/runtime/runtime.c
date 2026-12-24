@@ -409,6 +409,19 @@ static void dump_fatal_exception(RuntimeContext *rt, EXCEPTION_POINTERS *ep) {
         fprintf(stderr, "  [RSP+0x%02x] 0x%016llx  (%s)\n",
                 i * 8, (unsigned long long)val, vsym);
     }
+    fprintf(stderr, "Backtrace (RBP chain):\n");
+    uint64_t fp_cur = (uint64_t)c->Rbp;
+    for (int f = 0; f < 12; ++f) {
+        if (fp_cur < 0x10000ULL || (fp_cur & 7u) != 0 || !is_readable_range(fp_cur, 16)) break;
+        uint64_t next_fp = *(const uint64_t *)(uintptr_t)fp_cur;
+        uint64_t ret_ip  = *(const uint64_t *)(uintptr_t)(fp_cur + 8u);
+        if (ret_ip < 0x10000ULL) break;
+        char fsym[128];
+        runtime_format_addr(rt, ret_ip, fsym, sizeof(fsym));
+        fprintf(stderr, "  [BT#%02d] %s (0x%016llx)\n", f, fsym, (unsigned long long)ret_ip);
+        if (next_fp <= fp_cur || (next_fp - fp_cur) > 0x100000ULL) break;
+        fp_cur = next_fp;
+    }
     fprintf(stderr, "=====================================================\n");
     fflush(stderr);
     atomic_store_explicit(&g_in_fault_dump, false, memory_order_release);
@@ -438,6 +451,25 @@ void runtime_dump_live_threads(RuntimeContext *ctx, FILE *fp) {
             (unsigned long long)atomic_load(&ctx->stats.veh_vmem_faults),
             (unsigned long long)atomic_load(&ctx->stats.veh_bss_faults),
             (unsigned long long)atomic_load(&ctx->stats.veh_unhandled_faults));
+    VfsStats vfs_snap;
+    memset(&vfs_snap, 0, sizeof(vfs_snap));
+    if (ctx->vfs.initialized) {
+        plat_mutex_lock(&ctx->vfs.lock);
+        vfs_snap = ctx->vfs.stats;
+        plat_mutex_unlock(&ctx->vfs.lock);
+    }
+    fprintf(fp, "VFS Stats  : opens=%llu closes=%llu reads=%llu (%llu B) preads=%llu (%llu B) "
+                "read_err=%llu pread_err=%llu stats=%llu fstats=%llu\n",
+            (unsigned long long)vfs_snap.opens,
+            (unsigned long long)vfs_snap.closes,
+            (unsigned long long)vfs_snap.reads,
+            (unsigned long long)vfs_snap.read_bytes,
+            (unsigned long long)vfs_snap.preads,
+            (unsigned long long)vfs_snap.pread_bytes,
+            (unsigned long long)vfs_snap.read_errors,
+            (unsigned long long)vfs_snap.pread_errors,
+            (unsigned long long)vfs_snap.stats,
+            (unsigned long long)vfs_snap.fstats);
 
 #ifdef _WIN32
     RuntimeThreadSlot snap[RT_MAX_TRACKED_THREADS];
@@ -458,7 +490,7 @@ void runtime_dump_live_threads(RuntimeContext *ctx, FILE *fp) {
     fprintf(fp, "Tracked threads (excluding sampler): %zu\n", count);
     for (size_t i = 0; i < count; ++i) {
         HANDLE th = (HANDLE)snap[i].os_handle;
-        char report[1024];
+        char report[2048];
         int pos = 0;
 
         if (SuspendThread(th) == (DWORD)-1) {
@@ -481,10 +513,11 @@ void runtime_dump_live_threads(RuntimeContext *ctx, FILE *fp) {
             }
             pos += snprintf(report + pos, sizeof(report) - (size_t)pos,
                             "  [T%llu] RIP=%s (0x%016llx) | %s\n"
-                            "          RAX=%016llx RDI=%016llx RSI=%016llx RSP=%016llx\n",
+                            "          RAX=%016llx RDI=%016llx RSI=%016llx RBP=%016llx RSP=%016llx\n",
                             (unsigned long long)snap[i].tid, rip_sym, (unsigned long long)rip, dis,
                             (unsigned long long)c.Rax, (unsigned long long)c.Rdi,
-                            (unsigned long long)c.Rsi, (unsigned long long)c.Rsp);
+                            (unsigned long long)c.Rsi, (unsigned long long)c.Rbp,
+                            (unsigned long long)c.Rsp);
             for (int k = 0; k < 4 && pos < (int)sizeof(report) - 96; ++k) {
                 uint64_t sp = (uint64_t)c.Rsp + (uint64_t)k * 8u;
                 if (!is_readable_range(sp, 8)) break;
@@ -494,6 +527,20 @@ void runtime_dump_live_threads(RuntimeContext *ctx, FILE *fp) {
                 pos += snprintf(report + pos, sizeof(report) - (size_t)pos,
                                 "          [RSP+0x%02x] 0x%016llx (%s)\n",
                                 k * 8, (unsigned long long)val, vsym);
+            }
+            uint64_t fp_cur = (uint64_t)c.Rbp;
+            for (int f = 0; f < 12 && pos < (int)sizeof(report) - 128; ++f) {
+                if (fp_cur < 0x10000ULL || (fp_cur & 7u) != 0 || !is_readable_range(fp_cur, 16)) break;
+                uint64_t next_fp = *(const uint64_t *)(uintptr_t)fp_cur;
+                uint64_t ret_ip  = *(const uint64_t *)(uintptr_t)(fp_cur + 8u);
+                if (ret_ip < 0x10000ULL) break;
+                char fsym[128];
+                runtime_format_addr(ctx, ret_ip, fsym, sizeof(fsym));
+                pos += snprintf(report + pos, sizeof(report) - (size_t)pos,
+                                "          [BT#%02d] %s (0x%016llx)\n",
+                                f, fsym, (unsigned long long)ret_ip);
+                if (next_fp <= fp_cur || (next_fp - fp_cur) > 0x100000ULL) break;
+                fp_cur = next_fp;
             }
         }
         ResumeThread(th);

@@ -62,6 +62,51 @@ bool modmgr_handle_page_fault(const ModuleManager *mgr, uintptr_t fault_addr, bo
     return false;
 }
 
+bool modmgr_ensure_committed(const ModuleManager *mgr, const void *addr, uint64_t size, bool is_write) {
+    (void)is_write;
+    if (!mgr || !mgr->demand_page_bss || !addr || size == 0) return true;
+    uint64_t start = (uint64_t)(uintptr_t)addr;
+    uint64_t end = start + size;
+    if (end < start) return false;
+
+    for (size_t i = 0; i < mgr->module_count; ++i) {
+        const LoadedModule *m = &mgr->modules[i];
+        if (!m->active || m->base_addr == 0) continue;
+        uint64_t mod_end = m->base_addr + m->mapped_size;
+        if (end <= m->base_addr || start >= mod_end) continue;
+
+        for (size_t s = 0; s < m->segment_count; ++s) {
+            const LoadedSegment *seg = &m->segments[s];
+            if (seg->type != PT_LOAD || (seg->elf_flags & 2u) == 0 || seg->memsz <= seg->filesz) continue;
+            uint64_t bss_start = m->base_addr + plat_align_down(seg->vaddr + seg->filesz, MLB17_HOST_PAGE_SIZE);
+            uint64_t bss_end = m->base_addr + plat_align_up(seg->vaddr + seg->memsz, MLB17_HOST_PAGE_SIZE);
+            if (end <= bss_start || start >= bss_end) continue;
+
+            uint64_t cstart = plat_align_down((start > bss_start) ? start : bss_start, MLB17_HOST_PAGE_SIZE);
+            uint64_t cend = plat_align_up((end < bss_end) ? end : bss_end, MLB17_HOST_PAGE_SIZE);
+            if (cstart < bss_start) cstart = bss_start;
+            if (cend > bss_end) cend = bss_end;
+
+            uint64_t cur = cstart;
+            while (cur < cend) {
+                PlatVmRegionInfo vi;
+                if (!plat_vm_query((const void *)(uintptr_t)cur, &vi) || vi.size == 0) return false;
+                uint64_t reg_end = vi.base + vi.size;
+                if (reg_end > cend) reg_end = cend;
+                if (reg_end <= cur) return false;
+                if (!vi.committed && vi.reserved) {
+                    if (!plat_vm_commit((void *)(uintptr_t)cur, (size_t)(reg_end - cur),
+                                        PLAT_PROT_READ | PLAT_PROT_WRITE)) {
+                        return false;
+                    }
+                }
+                cur = reg_end;
+            }
+        }
+    }
+    return true;
+}
+
 void modmgr_destroy(ModuleManager *mgr) {
     if (!mgr) return;
     modmgr_tls_reset_current_thread();

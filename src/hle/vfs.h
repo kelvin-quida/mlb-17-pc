@@ -47,10 +47,26 @@ typedef struct VfsStat {
     bool is_dir;
 } VfsStat;
 
+typedef struct VfsStats {
+    uint64_t opens;
+    uint64_t closes;
+    uint64_t reads;
+    uint64_t read_bytes;
+    uint64_t read_errors;
+    uint64_t preads;
+    uint64_t pread_bytes;
+    uint64_t pread_errors;
+    uint64_t writes;
+    uint64_t write_bytes;
+    uint64_t stats;
+    uint64_t fstats;
+} VfsStats;
+
 typedef struct VfsContext {
     PlatMutex lock;
     VfsMount mounts[VFS_MAX_MOUNTS];
     VfsFdEntry fds[VFS_MAX_FDS];
+    VfsStats stats;
     bool initialized;
 } VfsContext;
 

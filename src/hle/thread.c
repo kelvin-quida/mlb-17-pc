@@ -5,6 +5,12 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <pthread.h>
+#endif
+
 typedef struct KeySlot {
     void (PS4_ABI *destructor)(void *);
     bool used;
@@ -79,6 +85,17 @@ int32_t hle_thread_detach(HleThreadHandle *thread) {
     thread->detached = true;
     plat_thread_detach(&thread->native);
     return ORBIS_OK;
+}
+
+void hle_thread_exit(void *ret) {
+    hle_thread_keys_cleanup();
+    if (g_on_thread_exit) g_on_thread_exit();
+#ifdef _WIN32
+    (void)ret;
+    ExitThread(0);
+#else
+    pthread_exit(ret);
+#endif
 }
 
 void hle_thread_yield(void) {

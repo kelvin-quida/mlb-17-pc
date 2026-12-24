@@ -443,7 +443,7 @@ int32_t hle_mprotect(VmemManager *vm, const void *addr, uint64_t len, uint32_t p
     return ORBIS_KERNEL_ERROR_EINVAL;
 }
 
-int32_t hle_virtual_query(VmemManager *vm, const void *addr, VmemQueryResult *out) {
+int32_t hle_virtual_query_ex(VmemManager *vm, const void *addr, bool find_next, VmemQueryResult *out) {
     if (!vm || !vm->initialized || !out) return ORBIS_KERNEL_ERROR_EINVAL;
     memset(out, 0, sizeof(*out));
     uint64_t q = (uint64_t)(uintptr_t)addr;
@@ -451,12 +451,24 @@ int32_t hle_virtual_query(VmemManager *vm, const void *addr, VmemQueryResult *ou
     lock_vm(vm);
     for (size_t i = 0; i < vm->mapping_count; ++i) {
         const VmemMapping *m = &vm->mappings[i];
-        if (q >= m->start && q < m->end) {
+        bool match = (q >= m->start && q < m->end) || (find_next && m->end > q);
+        if (match) {
             out->start = m->start;
             out->end = m->end;
-            out->offset = m->direct_offset + (q - m->start);
+            out->offset = m->direct_offset;
             out->prot = m->prot;
             out->kind = m->kind;
+            out->memory_type = 0;
+            if (m->kind == VMEM_KIND_DIRECT) {
+                for (size_t j = 0; j < vm->direct_count; ++j) {
+                    const VmemDirectAlloc *a = &vm->direct_allocs[j];
+                    if (a->in_use && m->direct_offset >= a->offset &&
+                        m->direct_offset < a->offset + a->size) {
+                        out->memory_type = a->memory_type;
+                        break;
+                    }
+                }
+            }
             out->is_mapped = true;
             strncpy(out->name, m->name, sizeof(out->name) - 1);
             unlock_vm(vm);
@@ -465,6 +477,10 @@ int32_t hle_virtual_query(VmemManager *vm, const void *addr, VmemQueryResult *ou
     }
     unlock_vm(vm);
     return ORBIS_KERNEL_ERROR_EACCES;
+}
+
+int32_t hle_virtual_query(VmemManager *vm, const void *addr, VmemQueryResult *out) {
+    return hle_virtual_query_ex(vm, addr, false, out);
 }
 
 int32_t hle_pool_expand(VmemManager *vm, uint64_t delta_bytes) {
@@ -517,4 +533,61 @@ bool hle_vmem_is_mapped(VmemManager *vm, uintptr_t addr, uint64_t size) {
     }
     unlock_vm(vm);
     return ok;
+}
+
+bool hle_vmem_ensure_committed(VmemManager *vm, const void *addr, uint64_t size, bool is_write) {
+    if (!vm || !vm->initialized || !vm->demand_paging || !addr || size == 0) return true;
+    uint64_t start = (uint64_t)(uintptr_t)addr;
+    uint64_t end = start + size;
+    if (end < start) return false;
+
+    lock_vm(vm);
+    bool any_overlap = false;
+    for (size_t i = 0; i < vm->mapping_count; ++i) {
+        const VmemMapping *m = &vm->mappings[i];
+        if (m->end <= start) continue;
+        if (m->start >= end) break;
+        any_overlap = true;
+
+        if (is_write && (m->prot & (ORBIS_PROT_CPU_WRITE | ORBIS_PROT_GPU_WRITE)) == 0) {
+            unlock_vm(vm);
+            return false;
+        }
+
+        uint64_t ov_start = (start > m->start) ? start : m->start;
+        uint64_t ov_end = (end < m->end) ? end : m->end;
+        uint64_t cstart = plat_align_down(ov_start, MLB17_HOST_PAGE_SIZE);
+        uint64_t cend = plat_align_up(ov_end, MLB17_HOST_PAGE_SIZE);
+        if (cstart < m->start) cstart = m->start;
+        if (cend > m->end) cend = m->end;
+
+        uint32_t plat_prot = orbis_prot_to_plat(m->prot);
+        uint64_t cur = cstart;
+        while (cur < cend) {
+            PlatVmRegionInfo vi;
+            if (!plat_vm_query((const void *)(uintptr_t)cur, &vi) || vi.size == 0) {
+                unlock_vm(vm);
+                return false;
+            }
+            uint64_t reg_end = vi.base + vi.size;
+            if (reg_end > cend) reg_end = cend;
+            if (reg_end <= cur) {
+                unlock_vm(vm);
+                return false;
+            }
+            if (!vi.committed && vi.reserved) {
+                size_t chunk_sz = (size_t)(reg_end - cur);
+                if (!plat_vm_commit((void *)(uintptr_t)cur, chunk_sz, plat_prot)) {
+                    unlock_vm(vm);
+                    return false;
+                }
+                atomic_fetch_add_explicit(&vm->demand_committed_bytes,
+                                          (uint64_t)chunk_sz, memory_order_relaxed);
+            }
+            cur = reg_end;
+        }
+    }
+    unlock_vm(vm);
+    (void)any_overlap;
+    return true;
 }

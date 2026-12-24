@@ -266,7 +266,7 @@ bool plat_thread_create(PlatThread *t, PlatThreadEntry entry, void *arg) {
     if (!ctx) return false;
     ctx->entry = entry;
     ctx->arg = arg;
-    HANDLE h = CreateThread(NULL, 0, win_thread_trampoline, ctx, 0, NULL);
+    HANDLE h = CreateThread(NULL, 1024u * 1024u, win_thread_trampoline, ctx, 0, NULL);
     if (!h) {
         free(ctx);
         return false;

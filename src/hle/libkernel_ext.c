@@ -27,20 +27,6 @@ static _Thread_local int32_t tl_guest_errno = 0;
 static uint64_t g_stack_chk_guard = 0x595E9FBD94FDA700ULL;
 static const char *g_progname = "eboot.bin";
 
-/* Sync object handle tables (deterministic, validated handles) */
-#define MAX_HLE_MUTEXES   256u
-#define MAX_HLE_CONDS     256u
-#define MAX_HLE_RWLOCKS   128u
-#define MAX_HLE_SEMAS     128u
-#define MAX_HLE_EQUEUES   64u
-#define MAX_HLE_THREADS   128u
-
-static HleMutex g_mutexes[MAX_HLE_MUTEXES];
-static HleCond g_conds[MAX_HLE_CONDS];
-static HleRwLock g_rwlocks[MAX_HLE_RWLOCKS];
-static HleSema g_semas[MAX_HLE_SEMAS];
-static HleEqueue g_equeues[MAX_HLE_EQUEUES];
-static HleThreadHandle *g_threads[MAX_HLE_THREADS];
 static _Atomic uint32_t g_handle_lock = 0;
 
 static void hlock(void) {
@@ -479,18 +465,29 @@ static PS4_ABI int32_t k_munmap(void *addr, uint64_t len) {
 static PS4_ABI int32_t k_mprotect(const void *addr, uint64_t len, int32_t prot) {
     return g_vmem ? hle_mprotect(g_vmem, addr, len, (uint32_t)prot) : ORBIS_KERNEL_ERROR_ENOSYS;
 }
+_Static_assert(sizeof(OrbisKernelVirtualQueryInfo) == 0x48u, "OrbisKernelVirtualQueryInfo must be 72 bytes");
+_Static_assert(offsetof(OrbisKernelVirtualQueryInfo, flags) == 0x20u, "OrbisKernelVirtualQueryInfo.flags must be at +0x20");
+
 static PS4_ABI int32_t k_virtual_query(const void *addr, int32_t flags, void *info, uint64_t info_sz) {
-    (void)flags;
     if (!g_vmem || !info || info_sz < 40) return ORBIS_KERNEL_ERROR_EINVAL;
     VmemQueryResult q;
-    int32_t rc = hle_virtual_query(g_vmem, addr, &q);
+    int32_t rc = hle_virtual_query_ex(g_vmem, addr, (flags & 1) != 0, &q);
     if (rc != ORBIS_OK) return rc;
+    OrbisKernelVirtualQueryInfo out;
+    memset(&out, 0, sizeof(out));
+    out.start = q.start;
+    out.end = q.end;
+    out.offset = (int64_t)q.offset;
+    out.protection = (int32_t)q.prot;
+    out.memory_type = q.memory_type;
+    out.flags = (1u << 4); /* isCommitted */
+    if (q.kind == VMEM_KIND_FLEXIBLE) out.flags |= (1u << 0);
+    else if (q.kind == VMEM_KIND_DIRECT) out.flags |= (1u << 1);
+    else if (q.kind == VMEM_KIND_POOL) out.flags |= (1u << 3);
+    strncpy(out.name, q.name, sizeof(out.name) - 1);
     memset(info, 0, (size_t)info_sz);
-    uint64_t *u64 = (uint64_t *)info;
-    u64[0] = q.start;
-    u64[1] = q.end;
-    u64[2] = q.offset;
-    ((int32_t *)info)[6] = (int32_t)q.prot;
+    size_t copy_sz = info_sz < sizeof(out) ? (size_t)info_sz : sizeof(out);
+    memcpy(info, &out, copy_sz);
     return ORBIS_OK;
 }
 static PS4_ABI int32_t k_query_mem_prot(const void *addr, void **start, void **end, int32_t *prot) {
@@ -534,13 +531,22 @@ static PS4_ABI int32_t k_open(const char *path, int32_t flags, int32_t mode) {
 static PS4_ABI int32_t k_close(int32_t fd) {
     return g_vfs ? hle_vfs_close(g_vfs, fd) : ORBIS_KERNEL_ERROR_ENOSYS;
 }
+static void k_ensure_guest_buf(const void *buf, uint64_t sz, bool is_write) {
+    if (!buf || sz == 0) return;
+    if (g_vmem) (void)hle_vmem_ensure_committed(g_vmem, buf, sz, is_write);
+    if (g_modmgr) (void)modmgr_ensure_committed(g_modmgr, buf, sz, is_write);
+}
+
 static PS4_ABI int64_t k_read(int32_t fd, void *buf, uint64_t sz) {
+    k_ensure_guest_buf(buf, sz, true);
     return g_vfs ? hle_vfs_read(g_vfs, fd, buf, sz) : ORBIS_KERNEL_ERROR_ENOSYS;
 }
 static PS4_ABI int64_t k_pread(int32_t fd, void *buf, uint64_t sz, int64_t off) {
+    k_ensure_guest_buf(buf, sz, true);
     return g_vfs ? hle_vfs_pread(g_vfs, fd, buf, sz, off) : ORBIS_KERNEL_ERROR_ENOSYS;
 }
 static PS4_ABI int64_t k_write(int32_t fd, const void *buf, uint64_t sz) {
+    k_ensure_guest_buf(buf, sz, false);
     if ((fd == 1 || fd == 2) && buf) {
         FILE *fp = (fd == 2) ? stderr : stdout;
         return (int64_t)fwrite(buf, 1, (size_t)sz, fp);
@@ -548,6 +554,7 @@ static PS4_ABI int64_t k_write(int32_t fd, const void *buf, uint64_t sz) {
     return g_vfs ? hle_vfs_write(g_vfs, fd, buf, sz) : ORBIS_KERNEL_ERROR_ENOSYS;
 }
 static PS4_ABI int64_t k_pwrite(int32_t fd, const void *buf, uint64_t sz, int64_t off) {
+    k_ensure_guest_buf(buf, sz, false);
     if (!g_vfs) return ORBIS_KERNEL_ERROR_ENOSYS;
     if (hle_vfs_lseek(g_vfs, fd, off, ORBIS_SEEK_SET) < 0) return ORBIS_KERNEL_ERROR_EINVAL;
     return hle_vfs_write(g_vfs, fd, buf, sz);
@@ -565,6 +572,26 @@ static PS4_ABI int32_t k_unlink(const char *p) {
 static PS4_ABI int32_t k_rename(const char *a, const char *b) {
     return g_vfs ? hle_vfs_rename(g_vfs, a, b) : ORBIS_KERNEL_ERROR_ENOSYS;
 }
+_Static_assert(sizeof(OrbisKernelStat) == 120, "OrbisKernelStat must be 120 bytes");
+_Static_assert(offsetof(OrbisKernelStat, st_mode) == 8, "st_mode offset");
+_Static_assert(offsetof(OrbisKernelStat, st_size) == 72, "st_size offset");
+
+static void fill_orbis_stat(void *out, const VfsStat *st) {
+    OrbisKernelStat *s = (OrbisKernelStat *)out;
+    memset(s, 0, sizeof(*s));
+    s->st_dev = 1u;
+    s->st_ino = 1u;
+    s->st_mode = st->is_dir ? (uint16_t)(0x4000u | 0755u) : (uint16_t)(0x8000u | 0644u);
+    s->st_nlink = st->is_dir ? 2u : 1u;
+    s->st_atim.tv_sec = st->mtime_sec;
+    s->st_mtim.tv_sec = st->mtime_sec;
+    s->st_ctim.tv_sec = st->mtime_sec;
+    s->st_birthtim.tv_sec = st->mtime_sec;
+    s->st_size = (int64_t)st->size;
+    s->st_blocks = (int64_t)((st->size + 511ULL) / 512ULL);
+    s->st_blksize = 4096u;
+}
+
 static PS4_ABI int32_t k_stat(const char *p, void *out) {
     if (!g_vfs || !out) return ORBIS_KERNEL_ERROR_EINVAL;
     VfsStat st;
@@ -572,8 +599,7 @@ static PS4_ABI int32_t k_stat(const char *p, void *out) {
     LOG_DEBUG_MSG(LOG_CAT_VFS, "sceKernelStat(%s) -> 0x%x (size=%llu)",
                   p ? p : "(null)", (unsigned)rc, (unsigned long long)(rc == ORBIS_OK ? st.size : 0));
     if (rc != ORBIS_OK) return rc;
-    memset(out, 0, 120);
-    ((uint64_t *)out)[9] = st.size; /* FreeBSD st_size offset=72 */
+    fill_orbis_stat(out, &st);
     return ORBIS_OK;
 }
 static PS4_ABI int32_t k_fstat(int32_t fd, void *out) {
@@ -581,8 +607,7 @@ static PS4_ABI int32_t k_fstat(int32_t fd, void *out) {
     VfsStat st;
     int32_t rc = hle_vfs_fstat(g_vfs, fd, &st);
     if (rc != ORBIS_OK) return rc;
-    memset(out, 0, 120);
-    ((uint64_t *)out)[9] = st.size;
+    fill_orbis_stat(out, &st);
     return ORBIS_OK;
 }
 static PS4_ABI int32_t k_fsync(int32_t fd) { (void)fd; return ORBIS_OK; }
@@ -620,36 +645,103 @@ static PS4_ABI int32_t k_mutexattr_setproto(int32_t **attr, int32_t proto) {
     (void)proto;
     return (attr && *attr) ? ORBIS_OK : ORBIS_KERNEL_ERROR_EINVAL;
 }
+static HleMutex *ensure_mutex_init(HleMutex **m) {
+    if (!m) return NULL;
+    if (*m) return *m;
+    hlock();
+    if (!*m) {
+        HleMutex *nm = (HleMutex *)calloc(1, sizeof(HleMutex));
+        if (nm) {
+            if (hle_mutex_init(nm, HLE_MUTEX_NORMAL) == ORBIS_OK) {
+                *m = nm;
+            } else {
+                free(nm);
+            }
+        }
+    }
+    HleMutex *res = *m;
+    hunlock();
+    return res;
+}
+
+static HleCond *ensure_cond_init(HleCond **c) {
+    if (!c) return NULL;
+    if (*c) return *c;
+    hlock();
+    if (!*c) {
+        HleCond *nc = (HleCond *)calloc(1, sizeof(HleCond));
+        if (nc) {
+            if (hle_cond_init(nc) == ORBIS_OK) {
+                *c = nc;
+            } else {
+                free(nc);
+            }
+        }
+    }
+    HleCond *res = *c;
+    hunlock();
+    return res;
+}
+
+static HleRwLock *ensure_rwlock_init(HleRwLock **rw) {
+    if (!rw) return NULL;
+    if (*rw) return *rw;
+    hlock();
+    if (!*rw) {
+        HleRwLock *nrw = (HleRwLock *)calloc(1, sizeof(HleRwLock));
+        if (nrw) {
+            if (hle_rwlock_init(nrw) == ORBIS_OK) {
+                *rw = nrw;
+            } else {
+                free(nrw);
+            }
+        }
+    }
+    HleRwLock *res = *rw;
+    hunlock();
+    return res;
+}
+
 static PS4_ABI int32_t k_mutex_init(HleMutex **out, int32_t **attr, const char *name) {
     (void)name;
     if (!out) return ORBIS_KERNEL_ERROR_EINVAL;
     HleMutexType t = HLE_MUTEX_ERRORCHECK;
-    if (attr && *attr && **attr == 2) t = HLE_MUTEX_RECURSIVE;
-    else if (attr && *attr && **attr == 1) t = HLE_MUTEX_NORMAL;
-    hlock();
-    for (size_t i = 0; i < MAX_HLE_MUTEXES; ++i) {
-        if (!g_mutexes[i].initialized) {
-            int32_t rc = hle_mutex_init(&g_mutexes[i], t);
-            if (rc == ORBIS_OK) *out = &g_mutexes[i];
-            hunlock();
-            return rc;
-        }
+    if (attr && *attr) {
+        if (**attr == 1) t = HLE_MUTEX_ERRORCHECK;
+        else if (**attr == 2) t = HLE_MUTEX_RECURSIVE;
+        else if (**attr == 3 || **attr == 4) t = HLE_MUTEX_NORMAL;
     }
-    hunlock();
-    return ORBIS_KERNEL_ERROR_ENOMEM;
+    HleMutex *m = (HleMutex *)calloc(1, sizeof(HleMutex));
+    if (!m) return ORBIS_KERNEL_ERROR_ENOMEM;
+    int32_t rc = hle_mutex_init(m, t);
+    if (rc != ORBIS_OK) {
+        free(m);
+        return rc;
+    }
+    *out = m;
+    return ORBIS_OK;
 }
 static PS4_ABI int32_t k_mutex_destroy(HleMutex **m) {
-    return (m && *m) ? hle_mutex_destroy(*m) : ORBIS_KERNEL_ERROR_EINVAL;
+    if (!m || !*m) return ORBIS_KERNEL_ERROR_EINVAL;
+    int32_t rc = hle_mutex_destroy(*m);
+    if (rc == ORBIS_OK) {
+        free(*m);
+        *m = NULL;
+    }
+    return rc;
 }
 static PS4_ABI int32_t k_mutex_lock(HleMutex **m) {
-    return (m && *m) ? hle_mutex_lock(*m) : ORBIS_KERNEL_ERROR_EINVAL;
+    HleMutex *hm = ensure_mutex_init(m);
+    return hm ? hle_mutex_lock(hm) : ORBIS_KERNEL_ERROR_EINVAL;
 }
 static PS4_ABI int32_t k_mutex_trylock(HleMutex **m) {
-    return (m && *m) ? hle_mutex_trylock(*m) : ORBIS_KERNEL_ERROR_EINVAL;
+    HleMutex *hm = ensure_mutex_init(m);
+    return hm ? hle_mutex_trylock(hm) : ORBIS_KERNEL_ERROR_EINVAL;
 }
 static PS4_ABI int32_t k_mutex_timedlock(HleMutex **m, uint32_t usec) {
     (void)usec;
-    return (m && *m) ? hle_mutex_lock(*m) : ORBIS_KERNEL_ERROR_EINVAL;
+    HleMutex *hm = ensure_mutex_init(m);
+    return hm ? hle_mutex_lock(hm) : ORBIS_KERNEL_ERROR_EINVAL;
 }
 static PS4_ABI int32_t k_mutex_unlock(HleMutex **m) {
     return (m && *m) ? hle_mutex_unlock(*m) : ORBIS_KERNEL_ERROR_EINVAL;
@@ -667,67 +759,86 @@ static PS4_ABI int32_t k_condattr_destroy(void **attr) {
 static PS4_ABI int32_t k_cond_init(HleCond **out, void **attr, const char *name) {
     (void)attr; (void)name;
     if (!out) return ORBIS_KERNEL_ERROR_EINVAL;
-    hlock();
-    for (size_t i = 0; i < MAX_HLE_CONDS; ++i) {
-        if (!g_conds[i].initialized) {
-            int32_t rc = hle_cond_init(&g_conds[i]);
-            if (rc == ORBIS_OK) *out = &g_conds[i];
-            hunlock();
-            return rc;
-        }
+    HleCond *c = (HleCond *)calloc(1, sizeof(HleCond));
+    if (!c) return ORBIS_KERNEL_ERROR_ENOMEM;
+    int32_t rc = hle_cond_init(c);
+    if (rc != ORBIS_OK) {
+        free(c);
+        return rc;
     }
-    hunlock();
-    return ORBIS_KERNEL_ERROR_ENOMEM;
+    *out = c;
+    return ORBIS_OK;
 }
 static PS4_ABI int32_t k_cond_destroy(HleCond **c) {
-    return (c && *c) ? hle_cond_destroy(*c) : ORBIS_KERNEL_ERROR_EINVAL;
+    if (!c || !*c) return ORBIS_KERNEL_ERROR_EINVAL;
+    int32_t rc = hle_cond_destroy(*c);
+    if (rc == ORBIS_OK) {
+        free(*c);
+        *c = NULL;
+    }
+    return rc;
 }
 static PS4_ABI int32_t k_cond_wait(HleCond **c, HleMutex **m) {
-    return (c && *c && m && *m) ? hle_cond_wait(*c, *m) : ORBIS_KERNEL_ERROR_EINVAL;
+    HleCond *hc = ensure_cond_init(c);
+    HleMutex *hm = ensure_mutex_init(m);
+    return (hc && hm) ? hle_cond_wait(hc, hm) : ORBIS_KERNEL_ERROR_EINVAL;
 }
 static PS4_ABI int32_t k_cond_timedwait(HleCond **c, HleMutex **m, uint32_t usec) {
-    return (c && *c && m && *m) ? hle_cond_timedwait(*c, *m, (uint64_t)usec) : ORBIS_KERNEL_ERROR_EINVAL;
+    HleCond *hc = ensure_cond_init(c);
+    HleMutex *hm = ensure_mutex_init(m);
+    return (hc && hm) ? hle_cond_timedwait(hc, hm, (uint64_t)usec) : ORBIS_KERNEL_ERROR_EINVAL;
 }
 static PS4_ABI int32_t k_cond_signal(HleCond **c) {
-    return (c && *c) ? hle_cond_signal(*c) : ORBIS_KERNEL_ERROR_EINVAL;
+    HleCond *hc = ensure_cond_init(c);
+    return hc ? hle_cond_signal(hc) : ORBIS_KERNEL_ERROR_EINVAL;
 }
 static PS4_ABI int32_t k_cond_signalto(HleCond **c, void *thr) {
     (void)thr;
-    return (c && *c) ? hle_cond_signal(*c) : ORBIS_KERNEL_ERROR_EINVAL;
+    HleCond *hc = ensure_cond_init(c);
+    return hc ? hle_cond_signal(hc) : ORBIS_KERNEL_ERROR_EINVAL;
 }
 static PS4_ABI int32_t k_cond_broadcast(HleCond **c) {
-    return (c && *c) ? hle_cond_broadcast(*c) : ORBIS_KERNEL_ERROR_EINVAL;
+    HleCond *hc = ensure_cond_init(c);
+    return hc ? hle_cond_broadcast(hc) : ORBIS_KERNEL_ERROR_EINVAL;
 }
 
 static PS4_ABI int32_t k_rwlock_init(HleRwLock **out, void **attr, const char *name) {
     (void)attr; (void)name;
     if (!out) return ORBIS_KERNEL_ERROR_EINVAL;
-    hlock();
-    for (size_t i = 0; i < MAX_HLE_RWLOCKS; ++i) {
-        if (!g_rwlocks[i].initialized) {
-            int32_t rc = hle_rwlock_init(&g_rwlocks[i]);
-            if (rc == ORBIS_OK) *out = &g_rwlocks[i];
-            hunlock();
-            return rc;
-        }
+    HleRwLock *rw = (HleRwLock *)calloc(1, sizeof(HleRwLock));
+    if (!rw) return ORBIS_KERNEL_ERROR_ENOMEM;
+    int32_t rc = hle_rwlock_init(rw);
+    if (rc != ORBIS_OK) {
+        free(rw);
+        return rc;
     }
-    hunlock();
-    return ORBIS_KERNEL_ERROR_ENOMEM;
+    *out = rw;
+    return ORBIS_OK;
 }
 static PS4_ABI int32_t k_rwlock_destroy(HleRwLock **rw) {
-    return (rw && *rw) ? hle_rwlock_destroy(*rw) : ORBIS_KERNEL_ERROR_EINVAL;
+    if (!rw || !*rw) return ORBIS_KERNEL_ERROR_EINVAL;
+    int32_t rc = hle_rwlock_destroy(*rw);
+    if (rc == ORBIS_OK) {
+        free(*rw);
+        *rw = NULL;
+    }
+    return rc;
 }
 static PS4_ABI int32_t k_rwlock_rdlock(HleRwLock **rw) {
-    return (rw && *rw) ? hle_rwlock_rdlock(*rw) : ORBIS_KERNEL_ERROR_EINVAL;
+    HleRwLock *hrw = ensure_rwlock_init(rw);
+    return hrw ? hle_rwlock_rdlock(hrw) : ORBIS_KERNEL_ERROR_EINVAL;
 }
 static PS4_ABI int32_t k_rwlock_tryrdlock(HleRwLock **rw) {
-    return (rw && *rw) ? hle_rwlock_tryrdlock(*rw) : ORBIS_KERNEL_ERROR_EINVAL;
+    HleRwLock *hrw = ensure_rwlock_init(rw);
+    return hrw ? hle_rwlock_tryrdlock(hrw) : ORBIS_KERNEL_ERROR_EINVAL;
 }
 static PS4_ABI int32_t k_rwlock_wrlock(HleRwLock **rw) {
-    return (rw && *rw) ? hle_rwlock_wrlock(*rw) : ORBIS_KERNEL_ERROR_EINVAL;
+    HleRwLock *hrw = ensure_rwlock_init(rw);
+    return hrw ? hle_rwlock_wrlock(hrw) : ORBIS_KERNEL_ERROR_EINVAL;
 }
 static PS4_ABI int32_t k_rwlock_trywrlock(HleRwLock **rw) {
-    return (rw && *rw) ? hle_rwlock_trywrlock(*rw) : ORBIS_KERNEL_ERROR_EINVAL;
+    HleRwLock *hrw = ensure_rwlock_init(rw);
+    return hrw ? hle_rwlock_trywrlock(hrw) : ORBIS_KERNEL_ERROR_EINVAL;
 }
 static PS4_ABI int32_t k_rwlock_unlock(HleRwLock **rw) {
     return (rw && *rw) ? hle_rwlock_unlock(*rw, false) : ORBIS_KERNEL_ERROR_EINVAL;
@@ -737,21 +848,24 @@ static PS4_ABI int32_t k_sema_create(HleSema **out, const char *name, uint32_t a
                                      int32_t init, int32_t max, const void *opt) {
     (void)attr; (void)opt;
     if (!out) return ORBIS_KERNEL_ERROR_EINVAL;
-    hlock();
-    for (size_t i = 0; i < MAX_HLE_SEMAS; ++i) {
-        if (!g_semas[i].initialized) {
-            int32_t rc = hle_sema_create(&g_semas[i], name, init, max);
-            if (rc == ORBIS_OK) *out = &g_semas[i];
-            hunlock();
-            LOG_DEBUG_MSG(LOG_CAT_HLE, "sceKernelCreateSema(%s, init=%d, max=%d) -> 0x%x",
-                          name ? name : "", init, max, (unsigned)rc);
-            return rc;
-        }
+    HleSema *s = (HleSema *)calloc(1, sizeof(HleSema));
+    if (!s) return ORBIS_KERNEL_ERROR_ENOMEM;
+    int32_t rc = hle_sema_create(s, name, init, max);
+    if (rc != ORBIS_OK) {
+        free(s);
+        return rc;
     }
-    hunlock();
-    return ORBIS_KERNEL_ERROR_ENOMEM;
+    *out = s;
+    LOG_DEBUG_MSG(LOG_CAT_HLE, "sceKernelCreateSema(%s, init=%d, max=%d) -> 0x%x",
+                  name ? name : "", init, max, (unsigned)rc);
+    return rc;
 }
-static PS4_ABI int32_t k_sema_delete(HleSema *s) { return hle_sema_delete(s); }
+static PS4_ABI int32_t k_sema_delete(HleSema *s) {
+    if (!s) return ORBIS_KERNEL_ERROR_EINVAL;
+    int32_t rc = hle_sema_delete(s);
+    if (rc == ORBIS_OK) free(s);
+    return rc;
+}
 static PS4_ABI int32_t k_sema_wait(HleSema *s, int32_t need, uint32_t *tmo) {
     return hle_sema_wait(s, need, tmo);
 }
@@ -760,21 +874,24 @@ static PS4_ABI int32_t k_sema_signal(HleSema *s, int32_t cnt) { return hle_sema_
 
 static PS4_ABI int32_t k_eq_create(HleEqueue **out, const char *name) {
     if (!out) return ORBIS_KERNEL_ERROR_EINVAL;
-    hlock();
-    for (size_t i = 0; i < MAX_HLE_EQUEUES; ++i) {
-        if (!g_equeues[i].initialized) {
-            int32_t rc = hle_equeue_create(&g_equeues[i], name);
-            if (rc == ORBIS_OK) *out = &g_equeues[i];
-            hunlock();
-            LOG_DEBUG_MSG(LOG_CAT_HLE, "sceKernelCreateEqueue(%s) -> 0x%x",
-                          name ? name : "", (unsigned)rc);
-            return rc;
-        }
+    HleEqueue *eq = (HleEqueue *)calloc(1, sizeof(HleEqueue));
+    if (!eq) return ORBIS_KERNEL_ERROR_ENOMEM;
+    int32_t rc = hle_equeue_create(eq, name);
+    if (rc != ORBIS_OK) {
+        free(eq);
+        return rc;
     }
-    hunlock();
-    return ORBIS_KERNEL_ERROR_ENOMEM;
+    *out = eq;
+    LOG_DEBUG_MSG(LOG_CAT_HLE, "sceKernelCreateEqueue(%s) -> 0x%x",
+                  name ? name : "", (unsigned)rc);
+    return rc;
 }
-static PS4_ABI int32_t k_eq_delete(HleEqueue *eq) { return hle_equeue_delete(eq); }
+static PS4_ABI int32_t k_eq_delete(HleEqueue *eq) {
+    if (!eq) return ORBIS_KERNEL_ERROR_EINVAL;
+    int32_t rc = hle_equeue_delete(eq);
+    if (rc == ORBIS_OK) free(eq);
+    return rc;
+}
 static PS4_ABI int32_t k_eq_add_user(HleEqueue *eq, uintptr_t id, void *udata) {
     return hle_equeue_add_user_event(eq, id, udata);
 }
@@ -825,7 +942,7 @@ static PS4_ABI int32_t k_thread_join(HleThreadHandle *t, void **ret) {
 static PS4_ABI int32_t k_thread_detach(HleThreadHandle *t) {
     return hle_thread_detach(t);
 }
-static PS4_ABI void k_thread_exit(void *ret) { (void)ret; }
+static PS4_ABI void k_thread_exit(void *ret) { hle_thread_exit(ret); }
 static PS4_ABI void k_thread_yield(void) { hle_thread_yield(); }
 static PS4_ABI uint64_t k_thread_self(void) { return hle_thread_self_id(); }
 static PS4_ABI int32_t k_thread_equal(uint64_t a, uint64_t b) { return a == b ? 1 : 0; }
@@ -861,7 +978,6 @@ typedef struct SymDef {
 
 size_t hle_register_kernel_ext_symbols(NidRegistry *reg) {
     if (!reg) return 0;
-    (void)g_threads;
     const SymDef defs[] = {
         /* libScePosix (19) */
         { "libScePosix", "pthread_cond_init",           NULL, (void *)&k_cond_init, 0 },
