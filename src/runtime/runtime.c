@@ -1,0 +1,773 @@
+#include "runtime/runtime.h"
+#include "core/log.h"
+#include "core/orbis_error.h"
+#include "core/platform.h"
+#include "hle/ajm.h"
+#include "hle/audio.h"
+#include "hle/dialogs_aux.h"
+#include "hle/hle_registry.h"
+#include "hle/imagedec.h"
+#include "hle/json2.h"
+#include "hle/libc_internal.h"
+#include "hle/libkernel_ext.h"
+#include "hle/net_offline.h"
+#include "hle/pad_input.h"
+#include "hle/sys_services.h"
+#include "hle/thread.h"
+
+#include <errno.h>
+#include <setjmp.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifdef _WIN32
+#include <direct.h>
+#include <windows.h>
+#define rt_mkdir(p) _mkdir(p)
+#else
+#include <sys/stat.h>
+#define rt_mkdir(p) mkdir((p), 0755)
+#endif
+
+#define RT_DEFAULT_ARENA_BYTES  (4ULL * 1024ULL * 1024ULL * 1024ULL)
+#define RT_DEFAULT_DIRECT_BYTES (4ULL * 1024ULL * 1024ULL * 1024ULL)
+#define RT_TCB_SIZE             0x100u
+#define RT_DEFAULT_CANARY       0x595E9FBD94FDA700ULL
+
+static RuntimeContext *g_active_rt = NULL;
+static _Atomic bool g_in_fault_dump = false;
+static jmp_buf g_guest_exit_jmp;
+static volatile bool g_guest_exit_armed = false;
+static volatile int g_guest_exit_code = 0;
+
+static _Thread_local uint8_t *tl_tcb_raw = NULL;
+static _Thread_local uint8_t *tl_tcb_ptr = NULL;
+static _Thread_local uint64_t tl_tcb_static_size = 0;
+
+void runtime_config_default(RuntimeConfig *cfg) {
+    if (!cfg) return;
+    memset(cfg, 0, sizeof(*cfg));
+    cfg->vmem_arena_bytes = (size_t)RT_DEFAULT_ARENA_BYTES;
+    cfg->vmem_direct_bytes = RT_DEFAULT_DIRECT_BYTES;
+    cfg->patch_fs_to_gs = true;
+    cfg->patch_sse4a = true;
+    cfg->enable_veh = true;
+    cfg->max_stage = RUNTIME_STAGE_LINK_ONLY;
+}
+
+static size_t register_all_hle_symbols(NidRegistry *reg) {
+    size_t n = 0;
+    n += hle_register_kernel_ext_symbols(reg);
+    n += hle_register_libc_internal_symbols(reg);
+    n += hle_register_json2_symbols(reg);
+    n += hle_register_video_out_symbols(reg);
+    n += hle_register_gnm_driver_symbols(reg);
+    n += hle_register_sys_services_symbols(reg);
+    n += hle_register_pad_input_symbols(reg);
+    n += hle_register_imagedec_symbols(reg);
+    n += hle_register_audio_symbols(reg);
+    n += hle_register_ajm_symbols(reg);
+    n += hle_register_net_offline_symbols(reg);
+    n += hle_register_dialogs_aux_symbols(reg);
+    return n;
+}
+
+static bool ensure_dir(const char *path) {
+    if (!path || !*path) return false;
+    if (rt_mkdir(path) == 0) return true;
+    return errno == EEXIST;
+}
+
+static bool mount_vfs_dirs(RuntimeContext *ctx) {
+    if (ctx->config.game_dir && *ctx->config.game_dir) {
+        if (hle_vfs_mount(&ctx->vfs, "/app0", ctx->config.game_dir, true) != ORBIS_OK) {
+            LOG_ERROR_MSG(LOG_CAT_VFS, "Failed to mount /app0 -> %s", ctx->config.game_dir);
+            return false;
+        }
+    }
+
+    if (ctx->config.user_data_dir && *ctx->config.user_data_dir) {
+        if (!ensure_dir(ctx->config.user_data_dir)) {
+            LOG_ERROR_MSG(LOG_CAT_VFS, "Failed to create user_data_dir: %s",
+                          ctx->config.user_data_dir);
+            return false;
+        }
+        static const char *const k_dirs[] = { "savedata0", "temp0", "download0", "download1" };
+        static const char *const k_mounts[] = { "/savedata0", "/temp0", "/download0", "/download1" };
+        for (size_t i = 0; i < 4; ++i) {
+            char full[640];
+            snprintf(full, sizeof(full), "%s/%s", ctx->config.user_data_dir, k_dirs[i]);
+            if (!ensure_dir(full)) {
+                LOG_ERROR_MSG(LOG_CAT_VFS, "Failed to create %s", full);
+                return false;
+            }
+            if (hle_vfs_mount(&ctx->vfs, k_mounts[i], full, false) != ORBIS_OK) {
+                LOG_ERROR_MSG(LOG_CAT_VFS, "Failed to mount %s -> %s", k_mounts[i], full);
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+uint64_t runtime_current_canary(void) {
+    return RT_DEFAULT_CANARY;
+}
+
+void *runtime_current_tcb(void) {
+    return tl_tcb_ptr;
+}
+
+void runtime_init_current_thread_tcb(void) {
+    if (tl_tcb_ptr) return;
+
+    uint64_t align = 64u;
+    uint64_t memsz = 0u;
+    uint64_t filesz = 0u;
+    const uint8_t *init_data = NULL;
+
+    RuntimeContext *rt = g_active_rt;
+    if (rt) {
+        if (rt->main_tls_align > align) align = rt->main_tls_align;
+        memsz = rt->main_tls_memsz;
+        filesz = rt->main_tls_filesz;
+        init_data = rt->main_tls_init_data;
+    }
+
+    uint64_t static_sz = plat_align_up(memsz, align);
+    if (static_sz < align) static_sz = align;
+    size_t total = (size_t)(static_sz + RT_TCB_SIZE + align);
+
+    uint8_t *raw = (uint8_t *)calloc(1, total);
+    if (!raw) {
+        LOG_FATAL_MSG(LOG_CAT_HLE, "Out of memory allocating guest TCB (%zu bytes)", total);
+        return;
+    }
+
+    uint8_t *aligned_base = (uint8_t *)(uintptr_t)plat_align_up((uintptr_t)raw, align);
+    uint8_t *tcb = aligned_base + static_sz;
+
+    if (init_data && filesz > 0 && filesz <= static_sz) {
+        /* Variant II TLS: static block sits directly before TCB (%fs:0). */
+        memcpy(tcb - static_sz, init_data, (size_t)filesz);
+    }
+
+    *(uint64_t *)(tcb + 0x00u) = (uint64_t)(uintptr_t)tcb;
+    *(uint64_t *)(tcb + 0x28u) = RT_DEFAULT_CANARY;
+
+    tl_tcb_raw = raw;
+    tl_tcb_ptr = tcb;
+    tl_tcb_static_size = static_sz;
+
+#ifdef _WIN32
+    if (rt && rt->tls_slots_valid) {
+        TlsSetValue(rt->tls_tcb_slot, tcb);
+        TlsSetValue(rt->tls_canary_slot, (LPVOID)(uintptr_t)RT_DEFAULT_CANARY);
+    }
+#endif
+}
+
+void runtime_teardown_current_thread_tcb(void) {
+#ifdef _WIN32
+    RuntimeContext *rt = g_active_rt;
+    if (rt && rt->tls_slots_valid) {
+        TlsSetValue(rt->tls_tcb_slot, NULL);
+        TlsSetValue(rt->tls_canary_slot, NULL);
+    }
+#endif
+    modmgr_tls_reset_current_thread();
+    free(tl_tcb_raw);
+    tl_tcb_raw = NULL;
+    tl_tcb_ptr = NULL;
+    tl_tcb_static_size = 0;
+}
+
+void runtime_format_addr(const RuntimeContext *ctx, uint64_t addr, char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    if (ctx) {
+        for (size_t i = 0; i < ctx->modmgr.module_count; ++i) {
+            const LoadedModule *m = &ctx->modmgr.modules[i];
+            if (m->active && m->base_addr != 0 &&
+                addr >= m->base_addr && addr < m->base_addr + m->mapped_size) {
+                snprintf(out, cap, "%s+0x%llx", m->name,
+                         (unsigned long long)(addr - m->base_addr));
+                return;
+            }
+        }
+    }
+    snprintf(out, cap, "0x%016llx", (unsigned long long)addr);
+}
+
+PS4_ABI void runtime_unresolved_import_trap(void) {
+    uint64_t ret_addr = (uint64_t)(uintptr_t)__builtin_return_address(0);
+    char where[128];
+    runtime_format_addr(g_active_rt, ret_addr, where, sizeof(where));
+    LOG_FATAL_MSG(LOG_CAT_LOADER, "TRAP: unresolved import called from %s", where);
+    fprintf(stderr, "\n[FATAL] Unresolved import trap hit from %s\n", where);
+    abort();
+}
+
+static PS4_ABI void guest_exit_callback(void) {
+    LOG_INFO_MSG(LOG_CAT_HLE, "Guest eboot exit callback invoked");
+    if (g_guest_exit_armed) {
+        g_guest_exit_code = 0;
+        longjmp(g_guest_exit_jmp, 1);
+    }
+}
+
+#ifdef _WIN32
+static DWORD64 *win_ctx_gpr(CONTEXT *c, uint8_t idx) {
+    switch (idx) {
+    case 0:  return &c->Rax;
+    case 1:  return &c->Rcx;
+    case 2:  return &c->Rdx;
+    case 3:  return &c->Rbx;
+    case 4:  return &c->Rsp;
+    case 5:  return &c->Rbp;
+    case 6:  return &c->Rsi;
+    case 7:  return &c->Rdi;
+    case 8:  return &c->R8;
+    case 9:  return &c->R9;
+    case 10: return &c->R10;
+    case 11: return &c->R11;
+    case 12: return &c->R12;
+    case 13: return &c->R13;
+    case 14: return &c->R14;
+    case 15: return &c->R15;
+    default: return NULL;
+    }
+}
+
+static M128A *win_ctx_xmm(CONTEXT *c, uint8_t idx) {
+    switch (idx) {
+    case 0:  return &c->Xmm0;
+    case 1:  return &c->Xmm1;
+    case 2:  return &c->Xmm2;
+    case 3:  return &c->Xmm3;
+    case 4:  return &c->Xmm4;
+    case 5:  return &c->Xmm5;
+    case 6:  return &c->Xmm6;
+    case 7:  return &c->Xmm7;
+    case 8:  return &c->Xmm8;
+    case 9:  return &c->Xmm9;
+    case 10: return &c->Xmm10;
+    case 11: return &c->Xmm11;
+    case 12: return &c->Xmm12;
+    case 13: return &c->Xmm13;
+    case 14: return &c->Xmm14;
+    case 15: return &c->Xmm15;
+    default: return NULL;
+    }
+}
+
+static bool is_readable_range(uint64_t addr, size_t len) {
+    if (addr < 0x10000ULL) return false;
+    PlatVmRegionInfo info;
+    if (!plat_vm_query((const void *)(uintptr_t)addr, &info)) return false;
+    if (!info.committed || (info.prot & PLAT_PROT_READ) == 0) return false;
+    return (addr + len) <= (info.base + info.size);
+}
+
+static const char *exc_code_name(DWORD code) {
+    switch (code) {
+    case EXCEPTION_ACCESS_VIOLATION:     return "EXCEPTION_ACCESS_VIOLATION";
+    case EXCEPTION_ILLEGAL_INSTRUCTION:  return "EXCEPTION_ILLEGAL_INSTRUCTION";
+    case EXCEPTION_PRIV_INSTRUCTION:     return "EXCEPTION_PRIV_INSTRUCTION";
+    case EXCEPTION_INT_DIVIDE_BY_ZERO:   return "EXCEPTION_INT_DIVIDE_BY_ZERO";
+    case EXCEPTION_STACK_OVERFLOW:       return "EXCEPTION_STACK_OVERFLOW";
+    case EXCEPTION_BREAKPOINT:           return "EXCEPTION_BREAKPOINT";
+    default:                             return "UNKNOWN_EXCEPTION";
+    }
+}
+
+static void dump_fatal_exception(RuntimeContext *rt, EXCEPTION_POINTERS *ep) {
+    if (atomic_exchange_explicit(&g_in_fault_dump, true, memory_order_acq_rel)) {
+        return;
+    }
+    EXCEPTION_RECORD *er = ep->ExceptionRecord;
+    CONTEXT *c = ep->ContextRecord;
+    uint64_t rip = (uint64_t)c->Rip;
+    char rip_sym[128];
+    runtime_format_addr(rt, rip, rip_sym, sizeof(rip_sym));
+
+    fprintf(stderr, "\n================ MLB17 FATAL EXCEPTION ================\n");
+    fprintf(stderr, "Code    : 0x%08lx (%s)\n", (unsigned long)er->ExceptionCode,
+            exc_code_name(er->ExceptionCode));
+    if (er->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && er->NumberParameters >= 2) {
+        const char *op = (er->ExceptionInformation[0] == 0) ? "READ"
+                       : (er->ExceptionInformation[0] == 1) ? "WRITE"
+                       : (er->ExceptionInformation[0] == 8) ? "DEP/EXEC" : "ACCESS";
+        char fault_sym[128];
+        runtime_format_addr(rt, (uint64_t)er->ExceptionInformation[1], fault_sym, sizeof(fault_sym));
+        fprintf(stderr, "Fault   : %s at %s (0x%016llx)\n", op, fault_sym,
+                (unsigned long long)er->ExceptionInformation[1]);
+    }
+    fprintf(stderr, "RIP     : %s (0x%016llx)\n", rip_sym, (unsigned long long)rip);
+    if (is_readable_range(rip, 15)) {
+        char dis[128];
+        uint8_t ilen = 0;
+        if (cpu_format_instruction((const uint8_t *)(uintptr_t)rip, 15, rip,
+                                   dis, sizeof(dis), &ilen)) {
+            fprintf(stderr, "Insn    : %s (len=%u)\n", dis, (unsigned)ilen);
+        }
+    }
+    fprintf(stderr, "RAX=%016llx RBX=%016llx RCX=%016llx RDX=%016llx\n",
+            (unsigned long long)c->Rax, (unsigned long long)c->Rbx,
+            (unsigned long long)c->Rcx, (unsigned long long)c->Rdx);
+    fprintf(stderr, "RSI=%016llx RDI=%016llx RBP=%016llx RSP=%016llx\n",
+            (unsigned long long)c->Rsi, (unsigned long long)c->Rdi,
+            (unsigned long long)c->Rbp, (unsigned long long)c->Rsp);
+    fprintf(stderr, "R8 =%016llx R9 =%016llx R10=%016llx R11=%016llx\n",
+            (unsigned long long)c->R8,  (unsigned long long)c->R9,
+            (unsigned long long)c->R10, (unsigned long long)c->R11);
+    fprintf(stderr, "R12=%016llx R13=%016llx R14=%016llx R15=%016llx\n",
+            (unsigned long long)c->R12, (unsigned long long)c->R13,
+            (unsigned long long)c->R14, (unsigned long long)c->R15);
+    fprintf(stderr, "RFLAGS=%08lx\n", (unsigned long)c->EFlags);
+
+    fprintf(stderr, "Stack (top 8 qwords):\n");
+    for (int i = 0; i < 8; ++i) {
+        uint64_t sp = (uint64_t)c->Rsp + (uint64_t)i * 8u;
+        if (!is_readable_range(sp, 8)) break;
+        uint64_t val = *(const uint64_t *)(uintptr_t)sp;
+        char vsym[128];
+        runtime_format_addr(rt, val, vsym, sizeof(vsym));
+        fprintf(stderr, "  [RSP+0x%02x] 0x%016llx  (%s)\n",
+                i * 8, (unsigned long long)val, vsym);
+    }
+    fprintf(stderr, "=====================================================\n");
+    fflush(stderr);
+    atomic_store_explicit(&g_in_fault_dump, false, memory_order_release);
+}
+
+static LONG CALLBACK runtime_veh_handler(EXCEPTION_POINTERS *ep) {
+    RuntimeContext *rt = g_active_rt;
+    if (!rt || !ep || !ep->ExceptionRecord || !ep->ContextRecord) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+
+    EXCEPTION_RECORD *er = ep->ExceptionRecord;
+    CONTEXT *c = ep->ContextRecord;
+    uint64_t rip = (uint64_t)c->Rip;
+
+    /* 1. Fallback emulation for unpatched `mov r64/r32, fs:[disp]` instructions */
+    if (er->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && is_readable_range(rip, 15)) {
+        CpuFsAccessInfo info;
+        if (cpu_decode_fs_access((const uint8_t *)(uintptr_t)rip, 15, &info) && info.valid) {
+            if (!tl_tcb_ptr) runtime_init_current_thread_tcb();
+            DWORD64 *dst = win_ctx_gpr(c, info.dst_gpr);
+            if (dst && tl_tcb_ptr) {
+                uint64_t val = 0;
+                if (info.disp == 0x28) {
+                    val = runtime_current_canary();
+                } else if (info.disp >= -(int64_t)tl_tcb_static_size &&
+                           info.disp + 8 <= (int64_t)RT_TCB_SIZE) {
+                    val = *(const uint64_t *)(tl_tcb_ptr + info.disp);
+                } else {
+                    dump_fatal_exception(rt, ep);
+                    atomic_fetch_add_explicit(&rt->stats.veh_unhandled_faults, 1, memory_order_relaxed);
+                    return EXCEPTION_CONTINUE_SEARCH;
+                }
+                if (info.access_bits == 32) {
+                    *dst = (DWORD64)(uint32_t)val;
+                } else {
+                    *dst = (DWORD64)val;
+                }
+                c->Rip += info.length;
+                atomic_fetch_add_explicit(&rt->stats.veh_fs_emulated, 1, memory_order_relaxed);
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
+        }
+    }
+
+    /* 2. Emulation for Zydis-patched SSE4a INT3 trap sites */
+    if (er->ExceptionCode == EXCEPTION_BREAKPOINT) {
+        for (size_t i = 0; i < rt->modmgr.module_count; ++i) {
+            const LoadedModule *m = &rt->modmgr.modules[i];
+            const CpuPatchStats *ps = &rt->sse4a_patches[i];
+            if (!m->active || !ps->sites) continue;
+            for (size_t s = 0; s < ps->sites_count; ++s) {
+                const CpuPatchSite *site = &ps->sites[s];
+                if (m->base_addr + site->offset == rip) {
+                    M128A *dst = win_ctx_xmm(c, site->dst_xmm);
+                    M128A *src = win_ctx_xmm(c, site->src_xmm);
+                    if (dst) {
+                        uint64_t d[2] = { dst->Low, (uint64_t)dst->High };
+                        uint64_t sr[2] = { src ? src->Low : 0ULL, src ? (uint64_t)src->High : 0ULL };
+                        switch (site->kind) {
+                        case CPU_PATCH_EXTRQ_IMM:
+                            cpu_eval_extrq_imm(d, site->imm_len, site->imm_idx);
+                            break;
+                        case CPU_PATCH_EXTRQ_REG:
+                            cpu_eval_extrq_reg(d, sr);
+                            break;
+                        case CPU_PATCH_INSERTQ_IMM:
+                            cpu_eval_insertq_imm(d, sr, site->imm_len, site->imm_idx);
+                            break;
+                        case CPU_PATCH_INSERTQ_REG:
+                            cpu_eval_insertq_reg(d, sr);
+                            break;
+                        }
+                        dst->Low = d[0];
+                        dst->High = (LONGLONG)d[1];
+                        c->Rip += site->length;
+                        atomic_fetch_add_explicit(&rt->stats.veh_sse4a_emulated, 1, memory_order_relaxed);
+                        return EXCEPTION_CONTINUE_EXECUTION;
+                    }
+                }
+            }
+        }
+    }
+
+    /* 3. Diagnostic dump for fatal exceptions */
+    switch (er->ExceptionCode) {
+    case EXCEPTION_ACCESS_VIOLATION:
+    case EXCEPTION_ILLEGAL_INSTRUCTION:
+    case EXCEPTION_PRIV_INSTRUCTION:
+    case EXCEPTION_INT_DIVIDE_BY_ZERO:
+    case EXCEPTION_STACK_OVERFLOW:
+        atomic_fetch_add_explicit(&rt->stats.veh_unhandled_faults, 1, memory_order_relaxed);
+        dump_fatal_exception(rt, ep);
+        break;
+    default:
+        break;
+    }
+
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+static bool init_win_gs_tls_slots(RuntimeContext *ctx) {
+    DWORD s_tcb = TlsAlloc();
+    DWORD s_can = TlsAlloc();
+    if (s_tcb == TLS_OUT_OF_INDEXES || s_can == TLS_OUT_OF_INDEXES) {
+        if (s_tcb != TLS_OUT_OF_INDEXES) TlsFree(s_tcb);
+        if (s_can != TLS_OUT_OF_INDEXES) TlsFree(s_can);
+        return false;
+    }
+    ctx->tls_tcb_slot = (uint32_t)s_tcb;
+    ctx->tls_canary_slot = (uint32_t)s_can;
+    ctx->tls_slots_valid = true;
+
+    if (s_tcb < 64u && s_can < 64u) {
+        const uintptr_t sentinel_tcb = (uintptr_t)0x13579BDF2468ACE0ULL;
+        const uintptr_t sentinel_can = (uintptr_t)RT_DEFAULT_CANARY;
+        TlsSetValue(s_tcb, (LPVOID)sentinel_tcb);
+        TlsSetValue(s_can, (LPVOID)sentinel_can);
+
+        uint8_t *teb = (uint8_t *)NtCurrentTeb();
+        uint32_t off_tcb = 0x1480u + (uint32_t)s_tcb * 8u;
+        uint32_t off_can = 0x1480u + (uint32_t)s_can * 8u;
+        bool ok = (*(const uintptr_t *)(teb + off_tcb) == sentinel_tcb) &&
+                  (*(const uintptr_t *)(teb + off_can) == sentinel_can);
+
+        TlsSetValue(s_tcb, NULL);
+        TlsSetValue(s_can, NULL);
+
+        if (ok) {
+            ctx->stats.gs_tcb_off = off_tcb;
+            ctx->stats.gs_canary_off = off_can;
+            ctx->stats.gs_fast_path_verified = true;
+            LOG_INFO_MSG(LOG_CAT_HLE,
+                         "Verified Windows GS TLS fast path: tcb=gs:[0x%x] (slot %lu), canary=gs:[0x%x] (slot %lu)",
+                         off_tcb, (unsigned long)s_tcb, off_can, (unsigned long)s_can);
+        } else {
+            LOG_WARN_MSG(LOG_CAT_HLE,
+                         "Windows GS TEB TLS offset verification failed; falling back to VEH FS emulation");
+        }
+    } else {
+        LOG_WARN_MSG(LOG_CAT_HLE,
+                     "TLS slots (%lu, %lu) >= 64; falling back to VEH FS emulation",
+                     (unsigned long)s_tcb, (unsigned long)s_can);
+    }
+    return true;
+}
+#endif
+
+bool runtime_init(RuntimeContext *ctx, const RuntimeConfig *cfg) {
+    if (!ctx) return false;
+    memset(ctx, 0, sizeof(*ctx));
+    if (cfg) ctx->config = *cfg;
+    else runtime_config_default(&ctx->config);
+
+    if (ctx->config.vmem_arena_bytes == 0) ctx->config.vmem_arena_bytes = (size_t)RT_DEFAULT_ARENA_BYTES;
+    if (ctx->config.vmem_direct_bytes == 0) ctx->config.vmem_direct_bytes = RT_DEFAULT_DIRECT_BYTES;
+
+    cpu_detect_features(&ctx->stats.cpu);
+    atomic_init(&ctx->stats.veh_fs_emulated, 0);
+    atomic_init(&ctx->stats.veh_sse4a_emulated, 0);
+    atomic_init(&ctx->stats.veh_unhandled_faults, 0);
+
+#ifdef _WIN32
+    if (!init_win_gs_tls_slots(ctx)) {
+        LOG_ERROR_MSG(LOG_CAT_HLE, "Failed to allocate Windows TLS slots");
+        return false;
+    }
+#endif
+
+    if (hle_vmem_init(&ctx->vmem, ctx->config.vmem_arena_bytes, ctx->config.vmem_direct_bytes) != ORBIS_OK) {
+        LOG_ERROR_MSG(LOG_CAT_VMEM, "Failed to initialize VmemManager");
+        runtime_destroy(ctx);
+        return false;
+    }
+    if (hle_vfs_init(&ctx->vfs) != ORBIS_OK) {
+        LOG_ERROR_MSG(LOG_CAT_VFS, "Failed to initialize VfsContext");
+        runtime_destroy(ctx);
+        return false;
+    }
+    if (!mount_vfs_dirs(ctx)) {
+        runtime_destroy(ctx);
+        return false;
+    }
+    if (hle_video_out_init(&ctx->video_out, 1920, 1080) != ORBIS_OK) {
+        LOG_ERROR_MSG(LOG_CAT_GCN, "Failed to initialize VideoOutState");
+        runtime_destroy(ctx);
+        return false;
+    }
+    pm4_init(&ctx->pm4);
+    hle_gnm_init(&ctx->gnm, &ctx->pm4);
+
+    if (!nid_registry_init(&ctx->registry, 2048)) {
+        LOG_ERROR_MSG(LOG_CAT_LOADER, "Failed to initialize NidRegistry");
+        runtime_destroy(ctx);
+        return false;
+    }
+    size_t hle_count = register_all_hle_symbols(&ctx->registry);
+    LOG_INFO_MSG(LOG_CAT_LOADER, "Registered %zu HLE symbols", hle_count);
+
+    if (!modmgr_init(&ctx->modmgr, &ctx->registry)) {
+        LOG_ERROR_MSG(LOG_CAT_LOADER, "Failed to initialize ModuleManager");
+        runtime_destroy(ctx);
+        return false;
+    }
+
+    hle_runtime_attach(&ctx->vmem, &ctx->vfs);
+    hle_kernel_attach(&ctx->modmgr, &ctx->vmem, &ctx->vfs);
+    hle_video_out_attach(&ctx->video_out);
+    hle_gnm_attach(&ctx->gnm);
+
+    g_active_rt = ctx;
+    hle_thread_set_lifecycle_hooks(runtime_init_current_thread_tcb,
+                                   runtime_teardown_current_thread_tcb);
+
+#ifdef _WIN32
+    if (ctx->config.enable_veh) {
+        ctx->veh_handle = AddVectoredExceptionHandler(1, runtime_veh_handler);
+        if (!ctx->veh_handle) {
+            LOG_WARN_MSG(LOG_CAT_HLE, "AddVectoredExceptionHandler failed");
+        }
+    }
+#endif
+
+    runtime_init_current_thread_tcb();
+    ctx->initialized = true;
+    return true;
+}
+
+bool runtime_prepare_modules(RuntimeContext *ctx) {
+    if (!ctx || !ctx->initialized || !ctx->config.game_dir || !*ctx->config.game_dir) {
+        return false;
+    }
+
+    char p_libc[512], p_fios[512], p_ff[512], p_eboot[512];
+    snprintf(p_libc, sizeof(p_libc), "%s/sce_module/libc.prx", ctx->config.game_dir);
+    snprintf(p_fios, sizeof(p_fios), "%s/sce_module/libSceFios2.prx", ctx->config.game_dir);
+    snprintf(p_ff, sizeof(p_ff), "%s/PS4/ffmpeg.prx", ctx->config.game_dir);
+    snprintf(p_eboot, sizeof(p_eboot), "%s/eboot.bin", ctx->config.game_dir);
+
+    LinkedModuleSpec specs[4] = {
+        { "libc",        p_libc },
+        { "libSceFios2", p_fios },
+        { "ffmpeg",      p_ff },
+        { "eboot",       p_eboot }
+    };
+
+    LinkerOptions opts;
+    linker_options_default(&opts);
+    opts.strict_unresolved = true;
+    opts.apply_protections = false; /* Keep RW until FS->GS & SSE4a patches complete */
+
+    LinkerError lerr = linker_load_and_link_batch(&ctx->modmgr, specs, 4, &opts, &ctx->stats.link);
+    if (lerr != LINKER_OK) {
+        LOG_ERROR_MSG(LOG_CAT_LOADER, "Module batch link failed: %s", linker_error_name(lerr));
+        return false;
+    }
+
+    /* Patch executable PT_LOAD segments (FS->GS and SSE4a if needed), then protect RX/RO/RW. */
+    for (size_t i = 0; i < ctx->modmgr.module_count; ++i) {
+        LoadedModule *mod = &ctx->modmgr.modules[i];
+        if (!mod->active || mod->base_addr == 0) continue;
+
+        for (size_t s = 0; s < mod->segment_count; ++s) {
+            const LoadedSegment *seg = &mod->segments[s];
+            if (seg->type != PT_LOAD || (seg->elf_flags & 1u) == 0 || seg->filesz == 0) continue;
+            uint8_t *code = (uint8_t *)(uintptr_t)(mod->base_addr + seg->vaddr);
+
+            if (ctx->config.patch_fs_to_gs && ctx->stats.gs_fast_path_verified) {
+                CpuFsPatchStats fps;
+                if (!cpu_patch_fs_to_gs_buffer(code, (size_t)seg->filesz,
+                                               ctx->stats.gs_tcb_off,
+                                               ctx->stats.gs_canary_off,
+                                               &fps)) {
+                    LOG_ERROR_MSG(LOG_CAT_LOADER, "FS->GS patch failed for %s", mod->name);
+                    return false;
+                }
+                ctx->stats.fs_patch_total.tcb_sites_patched += fps.tcb_sites_patched;
+                ctx->stats.fs_patch_total.canary_sites_patched += fps.canary_sites_patched;
+                ctx->stats.fs_patch_total.other_fs_sites += fps.other_fs_sites;
+                LOG_INFO_MSG(LOG_CAT_LOADER,
+                             "FS->GS %s: tcb=%zu canary=%zu other=%zu",
+                             mod->name, fps.tcb_sites_patched,
+                             fps.canary_sites_patched, fps.other_fs_sites);
+            }
+
+            if (ctx->config.patch_sse4a && !ctx->stats.cpu.sse4a) {
+                if (!cpu_patch_sse4a_buffer(code, (size_t)seg->filesz, false,
+                                            &ctx->sse4a_patches[i])) {
+                    LOG_ERROR_MSG(LOG_CAT_LOADER, "SSE4a patch failed for %s", mod->name);
+                    return false;
+                }
+            }
+        }
+
+        if (!modmgr_protect_module(mod, true)) {
+            LOG_ERROR_MSG(LOG_CAT_LOADER, "Failed to apply protections for %s", mod->name);
+            return false;
+        }
+    }
+
+    const LoadedModule *eboot = modmgr_find(&ctx->modmgr, "eboot");
+    if (eboot) {
+        ctx->main_tls_filesz = eboot->tls_filesz;
+        ctx->main_tls_memsz = eboot->tls_memsz;
+        ctx->main_tls_align = eboot->tls_align;
+        ctx->main_tls_init_data = eboot->tls_init_data;
+        if (eboot->proc_param_addr != 0) {
+            hle_kernel_set_procparam((void *)(uintptr_t)eboot->proc_param_addr);
+        }
+    }
+
+    /* Rebuild main thread TCB now that eboot's static TLS template is loaded. */
+    runtime_teardown_current_thread_tcb();
+    runtime_init_current_thread_tcb();
+
+    ctx->modules_prepared = true;
+    return true;
+}
+
+typedef PS4_ABI void (*GuestPreinitFn)(void);
+typedef PS4_ABI int32_t (*GuestModuleInitFn)(size_t args, const void *argp, void *unused);
+typedef PS4_ABI void (*GuestStartFn)(const uint64_t *entry_params, void (PS4_ABI *exit_fn)(void));
+
+int runtime_execute_stages(RuntimeContext *ctx, RuntimeBootStage max_stage) {
+    if (!ctx || !ctx->initialized || !ctx->modules_prepared) return -1;
+    if (max_stage == RUNTIME_STAGE_LINK_ONLY) return 0;
+
+    plat_init_guest_fpu();
+
+    /* Stage 1: libc.prx DT_PREINIT_ARRAY + DT_INIT */
+    const LoadedModule *mlibc = modmgr_find(&ctx->modmgr, "libc");
+    if (!mlibc) return -1;
+    if (!ctx->stats.libc_initialized) {
+        if (mlibc->preinit_array_addr != 0 && mlibc->preinit_array_count > 0) {
+            const uint64_t *arr = (const uint64_t *)(uintptr_t)mlibc->preinit_array_addr;
+            for (uint64_t i = 0; i < mlibc->preinit_array_count; ++i) {
+                if (arr[i] == 0) continue;
+                LOG_INFO_MSG(LOG_CAT_LOADER, "Executing libc DT_PREINIT_ARRAY[%llu] @ 0x%llx",
+                             (unsigned long long)i, (unsigned long long)arr[i]);
+                GuestPreinitFn fn = (GuestPreinitFn)(uintptr_t)arr[i];
+                fn();
+            }
+        }
+        if (mlibc->has_init) {
+            LOG_INFO_MSG(LOG_CAT_LOADER, "Executing libc DT_INIT @ 0x%llx",
+                         (unsigned long long)mlibc->init_addr);
+            GuestModuleInitFn init_fn = (GuestModuleInitFn)(uintptr_t)mlibc->init_addr;
+            int32_t rc = init_fn(0, NULL, NULL);
+            LOG_INFO_MSG(LOG_CAT_LOADER, "libc DT_INIT returned %d (0x%x)", rc, (unsigned)rc);
+        }
+        ctx->stats.libc_initialized = true;
+    }
+    if (max_stage <= RUNTIME_STAGE_INIT_LIBC) return 0;
+
+    /* Stage 2: libSceFios2.prx + ffmpeg.prx DT_INIT */
+    const LoadedModule *mfios = modmgr_find(&ctx->modmgr, "libSceFios2");
+    if (mfios && mfios->has_init && !ctx->stats.fios2_initialized) {
+        LOG_INFO_MSG(LOG_CAT_LOADER, "Executing libSceFios2 DT_INIT @ 0x%llx",
+                     (unsigned long long)mfios->init_addr);
+        GuestModuleInitFn init_fn = (GuestModuleInitFn)(uintptr_t)mfios->init_addr;
+        int32_t rc = init_fn(0, NULL, NULL);
+        LOG_INFO_MSG(LOG_CAT_LOADER, "libSceFios2 DT_INIT returned %d (0x%x)", rc, (unsigned)rc);
+        ctx->stats.fios2_initialized = true;
+    }
+    const LoadedModule *mff = modmgr_find(&ctx->modmgr, "ffmpeg");
+    if (mff && mff->has_init && !ctx->stats.ffmpeg_initialized) {
+        LOG_INFO_MSG(LOG_CAT_LOADER, "Executing ffmpeg DT_INIT @ 0x%llx",
+                     (unsigned long long)mff->init_addr);
+        GuestModuleInitFn init_fn = (GuestModuleInitFn)(uintptr_t)mff->init_addr;
+        int32_t rc = init_fn(0, NULL, NULL);
+        LOG_INFO_MSG(LOG_CAT_LOADER, "ffmpeg DT_INIT returned %d (0x%x)", rc, (unsigned)rc);
+        ctx->stats.ffmpeg_initialized = true;
+    }
+    if (max_stage <= RUNTIME_STAGE_INIT_PRXS) return 0;
+
+    /* Stage 3: eboot.bin _start(entry_params, guest_exit_callback) */
+    const LoadedModule *meboot = modmgr_find(&ctx->modmgr, "eboot");
+    if (!meboot || meboot->entry_addr == 0) return -1;
+
+    uint64_t entry_params[4] = {
+        1ULL,
+        (uint64_t)(uintptr_t)"/app0/eboot.bin",
+        0ULL,
+        0ULL
+    };
+    g_guest_exit_code = 0;
+    if (setjmp(g_guest_exit_jmp) == 0) {
+        g_guest_exit_armed = true;
+        ctx->stats.eboot_entered = true;
+        LOG_INFO_MSG(LOG_CAT_LOADER, "Entering eboot _start @ 0x%llx",
+                     (unsigned long long)meboot->entry_addr);
+        GuestStartFn start_fn = (GuestStartFn)(uintptr_t)meboot->entry_addr;
+        start_fn(entry_params, guest_exit_callback);
+        g_guest_exit_armed = false;
+    } else {
+        g_guest_exit_armed = false;
+    }
+    return g_guest_exit_code;
+}
+
+void runtime_destroy(RuntimeContext *ctx) {
+    if (!ctx) return;
+
+#ifdef _WIN32
+    if (ctx->veh_handle) {
+        RemoveVectoredExceptionHandler(ctx->veh_handle);
+        ctx->veh_handle = NULL;
+    }
+#endif
+
+    hle_thread_set_lifecycle_hooks(NULL, NULL);
+    runtime_teardown_current_thread_tcb();
+
+    for (size_t i = 0; i < MLB17_MAX_MODULES; ++i) {
+        cpu_patch_stats_destroy(&ctx->sse4a_patches[i]);
+    }
+
+    modmgr_destroy(&ctx->modmgr);
+    nid_registry_destroy(&ctx->registry);
+    hle_video_out_destroy(&ctx->video_out);
+    hle_vfs_destroy(&ctx->vfs);
+    hle_vmem_destroy(&ctx->vmem);
+
+#ifdef _WIN32
+    if (ctx->tls_slots_valid) {
+        TlsFree(ctx->tls_tcb_slot);
+        TlsFree(ctx->tls_canary_slot);
+        ctx->tls_slots_valid = false;
+    }
+#endif
+
+    if (g_active_rt == ctx) g_active_rt = NULL;
+    ctx->initialized = false;
+    ctx->modules_prepared = false;
+}

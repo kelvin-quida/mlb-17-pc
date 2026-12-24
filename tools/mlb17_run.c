@@ -1,0 +1,116 @@
+#include "core/log.h"
+#include "runtime/runtime.h"
+
+#include <stdio.h>
+#include <string.h>
+
+static bool parse_stage(const char *s, RuntimeBootStage *out) {
+    if (strcmp(s, "link") == 0)  { *out = RUNTIME_STAGE_LINK_ONLY; return true; }
+    if (strcmp(s, "libc") == 0)  { *out = RUNTIME_STAGE_INIT_LIBC; return true; }
+    if (strcmp(s, "prx") == 0)   { *out = RUNTIME_STAGE_INIT_PRXS; return true; }
+    if (strcmp(s, "eboot") == 0) { *out = RUNTIME_STAGE_RUN_EBOOT; return true; }
+    return false;
+}
+
+static bool parse_log_level(const char *s, LogLevel *out) {
+    if (strcmp(s, "debug") == 0) { *out = LOG_DEBUG; return true; }
+    if (strcmp(s, "info") == 0)  { *out = LOG_INFO;  return true; }
+    if (strcmp(s, "warn") == 0)  { *out = LOG_WARN;  return true; }
+    if (strcmp(s, "error") == 0) { *out = LOG_ERROR; return true; }
+    return false;
+}
+
+int main(int argc, char **argv) {
+    if (argc < 2) {
+        fprintf(stderr,
+                "Usage: %s <ps4_game_dir> [--user-dir <dir>] "
+                "[--stage link|libc|prx|eboot] [--log debug|info|warn|error] [--no-fs-patch]\n",
+                argc > 0 ? argv[0] : "mlb17-run");
+        return 2;
+    }
+
+    RuntimeConfig cfg;
+    runtime_config_default(&cfg);
+    cfg.game_dir = argv[1];
+    cfg.user_data_dir = "mlb17_userdata";
+    LogLevel log_level = LOG_INFO;
+
+    for (int i = 2; i < argc; ++i) {
+        if (strcmp(argv[i], "--user-dir") == 0 && i + 1 < argc) {
+            cfg.user_data_dir = argv[++i];
+        } else if (strcmp(argv[i], "--stage") == 0 && i + 1 < argc) {
+            if (!parse_stage(argv[++i], &cfg.max_stage)) {
+                fprintf(stderr, "Invalid --stage value: %s\n", argv[i]);
+                return 2;
+            }
+        } else if (strcmp(argv[i], "--log") == 0 && i + 1 < argc) {
+            if (!parse_log_level(argv[++i], &log_level)) {
+                fprintf(stderr, "Invalid --log value: %s\n", argv[i]);
+                return 2;
+            }
+        } else if (strcmp(argv[i], "--no-fs-patch") == 0) {
+            cfg.patch_fs_to_gs = false;
+        } else {
+            fprintf(stderr, "Unknown argument: %s\n", argv[i]);
+            return 2;
+        }
+    }
+
+    log_init(log_level, false);
+
+    RuntimeContext rt;
+    if (!runtime_init(&rt, &cfg)) {
+        fprintf(stderr, "runtime_init failed\n");
+        return 1;
+    }
+
+    printf("=== MLB17 RUNTIME RUNNER ===\n");
+    printf("CPU        : %s sse4a=%d avx2=%d bmi1=%d movbe=%d popcnt=%d lzcnt=%d\n",
+           rt.stats.cpu.vendor,
+           rt.stats.cpu.sse4a ? 1 : 0,
+           rt.stats.cpu.avx2 ? 1 : 0,
+           rt.stats.cpu.bmi1 ? 1 : 0,
+           rt.stats.cpu.movbe ? 1 : 0,
+           rt.stats.cpu.popcnt ? 1 : 0,
+           rt.stats.cpu.lzcnt ? 1 : 0);
+    printf("GS TLS     : verified=%d tcb=gs:[0x%x] canary=gs:[0x%x] patch_fs=%d\n",
+           rt.stats.gs_fast_path_verified ? 1 : 0,
+           rt.stats.gs_tcb_off,
+           rt.stats.gs_canary_off,
+           cfg.patch_fs_to_gs ? 1 : 0);
+    printf("VFS        : /app0=%s (RO), user_dir=%s (RW)\n",
+           cfg.game_dir, cfg.user_data_dir);
+
+    if (!runtime_prepare_modules(&rt)) {
+        fprintf(stderr, "runtime_prepare_modules failed\n");
+        runtime_destroy(&rt);
+        return 1;
+    }
+
+    printf("Modules    : linked=%zu/4 relocs=%zu/%zu unres=%zu\n",
+           rt.stats.link.modules_linked,
+           rt.stats.link.totals.applied,
+           rt.stats.link.totals.total,
+           rt.stats.link.totals.unresolved_count);
+    printf("FS->GS     : tcb_sites=%zu canary_sites=%zu other_fs=%zu\n",
+           rt.stats.fs_patch_total.tcb_sites_patched,
+           rt.stats.fs_patch_total.canary_sites_patched,
+           rt.stats.fs_patch_total.other_fs_sites);
+    fflush(stdout);
+
+    int rc = runtime_execute_stages(&rt, cfg.max_stage);
+
+    printf("Stages     : libc=%d fios2=%d ffmpeg=%d eboot_entered=%d rc=%d\n",
+           rt.stats.libc_initialized ? 1 : 0,
+           rt.stats.fios2_initialized ? 1 : 0,
+           rt.stats.ffmpeg_initialized ? 1 : 0,
+           rt.stats.eboot_entered ? 1 : 0,
+           rc);
+    printf("VEH Stats  : fs_emulated=%llu sse4a_emulated=%llu unhandled_faults=%llu\n",
+           (unsigned long long)atomic_load(&rt.stats.veh_fs_emulated),
+           (unsigned long long)atomic_load(&rt.stats.veh_sse4a_emulated),
+           (unsigned long long)atomic_load(&rt.stats.veh_unhandled_faults));
+
+    runtime_destroy(&rt);
+    return (rc == 0) ? 0 : 1;
+}

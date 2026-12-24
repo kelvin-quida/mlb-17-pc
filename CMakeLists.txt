@@ -149,6 +149,15 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/cpu/cpu_patch.c" AND TARGET Zydis)
     target_link_libraries(mlb17_cpu PUBLIC mlb17_core Zydis)
 endif()
 
+# Runtime bootstrap, TCB/FS->GS patching, and VEH diagnostics library
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/runtime.c" AND TARGET mlb17_cpu)
+    add_library(mlb17_runtime STATIC
+        src/runtime/runtime.c
+    )
+    target_include_directories(mlb17_runtime PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(mlb17_runtime PUBLIC mlb17_hle mlb17_cpu mlb17_loader mlb17_core)
+endif()
+
 # PM4 command processor library (shared cleanly between HLE GnmDriver and GPU backend)
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/pm4.c")
     add_library(mlb17_pm4 STATIC
@@ -206,6 +215,12 @@ endif()
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/mlb17_inspect.c")
     add_executable(mlb17-inspect tools/mlb17_inspect.c)
     target_link_libraries(mlb17-inspect PRIVATE mlb17_hle mlb17_loader mlb17_core)
+endif()
+
+# Instrumented boot bring-up runner (Phase 3.2+)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/mlb17_run.c" AND TARGET mlb17_runtime)
+    add_executable(mlb17-run tools/mlb17_run.c)
+    target_link_libraries(mlb17-run PRIVATE mlb17_runtime mlb17_hle mlb17_cpu mlb17_loader mlb17_core)
 endif()
 
 # Automated tests
@@ -288,6 +303,12 @@ if(MLB17_BUILD_TESTS)
         add_executable(test_cpu_patch_zydis tests/test_cpu_patch_zydis.c)
         target_link_libraries(test_cpu_patch_zydis PRIVATE mlb17_cpu mlb17_loader mlb17_core)
         add_test(NAME cpu_patch_zydis COMMAND test_cpu_patch_zydis)
+    endif()
+
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_runtime_boot.c" AND TARGET mlb17_runtime)
+        add_executable(test_runtime_boot tests/test_runtime_boot.c)
+        target_link_libraries(test_runtime_boot PRIVATE mlb17_runtime mlb17_hle mlb17_cpu mlb17_loader mlb17_core)
+        add_test(NAME runtime_boot COMMAND test_runtime_boot)
     endif()
 
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_video_core_sirit_vma.cpp" AND TARGET sirit)

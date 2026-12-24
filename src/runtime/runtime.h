@@ -1,0 +1,104 @@
+#ifndef MLB17_RUNTIME_H
+#define MLB17_RUNTIME_H
+
+#include "cpu/cpu_patch.h"
+#include "gpu/pm4.h"
+#include "hle/gnm_driver.h"
+#include "hle/vfs.h"
+#include "hle/video_out.h"
+#include "hle/vmem.h"
+#include "loader/linker.h"
+#include "loader/module_manager.h"
+#include "loader/nid.h"
+
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef enum RuntimeBootStage {
+    RUNTIME_STAGE_LINK_ONLY = 0,
+    RUNTIME_STAGE_INIT_LIBC = 1,
+    RUNTIME_STAGE_INIT_PRXS = 2,
+    RUNTIME_STAGE_RUN_EBOOT = 3
+} RuntimeBootStage;
+
+typedef struct RuntimeConfig {
+    const char *game_dir;
+    const char *user_data_dir;
+    size_t vmem_arena_bytes;
+    uint64_t vmem_direct_bytes;
+    bool patch_fs_to_gs;
+    bool patch_sse4a;
+    bool enable_veh;
+    RuntimeBootStage max_stage;
+} RuntimeConfig;
+
+typedef struct RuntimeStats {
+    CpuFeatures cpu;
+    LinkPlanResult link;
+    CpuFsPatchStats fs_patch_total;
+    uint32_t gs_tcb_off;
+    uint32_t gs_canary_off;
+    bool gs_fast_path_verified;
+    _Atomic uint64_t veh_fs_emulated;
+    _Atomic uint64_t veh_sse4a_emulated;
+    _Atomic uint64_t veh_unhandled_faults;
+    bool libc_initialized;
+    bool fios2_initialized;
+    bool ffmpeg_initialized;
+    bool eboot_entered;
+} RuntimeStats;
+
+typedef struct RuntimeContext {
+    RuntimeConfig config;
+    RuntimeStats stats;
+
+    NidRegistry registry;
+    ModuleManager modmgr;
+    VmemManager vmem;
+    VfsContext vfs;
+    VideoOutState video_out;
+    Pm4Processor pm4;
+    GnmDriverState gnm;
+
+    CpuPatchStats sse4a_patches[MLB17_MAX_MODULES];
+
+    uint64_t main_tls_filesz;
+    uint64_t main_tls_memsz;
+    uint64_t main_tls_align;
+    const uint8_t *main_tls_init_data;
+
+    uint32_t tls_tcb_slot;
+    uint32_t tls_canary_slot;
+    bool tls_slots_valid;
+    void *veh_handle;
+
+    bool modules_prepared;
+    bool initialized;
+} RuntimeContext;
+
+void runtime_config_default(RuntimeConfig *cfg);
+
+bool runtime_init(RuntimeContext *ctx, const RuntimeConfig *cfg);
+bool runtime_prepare_modules(RuntimeContext *ctx);
+int runtime_execute_stages(RuntimeContext *ctx, RuntimeBootStage max_stage);
+void runtime_destroy(RuntimeContext *ctx);
+
+void runtime_init_current_thread_tcb(void);
+void runtime_teardown_current_thread_tcb(void);
+void *runtime_current_tcb(void);
+uint64_t runtime_current_canary(void);
+
+void runtime_format_addr(const RuntimeContext *ctx, uint64_t addr, char *out, size_t cap);
+PS4_ABI void runtime_unresolved_import_trap(void);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* MLB17_RUNTIME_H */

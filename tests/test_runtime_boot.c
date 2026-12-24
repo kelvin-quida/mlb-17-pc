@@ -1,0 +1,237 @@
+#include "core/log.h"
+#include "core/orbis_error.h"
+#include "core/platform.h"
+#include "cpu/cpu_patch.h"
+#include "hle/thread.h"
+#include "hle/vfs.h"
+#include "runtime/runtime.h"
+#include "test_check.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifdef _WIN32
+#include <direct.h>
+#define test_rmdir(p) _rmdir(p)
+#define test_mkdir(p) _mkdir(p)
+#else
+#include <unistd.h>
+#define test_rmdir(p) rmdir(p)
+#define test_mkdir(p) mkdir((p), 0755)
+#endif
+
+typedef PS4_ABI uint64_t (*ReadQwordFn)(void);
+
+static void cleanup_user_dir(const char *root) {
+    char p[512];
+    static const char *const k_dirs[] = { "savedata0", "temp0", "download0", "download1" };
+    for (size_t i = 0; i < 4; ++i) {
+        snprintf(p, sizeof(p), "%s/%s", root, k_dirs[i]);
+        (void)test_rmdir(p);
+    }
+    (void)test_rmdir(root);
+}
+
+static void test_cpu_fs_helpers(void) {
+    /* mov rax, fs:[0x0]; mov rcx, fs:[0x28]; mov rdx, fs:[0x10];
+     * 12-byte TLS-relaxed `66 66 66 mov rax, fs:[0x0]`; ret */
+    uint8_t code[] = {
+        0x64, 0x48, 0x8B, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00,
+        0x64, 0x48, 0x8B, 0x0C, 0x25, 0x28, 0x00, 0x00, 0x00,
+        0x64, 0x48, 0x8B, 0x14, 0x25, 0x10, 0x00, 0x00, 0x00,
+        0x66, 0x66, 0x66, 0x64, 0x48, 0x8B, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00,
+        0xC3
+    };
+
+    CpuFsAccessInfo ai;
+    TEST_CHECK(cpu_decode_fs_access(code, sizeof(code), &ai));
+    TEST_CHECK(ai.valid && ai.length == 9 && ai.dst_gpr == 0 && ai.access_bits == 64 && ai.disp == 0);
+
+    TEST_CHECK(cpu_decode_fs_access(code + 9, sizeof(code) - 9, &ai));
+    TEST_CHECK(ai.valid && ai.length == 9 && ai.dst_gpr == 1 && ai.access_bits == 64 && ai.disp == 0x28);
+
+    char dis[128];
+    uint8_t ilen = 0;
+    TEST_CHECK(cpu_format_instruction(code, sizeof(code), 0x1000, dis, sizeof(dis), &ilen));
+    TEST_CHECK(ilen == 9 && strncmp(dis, "mov rax", 7) == 0);
+
+    CpuFsPatchStats stats;
+    TEST_CHECK(cpu_patch_fs_to_gs_buffer(code, sizeof(code), 0x1500u, 0x1508u, &stats));
+    TEST_CHECK(stats.tcb_sites_patched == 2u);
+    TEST_CHECK(stats.canary_sites_patched == 1u);
+    TEST_CHECK(stats.other_fs_sites == 1u);
+    TEST_CHECK(code[0] == 0x65u);
+    TEST_CHECK(code[9] == 0x65u);
+    TEST_CHECK(code[18] == 0x64u); /* unpatched disp=0x10 */
+    TEST_CHECK(code[27] == 0x66u && code[30] == 0x65u); /* TLS-relaxed prefix preserved, 0x64->0x65 */
+
+    uint32_t d0 = 0, d1 = 0, d2 = 0;
+    memcpy(&d0, code + 5, 4);
+    memcpy(&d1, code + 14, 4);
+    memcpy(&d2, code + 35, 4);
+    TEST_CHECK(d0 == 0x1500u && d1 == 0x1508u && d2 == 0x1500u);
+}
+
+typedef struct WorkerTcbCtx {
+    ReadQwordFn fn;
+    uint64_t tcb_val;
+    uint64_t tcb_self;
+} WorkerTcbCtx;
+
+static PS4_ABI void *worker_tcb_entry(void *arg) {
+    WorkerTcbCtx *wc = (WorkerTcbCtx *)arg;
+    wc->tcb_val = wc->fn();
+    wc->tcb_self = wc->tcb_val ? *(const uint64_t *)(uintptr_t)wc->tcb_val : 0ULL;
+    return wc;
+}
+
+static void test_runtime_gs_veh_and_vfs(void) {
+    const char *app_dir = "mlb17_test_rt_app";
+    const char *usr_dir = "mlb17_test_rt_usr";
+    cleanup_user_dir(usr_dir);
+    (void)test_rmdir(app_dir);
+    TEST_CHECK(test_mkdir(app_dir) == 0);
+
+    RuntimeConfig cfg;
+    runtime_config_default(&cfg);
+    cfg.game_dir = app_dir;
+    cfg.user_data_dir = usr_dir;
+    cfg.vmem_arena_bytes = 64u * 1024u * 1024u;
+    cfg.vmem_direct_bytes = 64u * 1024u * 1024u;
+
+    RuntimeContext rt;
+    TEST_CHECK(runtime_init(&rt, &cfg));
+    TEST_CHECK(rt.stats.gs_fast_path_verified);
+    TEST_CHECK(rt.stats.gs_tcb_off >= 0x1480u && rt.stats.gs_canary_off >= 0x1480u);
+
+    /* VFS: /app0 must reject writes (RO), /temp0 must allow write+read+unlink (RW) */
+    TEST_CHECK(hle_vfs_open(&rt.vfs, "/app0/should_fail.bin",
+                            ORBIS_O_WRONLY | ORBIS_O_CREAT, 0644) < 0);
+    int32_t fd = hle_vfs_open(&rt.vfs, "/temp0/rt_probe.bin",
+                              ORBIS_O_RDWR | ORBIS_O_CREAT | ORBIS_O_TRUNC, 0644);
+    TEST_CHECK(fd >= 3);
+    const char msg[] = "mlb17-rt";
+    TEST_CHECK(hle_vfs_write(&rt.vfs, fd, msg, sizeof(msg)) == (int64_t)sizeof(msg));
+    TEST_CHECK(hle_vfs_lseek(&rt.vfs, fd, 0, ORBIS_SEEK_SET) == 0);
+    char rbuf[16] = {0};
+    TEST_CHECK(hle_vfs_read(&rt.vfs, fd, rbuf, sizeof(msg)) == (int64_t)sizeof(msg));
+    TEST_CHECK(strcmp(rbuf, msg) == 0);
+    TEST_CHECK(hle_vfs_close(&rt.vfs, fd) == ORBIS_OK);
+    TEST_CHECK(hle_vfs_unlink(&rt.vfs, "/temp0/rt_probe.bin") == ORBIS_OK);
+
+    /* Execute real x86-64 code on an RX page:
+     *   @0x00: patched mov rax, fs:[0x0]; ret
+     *   @0x10: patched mov rax, fs:[0x28]; ret
+     *   @0x20: UNPATCHED mov rax, fs:[0x0]; ret  (VEH fallback test)
+     */
+    uint8_t *page = (uint8_t *)plat_vm_reserve(NULL, MLB17_HOST_PAGE_SIZE);
+    TEST_CHECK(page != NULL);
+    TEST_CHECK(plat_vm_commit(page, MLB17_HOST_PAGE_SIZE, PLAT_PROT_READ | PLAT_PROT_WRITE));
+    static const uint8_t k_fs0[]  = { 0x64, 0x48, 0x8B, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00, 0xC3 };
+    static const uint8_t k_fs28[] = { 0x64, 0x48, 0x8B, 0x04, 0x25, 0x28, 0x00, 0x00, 0x00, 0xC3 };
+    memcpy(page + 0x00, k_fs0, sizeof(k_fs0));
+    memcpy(page + 0x10, k_fs28, sizeof(k_fs28));
+    memcpy(page + 0x20, k_fs0, sizeof(k_fs0));
+
+    CpuFsPatchStats fps;
+    TEST_CHECK(cpu_patch_fs_to_gs_buffer(page, 0x20, rt.stats.gs_tcb_off, rt.stats.gs_canary_off, &fps));
+    TEST_CHECK(fps.tcb_sites_patched == 1u && fps.canary_sites_patched == 1u);
+    TEST_CHECK(plat_vm_protect(page, MLB17_HOST_PAGE_SIZE, PLAT_PROT_READ | PLAT_PROT_EXEC));
+
+    ReadQwordFn fn_tcb_fast    = (ReadQwordFn)(uintptr_t)(page + 0x00);
+    ReadQwordFn fn_canary_fast = (ReadQwordFn)(uintptr_t)(page + 0x10);
+    ReadQwordFn fn_tcb_veh     = (ReadQwordFn)(uintptr_t)(page + 0x20);
+
+    uint64_t main_tcb = (uint64_t)(uintptr_t)runtime_current_tcb();
+    TEST_CHECK(main_tcb != 0);
+    TEST_CHECK(fn_tcb_fast() == main_tcb);
+    TEST_CHECK(fn_canary_fast() == runtime_current_canary());
+    TEST_CHECK(atomic_load(&rt.stats.veh_fs_emulated) == 0u);
+
+    /* Unpatched FS access must be transparently emulated by VEH */
+    TEST_CHECK(fn_tcb_veh() == main_tcb);
+    TEST_CHECK(atomic_load(&rt.stats.veh_fs_emulated) == 1u);
+
+    /* Spawn a guest thread and confirm distinct Variant II TCB via lifecycle hook */
+    WorkerTcbCtx wc = { fn_tcb_fast, 0, 0 };
+    HleThreadHandle *th = NULL;
+    TEST_CHECK(hle_thread_create(&th, worker_tcb_entry, &wc, "tcb_worker") == ORBIS_OK);
+    TEST_CHECK(hle_thread_join(th, NULL) == ORBIS_OK);
+    TEST_CHECK(wc.tcb_val != 0 && wc.tcb_val != main_tcb);
+    TEST_CHECK(wc.tcb_self == wc.tcb_val);
+
+    TEST_CHECK(plat_vm_release(page, MLB17_HOST_PAGE_SIZE));
+    runtime_destroy(&rt);
+    cleanup_user_dir(usr_dir);
+    (void)test_rmdir(app_dir);
+}
+
+static void test_optional_live_mlb17_prepare(void) {
+    const char *game_dir = getenv("MLB17_GAME_DIR");
+    if (!game_dir || !*game_dir) {
+        LOG_INFO_MSG(LOG_CAT_LOADER, "MLB17_GAME_DIR not set; skipping live runtime prepare test");
+        return;
+    }
+
+    const char *usr_dir = "mlb17_test_live_usr";
+    cleanup_user_dir(usr_dir);
+
+    RuntimeConfig cfg;
+    runtime_config_default(&cfg);
+    cfg.game_dir = game_dir;
+    cfg.user_data_dir = usr_dir;
+
+    RuntimeContext rt;
+    TEST_CHECK(runtime_init(&rt, &cfg));
+    TEST_CHECK(runtime_prepare_modules(&rt));
+
+    TEST_CHECK(rt.stats.link.modules_linked == 4u);
+    TEST_CHECK(rt.stats.link.totals.unresolved_count == 0u);
+    TEST_CHECK(rt.stats.fs_patch_total.tcb_sites_patched >= 3400u);
+    TEST_CHECK(rt.stats.fs_patch_total.canary_sites_patched >= 130u);
+
+    const LoadedModule *eboot = modmgr_find(&rt.modmgr, "eboot");
+    TEST_CHECK(eboot != NULL);
+
+    /* Confirm RX on PH[0] and RO on PT_SCE_RELRO */
+    PlatVmRegionInfo vi;
+    TEST_CHECK(plat_vm_query((const void *)(uintptr_t)eboot->base_addr, &vi));
+    TEST_CHECK(vi.committed && vi.prot == (PLAT_PROT_READ | PLAT_PROT_EXEC));
+    for (size_t s = 0; s < eboot->segment_count; ++s) {
+        if (eboot->segments[s].type == PT_SCE_RELRO) {
+            void *p = (void *)(uintptr_t)(eboot->base_addr + eboot->segments[s].vaddr);
+            TEST_CHECK(plat_vm_query(p, &vi));
+            TEST_CHECK(vi.committed && vi.prot == PLAT_PROT_READ);
+        }
+    }
+
+    char sym[128];
+    runtime_format_addr(&rt, eboot->entry_addr, sym, sizeof(sym));
+    TEST_CHECK(strcmp(sym, "eboot+0xa0") == 0);
+
+    char dis[128];
+    uint8_t ilen = 0;
+    TEST_CHECK(cpu_format_instruction((const uint8_t *)(uintptr_t)eboot->entry_addr, 15,
+                                      eboot->entry_addr, dis, sizeof(dis), &ilen));
+    TEST_CHECK(strncmp(dis, "push rbp", 8) == 0);
+
+    LOG_INFO_MSG(LOG_CAT_LOADER,
+                 "Live runtime prepare PASSED: fs_tcb=%zu fs_canary=%zu other_fs=%zu entry='%s'",
+                 rt.stats.fs_patch_total.tcb_sites_patched,
+                 rt.stats.fs_patch_total.canary_sites_patched,
+                 rt.stats.fs_patch_total.other_fs_sites,
+                 dis);
+
+    runtime_destroy(&rt);
+    cleanup_user_dir(usr_dir);
+}
+
+int main(void) {
+    log_init(LOG_INFO, false);
+    test_cpu_fs_helpers();
+    test_runtime_gs_veh_and_vfs();
+    test_optional_live_mlb17_prepare();
+    LOG_INFO_MSG(LOG_CAT_LOADER, "test_runtime_boot PASSED");
+    return 0;
+}

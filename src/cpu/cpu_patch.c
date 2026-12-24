@@ -174,24 +174,30 @@ bool cpu_patch_fs_to_gs_buffer(uint8_t *code, size_t size,
             ops[1].mem.segment == ZYDIS_REGISTER_FS &&
             ops[1].mem.base == ZYDIS_REGISTER_NONE &&
             ops[1].mem.index == ZYDIS_REGISTER_NONE &&
-            ins.length == 9 &&
-            code[offset] == 0x64u &&
             ins.raw.disp.size == 32 &&
-            (size_t)ins.raw.disp.offset + 4u <= 9u) {
-            int64_t disp = ops[1].mem.disp.has_displacement ? ops[1].mem.disp.value : 0;
-            uint32_t new_disp = 0;
-            if (disp == 0x0 && gs_tcb_off != 0) {
-                new_disp = gs_tcb_off;
-                out->tcb_sites_patched++;
-                patched = true;
-            } else if (disp == 0x28 && gs_canary_off != 0) {
-                new_disp = gs_canary_off;
-                out->canary_sites_patched++;
-                patched = true;
+            (size_t)ins.raw.disp.offset + 4u <= ins.length) {
+            /* Skip optional 0x66 padding prefixes (e.g. 12-byte GD->LE TLS relaxation
+             * `66 66 66 64 48 8b 04 25 00 00 00 00` emitted by Clang/LLD on PS4). */
+            size_t fs_pos = offset;
+            while (fs_pos < offset + ins.raw.disp.offset && code[fs_pos] == 0x66u) {
+                fs_pos++;
             }
-            if (patched) {
-                code[offset] = 0x65u; /* FS override (0x64) -> GS override (0x65) */
-                memcpy(code + offset + ins.raw.disp.offset, &new_disp, sizeof(new_disp));
+            if (fs_pos < offset + ins.raw.disp.offset && code[fs_pos] == 0x64u) {
+                int64_t disp = ops[1].mem.disp.has_displacement ? ops[1].mem.disp.value : 0;
+                uint32_t new_disp = 0;
+                if (disp == 0x0 && gs_tcb_off != 0) {
+                    new_disp = gs_tcb_off;
+                    out->tcb_sites_patched++;
+                    patched = true;
+                } else if (disp == 0x28 && gs_canary_off != 0) {
+                    new_disp = gs_canary_off;
+                    out->canary_sites_patched++;
+                    patched = true;
+                }
+                if (patched) {
+                    code[fs_pos] = 0x65u; /* FS override (0x64) -> GS override (0x65) */
+                    memcpy(code + offset + ins.raw.disp.offset, &new_disp, sizeof(new_disp));
+                }
             }
         }
 

@@ -120,6 +120,23 @@ Implemented in `src/loader/{self_elf,module_manager,linker}.{h,c}` with CLI supp
   - `eboot.bin` (209.82 MiB): `RELATIVE=45318`, `R_X86_64_64=172`, `JUMP_SLOT=714`, `DTPMOD64=0` (`total=46204`, `unresolved=0`)
   - **Grand total: `59,384` relocations applied, `0` unresolved, `0` unsupported, `0` OOB.**
 
+### Phase 3.2 — Instrumented Boot Runner (`mlb17-run.exe`), Guest TCB/FS→GS & VEH **[VERIFIED]**
+
+Implemented in `src/cpu/cpu_patch.{h,c}`, `src/hle/thread.{h,c}`, `src/runtime/runtime.{h,c}`, and `tools/mlb17_run.c`, verified by `tests/test_runtime_boot.c`:
+
+- **Windows GS TEB TLS fast path**: `TlsAlloc()` slots `< 64` are dynamically verified against `NtCurrentTeb() + 0x1480 + slot * 8` (`gs:[0x1488]` for TCB, `gs:[0x1490]` for stack canary on the test run).
+- **Zydis `%fs:`→`%gs:` in-place patcher**: handles both 9-byte `mov r64, fs:[0x0/0x28]` and 12-byte Clang/LLD GD→LE TLS-relaxed `66 66 66 64 48 8b 04 25 00 00 00 00` sequences (preserving `0x66` prefixes and rewriting only `0x64`→`0x65` and disp32):
+  - `eboot.bin`: **3,499/3,499** `fs:[0x0]` TCB sites patched (100% of TLS-relaxed sites).
+  - `PS4/ffmpeg.prx`: **134/134** `fs:[0x28]` stack canary sites patched.
+  - `libc.prx` / `libSceFios2.prx`: `0` TCB/canary sites (`other_fs` reflects non-code bytes in `PH[0]` `.rodata`).
+- **Variant II TCB & HLE thread lifecycle hooks**: allocates static TLS immediately before `%fs:0` (`tcb - static_sz`), stores self-pointer at `tcb+0x0` and canary `0x595E9FBD94FDA700` at `tcb+0x28`, automatically initialized/torn down for every guest thread via `hle_thread_set_lifecycle_hooks`.
+- **VEH fallback & crash dumper**: emulates any unpatched `mov r64/r32, fs:[disp]` and SSE4a INT3 sites, and prints full register/stack/Zydis-disassembled diagnostics with `module+offset` resolution on fatal faults.
+- **Live MLB 17 boot probe results (`D:\mlb17\CUSA06387`, `--stage libc`)**:
+  - `libc.prx` `DT_PREINIT_ARRAY[0]` executed and returned cleanly.
+  - `libc.prx` `DT_INIT` executed and called into `eboot`'s custom allocator (`user_malloc_init` export).
+  - First real runtime fault captured cleanly by VEH: `EXCEPTION_ACCESS_VIOLATION` (`WRITE` at `0x6b0`) at **`eboot+0x535b07`** (`mov [rax+0x6B0], rdx`, `RAX=0`, `RDX="Persiste"`, `RBX=0xd3e00000`, `RDI=0x2795de00000`, stack canary `0x595e9fbd94fda700` intact).
+  - **[HYPOTHESIS]** `eboot+0x535b07` dereferences `RAX=0` returned from an earlier allocation/init step inside `eboot`'s custom `"Persistent"` heap (`~0xd3e00000` requested — likely related to `sceKernelGetDirectMemorySize` / `allocate_direct_memory` exceeding our 4 GiB cap or a `malloc` pool contract). Must be investigated by disassembling `eboot+0x535b07` and tracing `libkernel` direct memory calls in Phase 3.3 (zero speculative patches applied).
+
 ---
 
 ## 5. Proposed Modular Architecture
