@@ -17,6 +17,30 @@ static bool always_unmapped(void *ctx, uintptr_t addr, uint64_t size) {
     return false;
 }
 
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
+static bool always_mapped(void *ctx, uintptr_t addr, uint64_t size) {
+    (void)ctx;
+    if (addr < 0x10000ULL || size == 0u) return false;
+#ifdef _WIN32
+    uintptr_t cur = addr;
+    uintptr_t end = addr + static_cast<uintptr_t>(size);
+    while (cur < end) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (VirtualQuery(reinterpret_cast<const void *>(cur), &mbi, sizeof(mbi)) == 0) return false;
+        if (mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0) return false;
+        uintptr_t next = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+        if (next <= cur) return false;
+        cur = next;
+    }
+    return true;
+#else
+    return true;
+#endif
+}
+
 static void validate_spv(const uint32_t *words, size_t count, const char *tag) {
 #ifdef MLB17_SPIRV_VAL_PATH
     char path[128];
@@ -106,11 +130,15 @@ static void test_graphics_and_fxbps4_recompilation(void) {
         std::fclose(fp);
         TEST_CHECK(rd == buf.size());
 
-        FxbShaderEntry entries[32]{};
-        size_t n = fxbps4_extract_shaders(buf.data(), buf.size(), entries, 32);
+        FxbShaderEntry entries[160]{};
+        size_t n = fxbps4_extract_shaders(buf.data(), buf.size(), entries, 160);
         TEST_CHECK(n > 0);
+        size_t checked = 0;
         size_t ok_count = 0;
         for (size_t i = 0; i < n; ++i) {
+            /* Validate first 32 shaders plus BinkOpaque VS/PS (indices 130, 131) and BinkAlpha PS (81). */
+            if (i >= 32u && i != 81u && i != 130u && i != 131u) continue;
+            checked++;
             const uint32_t *code = reinterpret_cast<const uint32_t *>(buf.data() + entries[i].code_offset);
             /* Stage hint 0x45 = VS, 0x41 = PS in PSSL OrbShdr */
             GcnStage st = (entries[i].stage_hint == 0x45u) ? GCN_STAGE_VS : GCN_STAGE_PS;
@@ -126,9 +154,9 @@ static void test_graphics_and_fxbps4_recompilation(void) {
                 ok_count++;
             }
         }
-        TEST_CHECK(ok_count == n);
+        TEST_CHECK(ok_count == checked && checked > 0u);
         LOG_INFO_MSG(LOG_CAT_GCN, "FXBPS4 verified: %s (%zu/%zu shaders compiled + validated)",
-                     fxb_paths[f], ok_count, n);
+                     fxb_paths[f], ok_count, checked);
     }
 }
 
@@ -342,6 +370,224 @@ static void test_pm4_to_videocore_three_pass_cb_resolve_and_bc1(VideoCore *vc) {
     vc_attach_pm4(vc, nullptr);
 }
 
+static void test_bink_multi_ssbo_fetch_and_yuv_ps(VideoCore *vc) {
+    /* Interleaved vertex buffer (stride 24 bytes): float3 pos, float2 uv, uint8x4 color (8_8_8_8_UNORM). */
+    struct TestVtx {
+        float x, y, z;
+        float u, v;
+        uint32_t rgba;
+    };
+    static_assert(sizeof(TestVtx) == 24u, "TestVtx must be 24 bytes");
+    alignas(16) static const TestVtx verts[3] = {
+        { -1.0f, -1.0f, 0.0f, 0.0f, 0.0f, 0xFFFFFFFFu },
+        {  3.0f, -1.0f, 0.0f, 2.0f, 0.0f, 0xFFFFFFFFu },
+        { -1.0f,  3.0f, 0.0f, 0.0f, 2.0f, 0xFFFFFFFFu }
+    };
+    uint64_t vb_addr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(verts));
+
+    /* 3 indirect V# descriptors in VS table (s[2:3]): pos (32_32_32), uv (32_32), color (8_8_8_8_UNORM). */
+    alignas(16) uint32_t vs_table[12]{};
+    auto fill_vsharp = [](uint32_t out[4], uint64_t addr, uint32_t stride, uint32_t num_rec,
+                          uint32_t dfmt, uint32_t nfmt, uint32_t dst_sel) {
+        out[0] = static_cast<uint32_t>(addr);
+        out[1] = static_cast<uint32_t>((addr >> 32) & 0xFFFFu) | (stride << 16);
+        out[2] = num_rec;
+        out[3] = dst_sel | (nfmt << 12) | (dfmt << 15);
+    };
+    const uint32_t sel_rgba = (4u << 0) | (5u << 3) | (6u << 6) | (7u << 9);
+    fill_vsharp(&vs_table[0], vb_addr + 0u,  24u, 3u, 13u, 7u, sel_rgba); /* 32_32_32 FLOAT */
+    fill_vsharp(&vs_table[4], vb_addr + 12u, 24u, 3u, 11u, 7u, sel_rgba); /* 32_32 FLOAT */
+    fill_vsharp(&vs_table[8], vb_addr + 20u, 24u, 3u, 10u, 0u, sel_rgba); /* 8_8_8_8 UNORM */
+    uint64_t vs_tbl_addr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(vs_table));
+
+    /* C# constant buffer (s[4:7]) holding a 4x4 identity matrix (16 floats). */
+    alignas(16) static const float cbuf[16] = {
+        1.0f, 0.0f, 0.0f, 0.0f,
+        0.0f, 1.0f, 0.0f, 0.0f,
+        0.0f, 0.0f, 1.0f, 0.0f,
+        0.0f, 0.0f, 0.0f, 1.0f
+    };
+    uint64_t cb_addr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(cbuf));
+    uint32_t cb_vsharp[4]{};
+    fill_vsharp(cb_vsharp, cb_addr, 16u, 4u, 14u, 7u, sel_rgba);
+
+    /* Three 8x8 linear R8_UNORM planes: Y=128 (~0.50), Cr=217 (~0.85), Cb=38 (~0.15 -> negative raw blue -> log2(0) test). */
+    alignas(256) static uint8_t y_plane[64];
+    alignas(256) static uint8_t cr_plane[64];
+    alignas(256) static uint8_t cb_plane[64];
+    std::memset(y_plane,  128, sizeof(y_plane));
+    std::memset(cr_plane, 217, sizeof(cr_plane));
+    std::memset(cb_plane,  38, sizeof(cb_plane));
+    auto fill_r8_tsharp = [](uint32_t out[8], const uint8_t *ptr) {
+        uint64_t a = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ptr));
+        out[0] = static_cast<uint32_t>(a >> 8);
+        out[1] = static_cast<uint32_t>((a >> 40) & 0xFFu) | (1u << 20) | (0u << 26); /* R8_UNORM */
+        out[2] = (7u) | (7u << 14); /* 8x8 */
+        out[3] = (4u << 0) | (0u << 3) | (0u << 6) | (1u << 9) | (8u << 20); /* R,0,0,1 linear */
+        out[4] = (7u << 13); /* pitch 8 */
+        out[5] = out[6] = out[7] = 0u;
+    };
+    uint32_t y_tsharp[8]{};
+    fill_r8_tsharp(y_tsharp, y_plane);
+    alignas(16) uint32_t ps_table[24]{};
+    fill_r8_tsharp(&ps_table[0], cr_plane);
+    fill_r8_tsharp(&ps_table[8], cb_plane);
+    uint64_t ps_tbl_addr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ps_table));
+
+    /* Fetch shader: loads 3 indirect V#s from s[2:3] into s[8:19] and reads pos->v[4:6], uv->v[8:9], color->v[12:15]. */
+    alignas(256) static const uint32_t fetch_sh[] = {
+        /* s_load_dwordx4 s[8:11], s[2:3], 0x0 */
+        (0x30u << 26) | (0x02u << 22) | (8u << 15) | (1u << 9) | (1u << 8) | 0u,
+        /* s_load_dwordx4 s[12:15], s[2:3], 0x4 */
+        (0x30u << 26) | (0x02u << 22) | (12u << 15) | (1u << 9) | (1u << 8) | 4u,
+        /* s_load_dwordx4 s[16:19], s[2:3], 0x8 */
+        (0x30u << 26) | (0x02u << 22) | (16u << 15) | (1u << 9) | (1u << 8) | 8u,
+        /* buffer_load_format_xyz v[4:6], v0, s[8:11], 0 idxen */
+        (0x38u << 26) | (2u << 18) | (1u << 13), (128u << 24) | (2u << 16) | (4u << 8) | 0u,
+        /* buffer_load_format_xy v[8:9], v0, s[12:15], 0 idxen */
+        (0x38u << 26) | (1u << 18) | (1u << 13), (128u << 24) | (3u << 16) | (8u << 8) | 0u,
+        /* buffer_load_format_xyzw v[12:15], v0, s[16:19], 0 idxen */
+        (0x38u << 26) | (3u << 18) | (1u << 13), (128u << 24) | (4u << 16) | (12u << 8) | 0u,
+        /* s_setpc_b64 s0 */
+        (0x17Du << 23) | (0x20u << 8) | 0u
+    };
+    uint64_t fetch_addr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(fetch_sh));
+
+    /* VS: s_swappc_b64 fetch; s_buffer_load_dwordx16 s[0:15], s[4:7], 0; scale pos by C#.m00 and color.a; export pos0 + param0(uv). */
+    alignas(256) static const uint32_t bink_vs[] = {
+        /* s_swappc_b64 s0, s0 */
+        (0x17Du << 23) | (0u << 16) | (0x21u << 8) | 0u,
+        /* s_buffer_load_dwordx16 s[0:15], s[4:7], 0x0 (4th SSBO binding in VS!) */
+        (0x30u << 26) | (0x0Cu << 22) | (0u << 15) | (2u << 9) | (1u << 8) | 0u,
+        /* v_mul_f32 v4, s0, v4  (pos.x * m00) */
+        (0x08u << 25) | (4u << 17) | (4u << 9) | 0u,
+        /* v_mul_f32 v4, v15, v4 (pos.x * color.a from 8_8_8_8_UNORM) */
+        (0x08u << 25) | (4u << 17) | (4u << 9) | (256u + 15u),
+        /* v_mul_f32 v5, s5, v5  (pos.y * m11) */
+        (0x08u << 25) | (5u << 17) | (5u << 9) | 5u,
+        /* v_mul_f32 v5, v15, v5 (pos.y * color.a) */
+        (0x08u << 25) | (5u << 17) | (5u << 9) | (256u + 15u),
+        /* exp pos0 (12), v4, v5, v6, v15 */
+        (0x3Eu << 26) | (1u << 11) | (12u << 4) | 0xFu, (15u << 24) | (6u << 16) | (5u << 8) | 4u,
+        /* exp param0 (32), v8, v9, v12, v15 */
+        (0x3Eu << 26) | (32u << 4) | 0xFu, (15u << 24) | (12u << 16) | (9u << 8) | 8u,
+        /* s_endpgm */
+        (0x17Fu << 23) | (1u << 16)
+    };
+    uint64_t vs_addr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(bink_vs));
+
+    /* PS: sample Y (direct T#0), Cr/Cb (indirect T#1/T#2 from s[12:13]), YUV->RGB + log2(max(0,c))*2.2 + exp2. */
+    auto fbits = [](float f) -> uint32_t { uint32_t u = 0; std::memcpy(&u, &f, 4); return u; };
+    alignas(256) static const uint32_t bink_ps[] = {
+        /* v_interp_mov_f32 v2, p0, attr0.x */
+        (0x32u << 26) | (2u << 18) | (2u << 16) | (0u << 10) | (0u << 8) | 0u,
+        /* v_interp_mov_f32 v3, p0, attr0.y */
+        (0x32u << 26) | (3u << 18) | (2u << 16) | (0u << 10) | (1u << 8) | 0u,
+        /* image_sample_lz v4, v[2:3], s[0:7], s[8:11] dmask:0x1 (Y) */
+        (0x3Cu << 26) | (0x27u << 18) | (0x1u << 8), (2u << 21) | (0u << 16) | (4u << 8) | 2u,
+        /* s_load_dwordx8 s[0:7], s[12:13], 0x0 (Cr T#) */
+        (0x30u << 26) | (0x03u << 22) | (0u << 15) | (6u << 9) | (1u << 8) | 0u,
+        /* s_load_dwordx8 s[8:15], s[12:13], 0x8 (Cb T#, self-overwrites s[12:13]!) */
+        (0x30u << 26) | (0x03u << 22) | (8u << 15) | (6u << 9) | (1u << 8) | 8u,
+        /* image_sample_lz v0, v[2:3], s[0:7], s[16:19] dmask:0x1 (Cr) */
+        (0x3Cu << 26) | (0x27u << 18) | (0x1u << 8), (4u << 21) | (0u << 16) | (0u << 8) | 2u,
+        /* image_sample_lz v1, v[2:3], s[8:15], s[20:23] dmask:0x1 (Cb) */
+        (0x3Cu << 26) | (0x27u << 18) | (0x1u << 8), (5u << 21) | (2u << 16) | (1u << 8) | 2u,
+        /* v_mul_f32 v2, 1.164, v4 */
+        (0x08u << 25) | (2u << 17) | (4u << 9) | 255u, fbits(1.164f),
+        /* v_madmk_f32 v5, v0, 1.596, v2 (R before bias) */
+        (0x20u << 25) | (5u << 17) | (2u << 9) | (256u + 0u), fbits(1.596f),
+        /* v_add_f32 v5, -0.8707, v5 */
+        (0x03u << 25) | (5u << 17) | (5u << 9) | 255u, fbits(-0.8707f),
+        /* v_madmk_f32 v6, v0, -0.8135, v2 */
+        (0x20u << 25) | (6u << 17) | (2u << 9) | (256u + 0u), fbits(-0.8135f),
+        /* v_madmk_f32 v6, v1, -0.3914, v6 */
+        (0x20u << 25) | (6u << 17) | (6u << 9) | (256u + 1u), fbits(-0.3914f),
+        /* v_add_f32 v6, 0.5297, v6 */
+        (0x03u << 25) | (6u << 17) | (6u << 9) | 255u, fbits(0.5297f),
+        /* v_madmk_f32 v7, v1, 2.018, v2 */
+        (0x20u << 25) | (7u << 17) | (2u << 9) | (256u + 1u), fbits(2.018f),
+        /* v_add_f32 v7, -1.082, v7 (negative! tests log2(max(0, c))) */
+        (0x03u << 25) | (7u << 17) | (7u << 9) | 255u, fbits(-1.082f),
+        /* Gamma 2.2 on R, G, B via max(0) -> log2 -> *2.2 -> exp2 */
+        (0x10u << 25) | (5u << 17) | (5u << 9) | 128u,
+        (0x3Fu << 25) | (5u << 17) | (0x27u << 9) | (256u + 5u),
+        (0x08u << 25) | (5u << 17) | (5u << 9) | 255u, fbits(2.2f),
+        (0x3Fu << 25) | (5u << 17) | (0x25u << 9) | (256u + 5u),
+        (0x10u << 25) | (6u << 17) | (6u << 9) | 128u,
+        (0x3Fu << 25) | (6u << 17) | (0x27u << 9) | (256u + 6u),
+        (0x08u << 25) | (6u << 17) | (6u << 9) | 255u, fbits(2.2f),
+        (0x3Fu << 25) | (6u << 17) | (0x25u << 9) | (256u + 6u),
+        (0x10u << 25) | (7u << 17) | (7u << 9) | 128u,
+        (0x3Fu << 25) | (7u << 17) | (0x27u << 9) | (256u + 7u),
+        (0x08u << 25) | (7u << 17) | (7u << 9) | 255u, fbits(2.2f),
+        (0x3Fu << 25) | (7u << 17) | (0x25u << 9) | (256u + 7u),
+        /* exp mrt0, v5, v6, v7, 1.0(en=7 so alpha defaults to 1.0) done vm */
+        (0x3Eu << 26) | (1u << 12) | (1u << 11) | (0u << 4) | 0x7u,
+        (0u << 24) | (7u << 16) | (6u << 8) | 5u,
+        /* s_endpgm */
+        (0x17Fu << 23) | (1u << 16)
+    };
+    uint64_t ps_addr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(bink_ps));
+
+    const uint64_t rt_disp = 0x1060000000ULL;
+
+    vc_set_mapping_callback(vc, always_mapped, nullptr);
+    Pm4Processor pm4;
+    pm4_init(&pm4);
+    vc_attach_pm4(vc, &pm4);
+
+    VideoCoreStats before{};
+    vc_get_stats(vc, &before);
+
+    const uint32_t stream[] = {
+        pm4_make_type3_header(PM4_IT_SET_CONTEXT_REG, 3), PM4_CTX_PA_SC_SCREEN_SCISSOR_TL, 0u, (64u << 16) | 64u,
+        pm4_make_type3_header(PM4_IT_SET_CONTEXT_REG, 2), PM4_CTX_CB_COLOR_CONTROL, 0x00CC0010u,
+        /* B8G8R8A8_SRGB display buffer (comp_swap=1, nfmt=6, dfmt=10) */
+        pm4_make_type3_header(PM4_IT_SET_CONTEXT_REG, 7), PM4_CTX_CB_COLOR0_BASE,
+            static_cast<uint32_t>(rt_disp >> 8), 7u, 63u, 0u, (1u << 11) | (6u << 8) | (10u << 2), 0u,
+        pm4_make_type3_header(PM4_IT_SET_SH_REG, 5), PM4_SH_SPI_SHADER_PGM_LO_VS,
+            static_cast<uint32_t>(vs_addr >> 8), static_cast<uint32_t>(vs_addr >> 40), 0u, 0u,
+        pm4_make_type3_header(PM4_IT_SET_SH_REG, 5), PM4_SH_SPI_SHADER_PGM_LO_PS,
+            static_cast<uint32_t>(ps_addr >> 8), static_cast<uint32_t>(ps_addr >> 40), 0u, 0u,
+        /* VS UD s[0:7]: fetch ptr, indirect V# table ptr, C# V# */
+        pm4_make_type3_header(PM4_IT_SET_SH_REG, 9), PM4_SH_SPI_SHADER_USER_DATA_VS_0,
+            static_cast<uint32_t>(fetch_addr), static_cast<uint32_t>(fetch_addr >> 32),
+            static_cast<uint32_t>(vs_tbl_addr), static_cast<uint32_t>(vs_tbl_addr >> 32),
+            cb_vsharp[0], cb_vsharp[1], cb_vsharp[2], cb_vsharp[3],
+        /* PS UD s[0:13]: Y T#, S#, indirect T# table ptr */
+        pm4_make_type3_header(PM4_IT_SET_SH_REG, 15), PM4_SH_SPI_SHADER_USER_DATA_PS_0,
+            y_tsharp[0], y_tsharp[1], y_tsharp[2], y_tsharp[3],
+            y_tsharp[4], y_tsharp[5], y_tsharp[6], y_tsharp[7],
+            0u, 0u, 0u, 0u,
+            static_cast<uint32_t>(ps_tbl_addr), static_cast<uint32_t>(ps_tbl_addr >> 32),
+        pm4_make_type3_header(PM4_IT_SET_UCONFIG_REG, 2), PM4_UCFG_VGT_PRIMITIVE_TYPE, 0x04u,
+        pm4_make_type3_header(PM4_IT_DRAW_INDEX_AUTO, 2), 3u, 0u
+    };
+    TEST_CHECK(pm4_process_stream(&pm4, stream, sizeof(stream) / sizeof(stream[0])) == PM4_OK);
+
+    VideoCoreStats after{};
+    vc_get_stats(vc, &after);
+    TEST_CHECK(after.draws_executed - before.draws_executed == 1u);
+    TEST_CHECK(after.shader_compile_fallbacks == 0u);
+    TEST_CHECK(after.indirect_textures_bound - before.indirect_textures_bound >= 2u);
+
+    std::vector<uint8_t> rgba(64u * 64u * 4u);
+    uint32_t rw = 0, rh = 0;
+    TEST_CHECK(vc_readback_render_target_rgba8(vc, rt_disp, rgba.data(), rgba.size(), &rw, &rh));
+    /* Center pixel should have strong R, moderate G, near-zero B (confirming YUV math, log2(0) safety, and BGRA_SRGB R<->B swap). */
+    size_t mid = (32u * 64u + 32u) * 4u;
+    uint8_t r = rgba[mid + 0], g = rgba[mid + 1], b = rgba[mid + 2], a = rgba[mid + 3];
+    LOG_INFO_MSG(LOG_CAT_VK,
+                 "Bink multi-SSBO fetch + 3-plane YUV PS PASSED (center RGBA=%u,%u,%u,%u, ind_tex=%llu)",
+                 r, g, b, a,
+                 static_cast<unsigned long long>(after.indirect_textures_bound - before.indirect_textures_bound));
+    TEST_CHECK(r > 200u && g > 40u && g < 160u && b < 10u && a == 255u);
+
+    vc_attach_pm4(vc, nullptr);
+    vc_set_mapping_callback(vc, nullptr, nullptr);
+}
+
 int main() {
     log_init(LOG_INFO, false);
 
@@ -438,6 +684,10 @@ int main() {
     /* 6. End-to-end 3-pass CB_RESOLVE + BC1 1D-Thin + push-constant shader cache hit */
     LOG_INFO_MSG(LOG_CAT_VK, "Step 6: test_pm4_to_videocore_three_pass_cb_resolve_and_bc1");
     test_pm4_to_videocore_three_pass_cb_resolve_and_bc1(vc);
+
+    /* 7. End-to-end Bink-style multi-SSBO fetch shader (indirect V# + C#) + 3-plane YUV PS + BGRA_SRGB readback */
+    LOG_INFO_MSG(LOG_CAT_VK, "Step 7: test_bink_multi_ssbo_fetch_and_yuv_ps");
+    test_bink_multi_ssbo_fetch_and_yuv_ps(vc);
 
     vc_destroy(vc);
     vk_ctx_destroy(&vk);

@@ -9,11 +9,11 @@
 extern "C" {
 #endif
 
-#define GCN_MAX_SSBO_BINDINGS 4u
-#define GCN_MAX_TEX_BINDINGS  4u
+#define GCN_STAGE_MAX_SSBOS   8u
 #define GCN_VS_SSBO_BASE      0u
-#define GCN_PS_SSBO_BASE      2u
-#define GCN_STAGE_MAX_SSBOS   2u
+#define GCN_PS_SSBO_BASE      8u
+#define GCN_MAX_SSBO_BINDINGS 16u
+#define GCN_MAX_TEX_BINDINGS  8u
 
 typedef enum GcnStage {
     GCN_STAGE_VS = 0,

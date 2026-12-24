@@ -44,6 +44,39 @@ uint64_t gcn_hash_compute_shader(const GcnRecompileInput *input) {
     return h;
 }
 
+namespace {
+
+struct SgprOrigin {
+    bool from_indirect = false;
+    uint32_t table_sgpr = 0;
+    uint32_t dw_off = 0;
+};
+
+static bool read_vsharp_from_input(const GcnGraphicsRecompileInput *in,
+                                   const std::array<SgprOrigin, 104> &origins,
+                                   uint32_t srsrc,
+                                   uint32_t out_vsharp[4]) {
+    if (!in) return false;
+    if (srsrc < 104u && origins[srsrc].from_indirect) {
+        uint32_t tbl_sgpr = origins[srsrc].table_sgpr;
+        if (tbl_sgpr + 1u >= 16u || !in->is_mapped_fn) return false;
+        uint64_t tbl = static_cast<uint64_t>(in->user_data[tbl_sgpr]) |
+                       (static_cast<uint64_t>(in->user_data[tbl_sgpr + 1u]) << 32);
+        if (tbl < 0x10000ULL) return false;
+        uint64_t addr = tbl + static_cast<uint64_t>(origins[srsrc].dw_off) * 4u;
+        if (!in->is_mapped_fn(in->is_mapped_ctx, static_cast<uintptr_t>(addr), 16u)) return false;
+        std::memcpy(out_vsharp, reinterpret_cast<const void *>(static_cast<uintptr_t>(addr)), 16u);
+        return true;
+    }
+    if (srsrc + 3u < 16u) {
+        std::memcpy(out_vsharp, &in->user_data[srsrc], 16u);
+        return true;
+    }
+    return false;
+}
+
+} /* namespace */
+
 uint64_t gcn_hash_graphics_shader(const GcnGraphicsRecompileInput *input) {
     if (!input) return 0;
     uint64_t h = 14695981039346656037ULL;
@@ -51,6 +84,39 @@ uint64_t gcn_hash_graphics_shader(const GcnGraphicsRecompileInput *input) {
     h = fnv1a_u32(h, static_cast<uint32_t>(input->embedded_id));
     h = fnv1a_u32(h, input->max_params_hint);
     if (input->embedded_id < 0 && input->code) {
+        std::array<SgprOrigin, 104> hash_origins{};
+        auto track_meta = [&](const GcnInstruction &ins) {
+            if (ins.format == GCN_FMT_SOP1) {
+                if (ins.opcode == 0x03u && ins.dst < 104u) {
+                    hash_origins[ins.dst] = {};
+                } else if (ins.opcode == 0x04u && ins.dst < 104u) {
+                    hash_origins[ins.dst] = {};
+                    if (ins.dst + 1u < 104u) hash_origins[ins.dst + 1u] = {};
+                }
+            } else if (ins.format == GCN_FMT_SMRD) {
+                uint32_t count = 1u;
+                bool is_buf = false;
+                if (ins.opcode <= 0x04u) { count = 1u << ins.opcode; is_buf = false; }
+                else if (ins.opcode >= 0x08u && ins.opcode <= 0x0Cu) { count = 1u << (ins.opcode - 8u); is_buf = true; }
+                else return;
+                uint32_t sbase = ins.smrd_sbase;
+                for (uint32_t k = 0; k < count && ins.dst + k < 104u; ++k) {
+                    if (!is_buf && ins.smrd_imm && sbase < 104u) {
+                        hash_origins[ins.dst + k] = { true, sbase, ins.smrd_offset + k };
+                    } else {
+                        hash_origins[ins.dst + k] = {};
+                    }
+                }
+            } else if (ins.format == GCN_FMT_MUBUF || ins.format == GCN_FMT_MTBUF) {
+                uint32_t vsharp[4]{};
+                if (read_vsharp_from_input(input, hash_origins, ins.srsrc, vsharp)) {
+                    uint32_t stride_bytes = (vsharp[1] >> 16) & 0x3FFFu;
+                    h = fnv1a_u32(h, stride_bytes);
+                    h = fnv1a_u32(h, vsharp[3]);
+                }
+            }
+        };
+
         size_t pos = 0;
         while (pos < input->dword_count) {
             GcnInstruction ins{};
@@ -63,7 +129,7 @@ uint64_t gcn_hash_graphics_shader(const GcnGraphicsRecompileInput *input) {
                 h = fnv1a_u32(h, input->code[pos + d]);
             }
             if (ins.format == GCN_FMT_SOP1 && ins.opcode == 0x21u && input->is_mapped_fn) {
-                /* s_swappc_b64: hash fetch shader bytecode and V# stride hints (not ring addrs). */
+                /* s_swappc_b64: hash fetch shader bytecode and V# metadata hints (not base addrs). */
                 if (ins.src0 + 1u < 16u) {
                     uint64_t faddr = static_cast<uint64_t>(input->user_data[ins.src0]) |
                                      (static_cast<uint64_t>(input->user_data[ins.src0 + 1u]) << 32);
@@ -77,21 +143,15 @@ uint64_t gcn_hash_graphics_shader(const GcnGraphicsRecompileInput *input) {
                             for (uint32_t d = 0; d < fins.dword_len && fp + d < 256u; ++d) {
                                 h = fnv1a_u32(h, fcode[fp + d]);
                             }
-                            if ((fins.format == GCN_FMT_MUBUF || fins.format == GCN_FMT_MTBUF) &&
-                                fins.srsrc + 1u < 16u) {
-                                uint32_t stride_bytes = (input->user_data[fins.srsrc + 1u] >> 16) & 0x3FFFu;
-                                h = fnv1a_u32(h, stride_bytes);
-                            }
+                            track_meta(fins);
                             fp += fins.dword_len;
                             if (fins.format == GCN_FMT_SOP1 && fins.opcode == 0x20u) break;
                             if (fins.format == GCN_FMT_SOPP && fins.is_endpgm) break;
                         }
                     }
                 }
-            } else if ((ins.format == GCN_FMT_MUBUF || ins.format == GCN_FMT_MTBUF) &&
-                       ins.srsrc + 1u < 16u) {
-                uint32_t stride_bytes = (input->user_data[ins.srsrc + 1u] >> 16) & 0x3FFFu;
-                h = fnv1a_u32(h, stride_bytes);
+            } else {
+                track_meta(ins);
             }
             pos += ins.dword_len;
             if (ins.format == GCN_FMT_SOPP && ins.is_endpgm) break;
@@ -442,12 +502,6 @@ struct GcnGfxCtx {
     Sirit::Id mrt_out[8]{};
     std::vector<Sirit::Id> iface;
 
-    struct SgprOrigin {
-        bool from_indirect = false;
-        uint32_t table_sgpr = 0;
-        uint32_t dw_off = 0;
-    };
-
     struct TexPairKey {
         bool tex_ind = false;
         uint32_t tex_sgpr = 0;
@@ -626,7 +680,7 @@ struct GcnGfxCtx {
         Sirit::Id t_ptr = mod.TypePointer(spv::StorageClass::UniformConstant, t_sampled_img2d);
         Sirit::Id var = mod.AddGlobalVariable(t_ptr, spv::StorageClass::UniformConstant);
         mod.Decorate(var, spv::Decoration::DescriptorSet, 0u);
-        mod.Decorate(var, spv::Decoration::Binding, 4u + slot);
+        mod.Decorate(var, spv::Decoration::Binding, GCN_MAX_SSBO_BINDINGS + slot);
         tex_vars[slot] = var;
         return var;
     }
@@ -812,7 +866,13 @@ struct GcnGfxCtx {
         case 0x23u: res = mod.OpRoundEven(t_f32, read_src_f32(src0, has_lit, lit, abs0, neg0)); is_float = true; break;
         case 0x24u: res = mod.OpFloor(t_f32, read_src_f32(src0, has_lit, lit, abs0, neg0)); is_float = true; break;
         case 0x25u: res = mod.OpExp2(t_f32, read_src_f32(src0, has_lit, lit, abs0, neg0)); is_float = true; break;
-        case 0x27u: res = mod.OpLog2(t_f32, read_src_f32(src0, has_lit, lit, abs0, neg0)); is_float = true; break;
+        case 0x27u: {
+            Sirit::Id x = mod.OpFMax(t_f32, read_src_f32(src0, has_lit, lit, abs0, neg0),
+                                     mod.Constant(t_f32, 1.17549435e-38f));
+            res = mod.OpLog2(t_f32, x);
+            is_float = true;
+            break;
+        }
         case 0x2Au: res = mod.OpFDiv(t_f32, c_f1, read_src_f32(src0, has_lit, lit, abs0, neg0)); is_float = true; break; /* v_rcp_f32 */
         case 0x2Eu: res = mod.OpInverseSqrt(t_f32, read_src_f32(src0, has_lit, lit, abs0, neg0)); is_float = true; break; /* v_rsq_f32 */
         case 0x33u: res = mod.OpSqrt(t_f32, read_src_f32(src0, has_lit, lit, abs0, neg0)); is_float = true; break; /* v_sqrt_f32 */
@@ -997,14 +1057,15 @@ struct GcnGfxCtx {
                 if (ins.opcode <= 0x04u) { count = 1u << ins.opcode; is_buf = false; }
                 else if (ins.opcode >= 0x08u && ins.opcode <= 0x0Cu) { count = 1u << (ins.opcode - 8u); is_buf = true; }
                 else break;
-                Sirit::Id ssbo = get_or_add_ssbo(ins.smrd_sbase, !is_buf);
+                uint32_t src_sbase = ins.smrd_sbase;
+                Sirit::Id ssbo = get_or_add_ssbo(src_sbase, !is_buf);
                 Sirit::Id base_dw = ins.smrd_imm ? mod.Constant(t_u32, ins.smrd_offset)
                                                  : read_src_u32(ins.smrd_offset, false, 0u);
                 for (uint32_t k = 0; k < count && ins.dst + k < 104u; ++k) {
                     Sirit::Id idx = (k == 0u) ? base_dw : mod.OpIAdd(t_u32, base_dw, mod.Constant(t_u32, k));
                     write_sdst(ins.dst + k, load_ssbo_dw(ssbo, idx));
-                    if (!is_buf && ins.smrd_imm && ins.smrd_sbase < 104u) {
-                        sgpr_origin[ins.dst + k] = { true, ins.smrd_sbase, ins.smrd_offset + k };
+                    if (!is_buf && ins.smrd_imm && src_sbase < 104u) {
+                        sgpr_origin[ins.dst + k] = { true, src_sbase, ins.smrd_offset + k };
                     } else {
                         sgpr_origin[ins.dst + k] = {};
                     }
@@ -1096,37 +1157,198 @@ struct GcnGfxCtx {
             case GCN_FMT_MUBUF:
             case GCN_FMT_MTBUF: {
                 Sirit::Id ssbo = get_or_add_ssbo(ins.srsrc, false);
-                uint32_t stride_dw = 4u;
-                if (ins.srsrc + 1u < 16u) {
-                    uint32_t stride_bytes = (in->user_data[ins.srsrc + 1u] >> 16) & 0x3FFFu;
-                    if (stride_bytes >= 4u) stride_dw = stride_bytes / 4u;
+                uint32_t vsharp[4]{};
+                bool has_vsharp = read_vsharp_from_input(in, sgpr_origin, ins.srsrc, vsharp);
+                uint32_t stride_bytes = has_vsharp ? ((vsharp[1] >> 16) & 0x3FFFu) : 16u;
+
+                Sirit::Id idx = c_u0;
+                Sirit::Id voff = c_u0;
+                bool uses_idx = false;
+                if (ins.idxen && ins.offen) {
+                    idx = vgprs[ins.vaddr];
+                    voff = vgprs[(ins.vaddr + 1u) & 0xFFu];
+                    uses_idx = true;
+                } else if (ins.idxen) {
+                    idx = vgprs[ins.vaddr];
+                    uses_idx = true;
+                } else if (ins.offen) {
+                    voff = vgprs[ins.vaddr];
+                } else if (in->stage == GCN_STAGE_VS && in_fetch_shader) {
+                    idx = vgprs[0];
+                    uses_idx = true;
                 }
-                Sirit::Id elem_idx = ins.idxen ? vgprs[ins.vaddr]
-                                   : (in->stage == GCN_STAGE_VS && in_fetch_shader ? vgprs[0] : c_u0);
-                Sirit::Id base_dw = mod.OpIMul(t_u32, elem_idx, mod.Constant(t_u32, stride_dw));
-                uint32_t imm_dw = ins.mem_offset / 4u;
-                if (imm_dw > 0u) base_dw = mod.OpIAdd(t_u32, base_dw, mod.Constant(t_u32, imm_dw));
-                uint32_t ncomp = 1u;
-                if (ins.format == GCN_FMT_MTBUF) {
-                    ncomp = (ins.opcode & 3u) + 1u;
-                } else if (ins.opcode <= 3u) {
-                    ncomp = ins.opcode + 1u;
-                } else if (ins.opcode == 0x0Cu) { /* SI/CI buffer_load_dword */
-                    ncomp = 1u;
-                } else if (ins.opcode == 0x0Du) { /* SI/CI buffer_load_dwordx2 */
-                    ncomp = 2u;
-                } else if (ins.opcode == 0x0Eu) { /* SI/CI buffer_load_dwordx4 */
-                    ncomp = 4u;
-                } else if (ins.opcode == 0x0Fu) { /* SI/CI buffer_load_dwordx3 */
-                    ncomp = 3u;
-                } else if (ins.opcode >= 0x14u && ins.opcode <= 0x17u) {
-                    ncomp = ins.opcode - 0x13u;
-                } else {
+
+                Sirit::Id byte_off = c_u0;
+                if (uses_idx && stride_bytes > 0u) {
+                    byte_off = mod.OpIMul(t_u32, idx, mod.Constant(t_u32, stride_bytes));
+                }
+                if (ins.offen) {
+                    byte_off = mod.OpIAdd(t_u32, byte_off, voff);
+                }
+                if (ins.mem_offset > 0u) {
+                    byte_off = mod.OpIAdd(t_u32, byte_off, mod.Constant(t_u32, ins.mem_offset));
+                }
+                uint32_t soff = (ins.raw1 >> 24) & 0xFFu;
+                if (soff >= 129u && soff <= 192u) {
+                    byte_off = mod.OpIAdd(t_u32, byte_off, mod.Constant(t_u32, soff - 128u));
+                }
+
+                bool aligned4 = ((stride_bytes & 3u) == 0u) && ((ins.mem_offset & 3u) == 0u) &&
+                                !ins.offen && !(soff >= 129u && soff <= 192u && ((soff - 128u) & 3u) != 0u);
+                auto load_u32_byte = [&](uint32_t extra_bytes) -> Sirit::Id {
+                    Sirit::Id off = (extra_bytes == 0u)
+                                        ? byte_off
+                                        : mod.OpIAdd(t_u32, byte_off, mod.Constant(t_u32, extra_bytes));
+                    Sirit::Id dw = mod.OpShiftRightLogical(t_u32, off, mod.Constant(t_u32, 2u));
+                    Sirit::Id w0 = load_ssbo_dw(ssbo, dw);
+                    if (aligned4 && ((extra_bytes & 3u) == 0u)) return w0;
+                    Sirit::Id rem = mod.OpBitwiseAnd(t_u32, off, mod.Constant(t_u32, 3u));
+                    Sirit::Id is_zero = mod.OpIEqual(t_bool, rem, c_u0);
+                    Sirit::Id sh_lo = mod.OpShiftLeftLogical(t_u32, rem, mod.Constant(t_u32, 3u));
+                    Sirit::Id sh_hi = mod.OpISub(t_u32, mod.Constant(t_u32, 32u), sh_lo);
+                    Sirit::Id w1 = load_ssbo_dw(ssbo, mod.OpIAdd(t_u32, dw, c_u1));
+                    Sirit::Id lo = mod.OpShiftRightLogical(t_u32, w0, sh_lo);
+                    Sirit::Id hi = mod.OpShiftLeftLogical(t_u32, w1, sh_hi);
+                    return mod.OpSelect(t_u32, is_zero, w0, mod.OpBitwiseOr(t_u32, lo, hi));
+                };
+
+                bool is_formatted = (ins.format == GCN_FMT_MTBUF && ins.opcode <= 3u) ||
+                                    (ins.format == GCN_FMT_MUBUF && ins.opcode <= 3u);
+                if (!is_formatted) {
+                    uint32_t ncomp = 1u;
+                    if (ins.opcode == 0x0Cu) ncomp = 1u;      /* SI/CI buffer_load_dword */
+                    else if (ins.opcode == 0x0Du) ncomp = 2u; /* SI/CI buffer_load_dwordx2 */
+                    else if (ins.opcode == 0x0Eu) ncomp = 4u; /* SI/CI buffer_load_dwordx4 */
+                    else if (ins.opcode == 0x0Fu) ncomp = 3u; /* SI/CI buffer_load_dwordx3 */
+                    else if (ins.opcode >= 0x14u && ins.opcode <= 0x17u) ncomp = ins.opcode - 0x13u;
+                    else break;
+                    for (uint32_t k = 0; k < ncomp && ins.vdata + k < 256u; ++k) {
+                        write_vdst(ins.vdata + k, load_u32_byte(k * 4u));
+                    }
                     break;
                 }
+
+                uint32_t ncomp = (ins.opcode & 3u) + 1u;
+                uint32_t dfmt = 14u;
+                uint32_t nfmt = 7u;
+                if (ins.format == GCN_FMT_MTBUF) {
+                    dfmt = (ins.raw0 >> 19) & 0xFu;
+                    nfmt = (ins.raw0 >> 23) & 0x7u;
+                } else if (has_vsharp) {
+                    dfmt = (vsharp[3] >> 15) & 0xFu;
+                    nfmt = (vsharp[3] >> 12) & 0x7u;
+                }
+                uint32_t dst_sel[4] = { 4u, 5u, 6u, 7u };
+                if (has_vsharp && (vsharp[3] & 0xFFFu) != 0u) {
+                    for (uint32_t c = 0; c < 4u; ++c) {
+                        dst_sel[c] = (vsharp[3] >> (c * 3u)) & 7u;
+                    }
+                }
+
+                bool is_int_fmt = (nfmt == 4u || nfmt == 5u);
+                Sirit::Id zero_val = is_int_fmt ? c_u0 : as_u32(c_f0);
+                Sirit::Id one_val = is_int_fmt ? c_u1 : as_u32(c_f1);
+                Sirit::Id raw[4] = { zero_val, zero_val, zero_val, one_val };
+
+                auto unpack_16 = [&](Sirit::Id w, uint32_t lane) -> Sirit::Id {
+                    uint32_t shift = lane * 16u;
+                    Sirit::Id c_sh = mod.Constant(t_u32, shift);
+                    Sirit::Id c_16 = mod.Constant(t_u32, 16u);
+                    switch (nfmt) {
+                    case 7u: return as_u32(mod.OpCompositeExtract(t_f32, mod.OpUnpackHalf2x16(t_v2f, w), lane));
+                    case 0u: return as_u32(mod.OpCompositeExtract(t_f32, mod.OpUnpackUnorm2x16(t_v2f, w), lane));
+                    case 1u: return as_u32(mod.OpCompositeExtract(t_f32, mod.OpUnpackSnorm2x16(t_v2f, w), lane));
+                    case 2u: return as_u32(mod.OpConvertUToF(t_f32, mod.OpBitFieldUExtract(t_u32, w, c_sh, c_16)));
+                    case 3u: return as_u32(mod.OpConvertSToF(t_f32, mod.OpBitFieldSExtract(t_i32, mod.OpBitcast(t_i32, w), c_sh, c_16)));
+                    case 4u: return mod.OpBitFieldUExtract(t_u32, w, c_sh, c_16);
+                    case 5u: return mod.OpBitcast(t_u32, mod.OpBitFieldSExtract(t_i32, mod.OpBitcast(t_i32, w), c_sh, c_16));
+                    default: return as_u32(mod.OpCompositeExtract(t_f32, mod.OpUnpackHalf2x16(t_v2f, w), lane));
+                    }
+                };
+                auto unpack_8 = [&](Sirit::Id w, uint32_t lane) -> Sirit::Id {
+                    uint32_t shift = lane * 8u;
+                    Sirit::Id c_sh = mod.Constant(t_u32, shift);
+                    Sirit::Id c_8 = mod.Constant(t_u32, 8u);
+                    switch (nfmt) {
+                    case 0u: return as_u32(mod.OpCompositeExtract(t_f32, mod.OpUnpackUnorm4x8(t_v4f, w), lane));
+                    case 1u: return as_u32(mod.OpCompositeExtract(t_f32, mod.OpUnpackSnorm4x8(t_v4f, w), lane));
+                    case 2u: return as_u32(mod.OpConvertUToF(t_f32, mod.OpBitFieldUExtract(t_u32, w, c_sh, c_8)));
+                    case 3u: return as_u32(mod.OpConvertSToF(t_f32, mod.OpBitFieldSExtract(t_i32, mod.OpBitcast(t_i32, w), c_sh, c_8)));
+                    case 4u: return mod.OpBitFieldUExtract(t_u32, w, c_sh, c_8);
+                    case 5u: return mod.OpBitcast(t_u32, mod.OpBitFieldSExtract(t_i32, mod.OpBitcast(t_i32, w), c_sh, c_8));
+                    default: return as_u32(mod.OpCompositeExtract(t_f32, mod.OpUnpackUnorm4x8(t_v4f, w), lane));
+                    }
+                };
+
+                switch (dfmt) {
+                case 1u: { /* 8 */
+                    Sirit::Id w0 = load_u32_byte(0u);
+                    raw[0] = unpack_8(w0, 0u);
+                    break;
+                }
+                case 2u: { /* 16 */
+                    Sirit::Id w0 = load_u32_byte(0u);
+                    raw[0] = unpack_16(w0, 0u);
+                    break;
+                }
+                case 3u: { /* 8_8 */
+                    Sirit::Id w0 = load_u32_byte(0u);
+                    raw[0] = unpack_8(w0, 0u);
+                    raw[1] = unpack_8(w0, 1u);
+                    break;
+                }
+                case 4u: /* 32 */
+                    raw[0] = load_u32_byte(0u);
+                    break;
+                case 5u: { /* 16_16 */
+                    Sirit::Id w0 = load_u32_byte(0u);
+                    raw[0] = unpack_16(w0, 0u);
+                    raw[1] = unpack_16(w0, 1u);
+                    break;
+                }
+                case 10u: { /* 8_8_8_8 */
+                    Sirit::Id w0 = load_u32_byte(0u);
+                    for (uint32_t c = 0; c < 4u; ++c) raw[c] = unpack_8(w0, c);
+                    break;
+                }
+                case 11u: /* 32_32 */
+                    raw[0] = load_u32_byte(0u);
+                    raw[1] = load_u32_byte(4u);
+                    break;
+                case 12u: { /* 16_16_16_16 */
+                    Sirit::Id w0 = load_u32_byte(0u);
+                    Sirit::Id w1 = load_u32_byte(4u);
+                    raw[0] = unpack_16(w0, 0u);
+                    raw[1] = unpack_16(w0, 1u);
+                    raw[2] = unpack_16(w1, 0u);
+                    raw[3] = unpack_16(w1, 1u);
+                    break;
+                }
+                case 13u: /* 32_32_32 */
+                    raw[0] = load_u32_byte(0u);
+                    raw[1] = load_u32_byte(4u);
+                    raw[2] = load_u32_byte(8u);
+                    break;
+                case 14u: /* 32_32_32_32 */
+                default:
+                    for (uint32_t c = 0; c < ncomp && c < 4u; ++c) {
+                        raw[c] = load_u32_byte(c * 4u);
+                    }
+                    break;
+                }
+
                 for (uint32_t k = 0; k < ncomp && ins.vdata + k < 256u; ++k) {
-                    Sirit::Id idx = (k == 0u) ? base_dw : mod.OpIAdd(t_u32, base_dw, mod.Constant(t_u32, k));
-                    write_vdst(ins.vdata + k, load_ssbo_dw(ssbo, idx));
+                    Sirit::Id out_val = zero_val;
+                    switch (dst_sel[k]) {
+                    case 0u: out_val = zero_val; break;
+                    case 1u: out_val = one_val; break;
+                    case 4u: out_val = raw[0]; break;
+                    case 5u: out_val = raw[1]; break;
+                    case 6u: out_val = raw[2]; break;
+                    case 7u: out_val = raw[3]; break;
+                    default: out_val = (k < 4u) ? raw[k] : zero_val; break;
+                    }
+                    write_vdst(ins.vdata + k, out_val);
                 }
                 break;
             }

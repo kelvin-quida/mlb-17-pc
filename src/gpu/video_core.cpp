@@ -390,9 +390,14 @@ static uint64_t hash_guest_tex_sample(const uint8_t *src, size_t byte_len) {
             h *= 1099511628211ULL;
         }
     };
-    mix_range(0u, 64u);
-    if (byte_len > 128u) mix_range(byte_len / 2u, 64u);
-    if (byte_len > 64u) mix_range(byte_len - 64u, 64u);
+    if (byte_len <= 512u) {
+        mix_range(0u, byte_len);
+    } else {
+        for (size_t i = 0; i < 8u; ++i) {
+            size_t off = (i * (byte_len - 64u)) / 7u;
+            mix_range(off, 64u);
+        }
+    }
     return h;
 }
 
@@ -948,10 +953,11 @@ static MlbVmaBuffer *upload_guest_buffer(VideoCore *vc, uint64_t addr, size_t by
     if (vc->is_mapped_fn && !vc->is_mapped_fn(vc->is_mapped_ctx, static_cast<uintptr_t>(addr), byte_sz)) {
         return nullptr;
     }
+    size_t alloc_sz = std::max<size_t>(16u, (byte_sz + 15u) & ~size_t(15u));
     uint64_t key = addr ^ (static_cast<uint64_t>(usage) << 48);
     auto it = vc->buffers.find(key);
     MlbVmaBuffer *vb = nullptr;
-    if (it != vc->buffers.end() && it->second.size >= byte_sz) {
+    if (it != vc->buffers.end() && it->second.size >= alloc_sz) {
         vb = &it->second;
     } else {
         if (it != vc->buffers.end()) {
@@ -959,14 +965,22 @@ static MlbVmaBuffer *upload_guest_buffer(VideoCore *vc, uint64_t addr, size_t by
             vc->buffers.erase(it);
         }
         MlbVmaBuffer nb{};
-        if (!mlb_vma_create_buffer(vc->vma, byte_sz, usage, VMA_BUF_HOST_VISIBLE_SEQ_WRITE, &nb)) {
+        if (!mlb_vma_create_buffer(vc->vma, alloc_sz, usage, VMA_BUF_HOST_VISIBLE_SEQ_WRITE, &nb)) {
             return nullptr;
         }
         auto [ins, _] = vc->buffers.emplace(key, nb);
         vb = &ins->second;
     }
-    if (!mlb_vma_upload_buffer(vc->vma, vb, reinterpret_cast<const void *>(static_cast<uintptr_t>(addr)), byte_sz)) {
-        return nullptr;
+    if (alloc_sz == byte_sz) {
+        if (!mlb_vma_upload_buffer(vc->vma, vb, reinterpret_cast<const void *>(static_cast<uintptr_t>(addr)), byte_sz)) {
+            return nullptr;
+        }
+    } else {
+        std::vector<uint8_t> padded(alloc_sz, 0u);
+        std::memcpy(padded.data(), reinterpret_cast<const void *>(static_cast<uintptr_t>(addr)), byte_sz);
+        if (!mlb_vma_upload_buffer(vc->vma, vb, padded.data(), alloc_sz)) {
+            return nullptr;
+        }
     }
     return vb;
 }
@@ -1396,13 +1410,23 @@ static void vc_on_draw(void *udata, const Pm4DrawInfo *draw) {
             if (sh->buf_is_ptr[slot]) {
                 if (!read_desc_words(ud, sg, sh->buf_is_indirect[slot], sh->buf_indirect_dw_off[slot], 2u, dw)) continue;
                 addr = static_cast<uint64_t>(dw[0]) | (static_cast<uint64_t>(dw[1]) << 32);
-                sz = 256u;
+                if (addr >= 0x10000ULL && vc->is_mapped_fn &&
+                    vc->is_mapped_fn(vc->is_mapped_ctx, static_cast<uintptr_t>(addr), 4096u)) {
+                    sz = 4096u;
+                } else {
+                    sz = 256u;
+                }
             } else {
                 if (!read_desc_words(ud, sg, sh->buf_is_indirect[slot], sh->buf_indirect_dw_off[slot], 4u, dw)) continue;
                 addr = static_cast<uint64_t>(dw[0]) | (static_cast<uint64_t>(dw[1] & 0xFFFFu) << 32);
                 uint32_t stride = (dw[1] >> 16) & 0x3FFFu;
                 uint32_t num_rec = dw[2];
-                sz = stride ? (static_cast<size_t>(stride) * num_rec) : static_cast<size_t>(num_rec);
+                if (stride > 0u) {
+                    sz = (num_rec > 0u) ? (static_cast<size_t>(stride) * num_rec) : static_cast<size_t>(stride);
+                } else {
+                    sz = static_cast<size_t>(num_rec);
+                }
+                if (sz < 16u && num_rec > 0u) sz = 16u;
                 if (sz > (16ULL * 1024ULL * 1024ULL)) sz = 16ULL * 1024ULL * 1024ULL;
             }
             MlbVmaBuffer *vb = upload_guest_buffer(vc, addr, sz, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
@@ -1776,7 +1800,7 @@ bool vc_readback_render_target_rgba8(VideoCore *vc,
         std::vector<uint8_t> raw(raw_sz);
         ok = mlb_vma_readback_buffer(vc->vma, &readback, raw.data(), raw_sz);
         if (ok) {
-            if (rt.image.format == VK_FORMAT_B8G8R8A8_UNORM) {
+            if (rt.image.format == VK_FORMAT_B8G8R8A8_UNORM || rt.image.format == VK_FORMAT_B8G8R8A8_SRGB) {
                 for (size_t i = 0; i < rgba_sz; i += 4u) {
                     out_rgba[i + 0] = raw[i + 2];
                     out_rgba[i + 1] = raw[i + 1];
