@@ -13,6 +13,13 @@ typedef struct KeySlot {
 static KeySlot g_keys[HLE_MAX_TLS_KEYS];
 static _Atomic int g_key_lock = 0;
 static _Thread_local void *tl_key_vals[HLE_MAX_TLS_KEYS];
+static HleThreadLifecycleFn g_on_thread_init = NULL;
+static HleThreadLifecycleFn g_on_thread_exit = NULL;
+
+void hle_thread_set_lifecycle_hooks(HleThreadLifecycleFn on_init, HleThreadLifecycleFn on_exit) {
+    g_on_thread_init = on_init;
+    g_on_thread_exit = on_exit;
+}
 
 static void key_spin_lock(void) {
     while (atomic_exchange_explicit(&g_key_lock, 1, memory_order_acquire) != 0) {
@@ -27,9 +34,11 @@ static void key_spin_unlock(void) {
 static void *guest_thread_trampoline(void *param) {
     HleThreadHandle *h = (HleThreadHandle *)param;
     plat_init_guest_fpu();
+    if (g_on_thread_init) g_on_thread_init();
     if (h->name[0]) plat_thread_set_name(h->name);
     void *ret = h->guest_entry(h->guest_arg);
     hle_thread_keys_cleanup();
+    if (g_on_thread_exit) g_on_thread_exit();
     return ret;
 }
 

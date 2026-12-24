@@ -58,10 +58,39 @@ typedef struct CpuPatchStats {
     size_t sites_count;
 } CpuPatchStats;
 
+typedef struct CpuFsPatchStats {
+    size_t tcb_sites_patched;
+    size_t canary_sites_patched;
+    size_t other_fs_sites;
+} CpuFsPatchStats;
+
+typedef struct CpuFsAccessInfo {
+    bool valid;
+    uint8_t length;
+    uint8_t dst_gpr;     /* 0=RAX,1=RCX,2=RDX,3=RBX,4=RSP,5=RBP,6=RSI,7=RDI,8..15=R8..R15 */
+    uint8_t access_bits; /* 32 or 64 */
+    int64_t disp;
+} CpuFsAccessInfo;
+
 void cpu_detect_features(CpuFeatures *out);
 
 /* Decodes x86-64 code with Zydis and counts SSE4a/BMI1/MOVBE instructions. */
 bool cpu_scan_x64_code(const uint8_t *code, size_t size, CpuScanReport *out);
+
+/* Rewrites 9-byte `mov r64, qword ptr fs:[0x0]` and `fs:[0x28]` in place to
+ * Windows TEB TLS slots at `gs:[gs_tcb_off]` and `gs:[gs_canary_off]`. */
+bool cpu_patch_fs_to_gs_buffer(uint8_t *code, size_t size,
+                               uint32_t gs_tcb_off, uint32_t gs_canary_off,
+                               CpuFsPatchStats *out);
+
+/* Decodes a single `mov r64/r32, fs:[disp]` instruction for VEH fallback emulation. */
+bool cpu_decode_fs_access(const uint8_t *code, size_t max_len, CpuFsAccessInfo *out);
+
+/* Formats a single x86-64 instruction at `runtime_addr` in Intel syntax. */
+bool cpu_format_instruction(const uint8_t *code, size_t max_len,
+                            uint64_t runtime_addr,
+                            char *out_buf, size_t out_cap,
+                            uint8_t *out_len);
 
 /* Bit-exact AMD APM Vol. 4 SSE4a reference evaluators on 128-bit XMM lanes (uint64_t[2]). */
 void cpu_eval_extrq_imm(uint64_t dst[2], uint8_t length, uint8_t index);

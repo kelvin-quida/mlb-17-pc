@@ -12,6 +12,7 @@ extern "C" {
 #endif
 
 typedef void *(PS4_ABI *HleGuestThreadEntry)(void *arg);
+typedef void (*HleThreadLifecycleFn)(void);
 
 typedef struct HleThreadHandle {
     PlatThread native;
@@ -44,6 +45,7 @@ int32_t hle_key_delete(uint32_t key);
 int32_t hle_setspecific(uint32_t key, const void *value);
 void *hle_getspecific(uint32_t key);
 void hle_thread_keys_cleanup(void);
+void hle_thread_set_lifecycle_hooks(HleThreadLifecycleFn on_init, HleThreadLifecycleFn on_exit);
 
 #ifdef __cplusplus
 }

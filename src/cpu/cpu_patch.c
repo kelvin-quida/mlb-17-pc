@@ -105,6 +105,179 @@ static uint8_t xmm_index_from_reg(ZydisRegister reg) {
     return 0;
 }
 
+static bool gpr_index_from_reg(ZydisRegister reg, uint8_t *out_idx, uint8_t *out_bits) {
+    switch (reg) {
+    case ZYDIS_REGISTER_RAX:  *out_idx = 0;  *out_bits = 64; return true;
+    case ZYDIS_REGISTER_RCX:  *out_idx = 1;  *out_bits = 64; return true;
+    case ZYDIS_REGISTER_RDX:  *out_idx = 2;  *out_bits = 64; return true;
+    case ZYDIS_REGISTER_RBX:  *out_idx = 3;  *out_bits = 64; return true;
+    case ZYDIS_REGISTER_RSP:  *out_idx = 4;  *out_bits = 64; return true;
+    case ZYDIS_REGISTER_RBP:  *out_idx = 5;  *out_bits = 64; return true;
+    case ZYDIS_REGISTER_RSI:  *out_idx = 6;  *out_bits = 64; return true;
+    case ZYDIS_REGISTER_RDI:  *out_idx = 7;  *out_bits = 64; return true;
+    case ZYDIS_REGISTER_R8:   *out_idx = 8;  *out_bits = 64; return true;
+    case ZYDIS_REGISTER_R9:   *out_idx = 9;  *out_bits = 64; return true;
+    case ZYDIS_REGISTER_R10:  *out_idx = 10; *out_bits = 64; return true;
+    case ZYDIS_REGISTER_R11:  *out_idx = 11; *out_bits = 64; return true;
+    case ZYDIS_REGISTER_R12:  *out_idx = 12; *out_bits = 64; return true;
+    case ZYDIS_REGISTER_R13:  *out_idx = 13; *out_bits = 64; return true;
+    case ZYDIS_REGISTER_R14:  *out_idx = 14; *out_bits = 64; return true;
+    case ZYDIS_REGISTER_R15:  *out_idx = 15; *out_bits = 64; return true;
+    case ZYDIS_REGISTER_EAX:  *out_idx = 0;  *out_bits = 32; return true;
+    case ZYDIS_REGISTER_ECX:  *out_idx = 1;  *out_bits = 32; return true;
+    case ZYDIS_REGISTER_EDX:  *out_idx = 2;  *out_bits = 32; return true;
+    case ZYDIS_REGISTER_EBX:  *out_idx = 3;  *out_bits = 32; return true;
+    case ZYDIS_REGISTER_ESP:  *out_idx = 4;  *out_bits = 32; return true;
+    case ZYDIS_REGISTER_EBP:  *out_idx = 5;  *out_bits = 32; return true;
+    case ZYDIS_REGISTER_ESI:  *out_idx = 6;  *out_bits = 32; return true;
+    case ZYDIS_REGISTER_EDI:  *out_idx = 7;  *out_bits = 32; return true;
+    case ZYDIS_REGISTER_R8D:  *out_idx = 8;  *out_bits = 32; return true;
+    case ZYDIS_REGISTER_R9D:  *out_idx = 9;  *out_bits = 32; return true;
+    case ZYDIS_REGISTER_R10D: *out_idx = 10; *out_bits = 32; return true;
+    case ZYDIS_REGISTER_R11D: *out_idx = 11; *out_bits = 32; return true;
+    case ZYDIS_REGISTER_R12D: *out_idx = 12; *out_bits = 32; return true;
+    case ZYDIS_REGISTER_R13D: *out_idx = 13; *out_bits = 32; return true;
+    case ZYDIS_REGISTER_R14D: *out_idx = 14; *out_bits = 32; return true;
+    case ZYDIS_REGISTER_R15D: *out_idx = 15; *out_bits = 32; return true;
+    default: return false;
+    }
+}
+
+bool cpu_patch_fs_to_gs_buffer(uint8_t *code, size_t size,
+                               uint32_t gs_tcb_off, uint32_t gs_canary_off,
+                               CpuFsPatchStats *out) {
+    if (!code || !out) return false;
+    memset(out, 0, sizeof(*out));
+
+    ZydisDecoder decoder;
+    if (!ZYAN_SUCCESS(ZydisDecoderInit(&decoder, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64))) {
+        return false;
+    }
+
+    ZydisDecodedInstruction ins;
+    ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT];
+    size_t offset = 0;
+
+    while (offset < size) {
+        ZyanStatus st = ZydisDecoderDecodeFull(&decoder, code + offset, size - offset, &ins, ops);
+        if (!ZYAN_SUCCESS(st)) {
+            offset++;
+            continue;
+        }
+
+        bool patched = false;
+        if (ins.mnemonic == ZYDIS_MNEMONIC_MOV &&
+            ins.operand_count_visible >= 2 &&
+            ops[0].type == ZYDIS_OPERAND_TYPE_REGISTER &&
+            ops[0].size == 64 &&
+            ops[1].type == ZYDIS_OPERAND_TYPE_MEMORY &&
+            ops[1].mem.segment == ZYDIS_REGISTER_FS &&
+            ops[1].mem.base == ZYDIS_REGISTER_NONE &&
+            ops[1].mem.index == ZYDIS_REGISTER_NONE &&
+            ins.length == 9 &&
+            code[offset] == 0x64u &&
+            ins.raw.disp.size == 32 &&
+            (size_t)ins.raw.disp.offset + 4u <= 9u) {
+            int64_t disp = ops[1].mem.disp.has_displacement ? ops[1].mem.disp.value : 0;
+            uint32_t new_disp = 0;
+            if (disp == 0x0 && gs_tcb_off != 0) {
+                new_disp = gs_tcb_off;
+                out->tcb_sites_patched++;
+                patched = true;
+            } else if (disp == 0x28 && gs_canary_off != 0) {
+                new_disp = gs_canary_off;
+                out->canary_sites_patched++;
+                patched = true;
+            }
+            if (patched) {
+                code[offset] = 0x65u; /* FS override (0x64) -> GS override (0x65) */
+                memcpy(code + offset + ins.raw.disp.offset, &new_disp, sizeof(new_disp));
+            }
+        }
+
+        if (!patched) {
+            for (uint8_t k = 0; k < ins.operand_count_visible; ++k) {
+                if (ops[k].type == ZYDIS_OPERAND_TYPE_MEMORY &&
+                    ops[k].mem.segment == ZYDIS_REGISTER_FS) {
+                    out->other_fs_sites++;
+                    break;
+                }
+            }
+        }
+
+        offset += ins.length;
+    }
+
+    return true;
+}
+
+bool cpu_decode_fs_access(const uint8_t *code, size_t max_len, CpuFsAccessInfo *out) {
+    if (!code || !out || max_len == 0) return false;
+    memset(out, 0, sizeof(*out));
+
+    ZydisDecoder decoder;
+    if (!ZYAN_SUCCESS(ZydisDecoderInit(&decoder, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64))) {
+        return false;
+    }
+
+    ZydisDecodedInstruction ins;
+    ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT];
+    if (!ZYAN_SUCCESS(ZydisDecoderDecodeFull(&decoder, code, max_len, &ins, ops))) {
+        return false;
+    }
+
+    if (ins.mnemonic != ZYDIS_MNEMONIC_MOV || ins.operand_count_visible < 2) return false;
+    if (ops[0].type != ZYDIS_OPERAND_TYPE_REGISTER) return false;
+    if (ops[1].type != ZYDIS_OPERAND_TYPE_MEMORY) return false;
+    if (ops[1].mem.segment != ZYDIS_REGISTER_FS ||
+        ops[1].mem.base != ZYDIS_REGISTER_NONE ||
+        ops[1].mem.index != ZYDIS_REGISTER_NONE) {
+        return false;
+    }
+
+    uint8_t idx = 0, bits = 0;
+    if (!gpr_index_from_reg(ops[0].reg.value, &idx, &bits)) return false;
+
+    out->valid = true;
+    out->length = ins.length;
+    out->dst_gpr = idx;
+    out->access_bits = bits;
+    out->disp = ops[1].mem.disp.has_displacement ? ops[1].mem.disp.value : 0;
+    return true;
+}
+
+bool cpu_format_instruction(const uint8_t *code, size_t max_len,
+                            uint64_t runtime_addr,
+                            char *out_buf, size_t out_cap,
+                            uint8_t *out_len) {
+    if (!code || max_len == 0 || !out_buf || out_cap == 0) return false;
+    out_buf[0] = '\0';
+    if (out_len) *out_len = 0;
+
+    ZydisDecoder decoder;
+    if (!ZYAN_SUCCESS(ZydisDecoderInit(&decoder, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64))) {
+        return false;
+    }
+    ZydisFormatter formatter;
+    if (!ZYAN_SUCCESS(ZydisFormatterInit(&formatter, ZYDIS_FORMATTER_STYLE_INTEL))) {
+        return false;
+    }
+
+    ZydisDecodedInstruction ins;
+    ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT];
+    if (!ZYAN_SUCCESS(ZydisDecoderDecodeFull(&decoder, code, max_len, &ins, ops))) {
+        return false;
+    }
+    if (!ZYAN_SUCCESS(ZydisFormatterFormatInstruction(&formatter, &ins, ops,
+                                                      ins.operand_count_visible,
+                                                      out_buf, out_cap,
+                                                      runtime_addr, ZYAN_NULL))) {
+        return false;
+    }
+    if (out_len) *out_len = ins.length;
+    return true;
+}
+
 bool cpu_scan_x64_code(const uint8_t *code, size_t size, CpuScanReport *out) {
     if (!code || !out) return false;
     memset(out, 0, sizeof(*out));
