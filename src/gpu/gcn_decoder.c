@@ -4,20 +4,23 @@
 
 const char *gcn_format_name(GcnFormat fmt) {
     switch (fmt) {
-    case GCN_FMT_SOP2:  return "SOP2";
-    case GCN_FMT_SOPK:  return "SOPK";
-    case GCN_FMT_SOP1:  return "SOP1";
-    case GCN_FMT_SOPC:  return "SOPC";
-    case GCN_FMT_SOPP:  return "SOPP";
-    case GCN_FMT_SMRD:  return "SMRD";
-    case GCN_FMT_VOP2:  return "VOP2";
-    case GCN_FMT_VOP1:  return "VOP1";
-    case GCN_FMT_VOPC:  return "VOPC";
-    case GCN_FMT_VOP3:  return "VOP3";
-    case GCN_FMT_MUBUF: return "MUBUF";
-    case GCN_FMT_MTBUF: return "MTBUF";
-    case GCN_FMT_EXP:   return "EXP";
-    default:            return "UNKNOWN";
+    case GCN_FMT_SOP2:   return "SOP2";
+    case GCN_FMT_SOPK:   return "SOPK";
+    case GCN_FMT_SOP1:   return "SOP1";
+    case GCN_FMT_SOPC:   return "SOPC";
+    case GCN_FMT_SOPP:   return "SOPP";
+    case GCN_FMT_SMRD:   return "SMRD";
+    case GCN_FMT_VOP2:   return "VOP2";
+    case GCN_FMT_VOP1:   return "VOP1";
+    case GCN_FMT_VOPC:   return "VOPC";
+    case GCN_FMT_VOP3:   return "VOP3";
+    case GCN_FMT_VINTRP: return "VINTRP";
+    case GCN_FMT_DS:     return "DS";
+    case GCN_FMT_MUBUF:  return "MUBUF";
+    case GCN_FMT_MTBUF:  return "MTBUF";
+    case GCN_FMT_MIMG:   return "MIMG";
+    case GCN_FMT_EXP:    return "EXP";
+    default:             return "UNKNOWN";
     }
 }
 
@@ -69,8 +72,20 @@ bool gcn_decode_instruction(const uint32_t *code, size_t avail_dwords, GcnInstru
         out->format = GCN_FMT_SMRD;
         out->opcode = (w >> 22) & 0x1Fu;
         out->dst = (w >> 15) & 0x7Fu;
+        out->smrd_sbase = ((w >> 9) & 0x3Fu) * 2u;
+        out->smrd_imm = ((w >> 8) & 1u) != 0u;
+        out->smrd_offset = w & 0xFFu;
         out->src0 = (w >> 9) & 0x3Fu;
         out->src1 = w & 0xFFu;
+        return true;
+    }
+    if (p6 == 0x32u) { /* VINTRP (32-bit) */
+        out->format = GCN_FMT_VINTRP;
+        out->opcode = (w >> 16) & 0x3u;
+        out->dst = (w >> 18) & 0xFFu;
+        out->vsrc = w & 0xFFu;
+        out->attr_chan = (w >> 8) & 0x3u;
+        out->attr = (w >> 10) & 0x3Fu;
         return true;
     }
     if (p6 == 0x34u) { /* VOP3 (64-bit) */
@@ -79,24 +94,68 @@ bool gcn_decode_instruction(const uint32_t *code, size_t avail_dwords, GcnInstru
         out->raw1 = code[1];
         out->opcode = (w >> 17) & 0x1FFu;
         out->dst = w & 0xFFu;
+        out->vop3_abs = (w >> 8) & 0x7u;
+        out->vop3_clamp = ((w >> 11) & 1u) != 0u;
         out->src0 = code[1] & 0x1FFu;
         out->src1 = (code[1] >> 9) & 0x1FFu;
+        out->src2 = (code[1] >> 18) & 0x1FFu;
+        out->vop3_omod = (code[1] >> 27) & 0x3u;
+        out->vop3_neg = (code[1] >> 29) & 0x7u;
         out->dword_len = 2;
         return true;
     }
-    if (p6 == 0x38u || p6 == 0x3Au || p6 == 0x3Eu) { /* MUBUF / MTBUF / EXP (64-bit) */
+    if (p6 == 0x36u) { /* DS (64-bit) */
+        if (avail_dwords < 2) return false;
+        out->format = GCN_FMT_DS;
+        out->raw1 = code[1];
+        out->opcode = (w >> 18) & 0xFFu;
+        out->vaddr = code[1] & 0xFFu;
+        out->vdata = (code[1] >> 8) & 0xFFu;
+        out->dst = (code[1] >> 24) & 0xFFu;
+        out->dword_len = 2;
+        return true;
+    }
+    if (p6 == 0x38u || p6 == 0x3Au || p6 == 0x3Cu || p6 == 0x3Eu) { /* MUBUF/MTBUF/MIMG/EXP (64-bit) */
         if (avail_dwords < 2) return false;
         out->raw1 = code[1];
         out->dword_len = 2;
         if (p6 == 0x38u) {
             out->format = GCN_FMT_MUBUF;
             out->opcode = (w >> 18) & 0x7Fu;
+            out->mem_offset = w & 0xFFFu;
+            out->offen = ((w >> 12) & 1u) != 0u;
+            out->idxen = ((w >> 13) & 1u) != 0u;
+            out->vaddr = code[1] & 0xFFu;
+            out->vdata = (code[1] >> 8) & 0xFFu;
+            out->srsrc = ((code[1] >> 16) & 0x1Fu) * 4u;
+            out->dst = out->vdata;
         } else if (p6 == 0x3Au) {
             out->format = GCN_FMT_MTBUF;
             out->opcode = (w >> 16) & 0x7u;
+            out->mem_offset = w & 0xFFFu;
+            out->offen = ((w >> 12) & 1u) != 0u;
+            out->idxen = ((w >> 13) & 1u) != 0u;
+            out->vaddr = code[1] & 0xFFu;
+            out->vdata = (code[1] >> 8) & 0xFFu;
+            out->srsrc = ((code[1] >> 16) & 0x1Fu) * 4u;
+            out->dst = out->vdata;
+        } else if (p6 == 0x3Cu) {
+            out->format = GCN_FMT_MIMG;
+            out->opcode = (w >> 18) & 0x7Fu;
+            out->dmask = (w >> 8) & 0xFu;
+            out->vaddr = code[1] & 0xFFu;
+            out->vdata = (code[1] >> 8) & 0xFFu;
+            out->srsrc = ((code[1] >> 16) & 0x1Fu) * 4u;
+            out->ssamp = ((code[1] >> 21) & 0x1Fu) * 4u;
+            out->dst = out->vdata;
         } else {
             out->format = GCN_FMT_EXP;
-            out->opcode = (w >> 4) & 0x3Fu; /* target */
+            out->exp_en = w & 0xFu;
+            out->exp_target = (w >> 4) & 0x3Fu;
+            out->exp_compr = ((w >> 10) & 1u) != 0u;
+            out->exp_done = ((w >> 11) & 1u) != 0u;
+            out->exp_vm = ((w >> 12) & 1u) != 0u;
+            out->opcode = out->exp_target;
         }
         return true;
     }
@@ -136,6 +195,12 @@ bool gcn_decode_instruction(const uint32_t *code, size_t avail_dwords, GcnInstru
         out->opcode = (w >> 23) & 0x1Fu;
         out->dst = (w >> 16) & 0x7Fu;
         out->src0 = w & 0xFFFFu;
+        if (out->opcode == 0x15u) { /* S_SETREG_IMM32_B32 */
+            if (avail_dwords < 2) return false;
+            out->has_literal = true;
+            out->literal = code[1];
+            out->dword_len = 2;
+        }
         return true;
     }
 
@@ -160,7 +225,8 @@ bool gcn_decode_instruction(const uint32_t *code, size_t avail_dwords, GcnInstru
         out->dst = (w >> 17) & 0xFFu;
         out->src0 = w & 0x1FFu;
         out->src1 = (w >> 9) & 0xFFu;
-        if (out->src0 == 255u) {
+        /* V_MADMK_F32 (0x20) and V_MADAK_F32 (0x21) always carry a 32-bit literal constant. */
+        if (out->src0 == 255u || out->opcode == 0x20u || out->opcode == 0x21u) {
             if (avail_dwords < 2) return false;
             out->has_literal = true;
             out->literal = code[1];
@@ -170,6 +236,70 @@ bool gcn_decode_instruction(const uint32_t *code, size_t avail_dwords, GcnInstru
     }
 
     return true;
+}
+
+size_t gcn_measure_shader_dwords(const uint32_t *code, size_t max_dwords) {
+    if (!code || max_dwords == 0u) return 0u;
+    size_t pos = 0u;
+    while (pos < max_dwords) {
+        GcnInstruction ins;
+        if (!gcn_decode_instruction(code + pos, max_dwords - pos, &ins)) {
+            return 0u;
+        }
+        pos += ins.dword_len;
+        if (ins.format == GCN_FMT_SOPP && ins.is_endpgm) {
+            return pos;
+        }
+    }
+    return 0u;
+}
+
+static uint32_t read_le32(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+size_t fxbps4_extract_shaders(const uint8_t *data,
+                              size_t size,
+                              FxbShaderEntry *out_entries,
+                              size_t max_entries) {
+    if (!data || size < 32u || !out_entries || max_entries == 0u) return 0u;
+    static const uint8_t k_magic[7] = { 'O', 'r', 'b', 'S', 'h', 'd', 'r' };
+    size_t count = 0u;
+
+    for (size_t i = 0; i + 24u <= size && count < max_entries; ++i) {
+        if (memcmp(data + i, k_magic, sizeof(k_magic)) != 0) continue;
+
+        uint32_t w0 = read_le32(data + i + 8u);
+        uint32_t hash = read_le32(data + i + 16u);
+        uint32_t code_len = (w0 >> 8) & 0xFFFFFFu;
+        if (code_len == 0u || (code_len & 3u) != 0u || code_len > i || code_len > 262144u) {
+            continue;
+        }
+
+        /* Find S_ENDPGM (0xBF810000) immediately preceding OrbShdr footer */
+        size_t search_start = (i > 256u) ? (i - 256u) : 0u;
+        size_t endpgm_off = SIZE_MAX;
+        for (size_t j = (i & ~3u); j >= search_start + 4u; j -= 4u) {
+            size_t cand = j - 4u;
+            if (read_le32(data + cand) == 0xBF810000u) {
+                endpgm_off = cand;
+                break;
+            }
+            if (j == 4u) break;
+        }
+        if (endpgm_off == SIZE_MAX || endpgm_off + 4u < code_len) continue;
+
+        size_t code_start = endpgm_off + 4u - code_len;
+        out_entries[count].code_offset = code_start;
+        out_entries[count].code_dwords = code_len / 4u;
+        out_entries[count].footer_offset = i;
+        out_entries[count].hash = hash;
+        out_entries[count].flags = w0 & 0xFFu;
+        out_entries[count].stage_hint = (uint8_t)(w0 & 0xFFu);
+        count++;
+        i += 7u;
+    }
+    return count;
 }
 
 typedef struct SpvBuf {

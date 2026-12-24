@@ -13,45 +13,116 @@
 #pragma clang diagnostic pop
 #endif
 
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <vector>
 
+static inline uint64_t fnv1a_u32(uint64_t h, uint32_t w) {
+    for (int b = 0; b < 4; ++b) {
+        h ^= (w >> (b * 8)) & 0xFFu;
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
 uint64_t gcn_hash_compute_shader(const GcnRecompileInput *input) {
     if (!input || !input->code) return 0;
     uint64_t h = 14695981039346656037ULL;
     for (size_t i = 0; i < input->dword_count; ++i) {
-        uint32_t w = input->code[i];
-        for (int b = 0; b < 4; ++b) {
-            h ^= (w >> (b * 8)) & 0xFFu;
-            h *= 1099511628211ULL;
-        }
+        h = fnv1a_u32(h, input->code[i]);
     }
     const uint32_t shape[3] = {
         input->local_size_x ? input->local_size_x : 64u,
         input->local_size_y ? input->local_size_y : 1u,
         input->local_size_z ? input->local_size_z : 1u
     };
-    for (uint32_t s : shape) {
-        h ^= s;
-        h *= 1099511628211ULL;
+    for (uint32_t s : shape) h = fnv1a_u32(h, s);
+    return h;
+}
+
+uint64_t gcn_hash_graphics_shader(const GcnGraphicsRecompileInput *input) {
+    if (!input) return 0;
+    uint64_t h = 14695981039346656037ULL;
+    h = fnv1a_u32(h, static_cast<uint32_t>(input->stage));
+    h = fnv1a_u32(h, static_cast<uint32_t>(input->embedded_id));
+    h = fnv1a_u32(h, input->max_params_hint);
+    if (input->embedded_id < 0 && input->code) {
+        size_t pos = 0;
+        while (pos < input->dword_count) {
+            GcnInstruction ins{};
+            if (!gcn_decode_instruction(input->code + pos, input->dword_count - pos, &ins)) {
+                h = fnv1a_u32(h, input->code[pos]);
+                pos++;
+                continue;
+            }
+            for (uint32_t d = 0; d < ins.dword_len && pos + d < input->dword_count; ++d) {
+                h = fnv1a_u32(h, input->code[pos + d]);
+            }
+            if (ins.format == GCN_FMT_SOP1 && ins.opcode == 0x21u && input->is_mapped_fn) {
+                /* s_swappc_b64: hash fetch shader bytecode and V# stride hints (not ring addrs). */
+                if (ins.src0 + 1u < 16u) {
+                    uint64_t faddr = static_cast<uint64_t>(input->user_data[ins.src0]) |
+                                     (static_cast<uint64_t>(input->user_data[ins.src0 + 1u]) << 32);
+                    if (faddr >= 0x10000ULL &&
+                        input->is_mapped_fn(input->is_mapped_ctx, static_cast<uintptr_t>(faddr), 64u)) {
+                        const uint32_t *fcode = reinterpret_cast<const uint32_t *>(static_cast<uintptr_t>(faddr));
+                        size_t fp = 0;
+                        while (fp < 256u) {
+                            GcnInstruction fins{};
+                            if (!gcn_decode_instruction(fcode + fp, 256u - fp, &fins)) break;
+                            for (uint32_t d = 0; d < fins.dword_len && fp + d < 256u; ++d) {
+                                h = fnv1a_u32(h, fcode[fp + d]);
+                            }
+                            if ((fins.format == GCN_FMT_MUBUF || fins.format == GCN_FMT_MTBUF) &&
+                                fins.srsrc + 1u < 16u) {
+                                uint32_t stride_bytes = (input->user_data[fins.srsrc + 1u] >> 16) & 0x3FFFu;
+                                h = fnv1a_u32(h, stride_bytes);
+                            }
+                            fp += fins.dword_len;
+                            if (fins.format == GCN_FMT_SOP1 && fins.opcode == 0x20u) break;
+                            if (fins.format == GCN_FMT_SOPP && fins.is_endpgm) break;
+                        }
+                    }
+                }
+            } else if ((ins.format == GCN_FMT_MUBUF || ins.format == GCN_FMT_MTBUF) &&
+                       ins.srsrc + 1u < 16u) {
+                uint32_t stride_bytes = (input->user_data[ins.srsrc + 1u] >> 16) & 0x3FFFu;
+                h = fnv1a_u32(h, stride_bytes);
+            }
+            pos += ins.dword_len;
+            if (ins.format == GCN_FMT_SOPP && ins.is_endpgm) break;
+        }
     }
     return h;
 }
 
-static void set_err(GcnRecompileOutput *out, const char *msg) {
-    std::snprintf(out->error, sizeof(out->error), "%s", msg);
+static void set_err(char *buf, size_t cap, const char *msg) {
+    std::snprintf(buf, cap, "%s", msg);
 }
 
-static Sirit::Id resolve_src_u32(Sirit::Module &mod,
-                                 const Sirit::Id t_u32,
-                                 const std::array<Sirit::Id, 16> &sgprs,
-                                 const std::array<Sirit::Id, 16> &vgprs,
-                                 uint32_t src,
-                                 bool has_lit,
-                                 uint32_t lit) {
+static bool copy_spv_out(const std::vector<uint32_t> &spv, uint32_t **out_words, size_t *out_count) {
+    if (spv.empty()) return false;
+    auto *heap = static_cast<uint32_t *>(std::malloc(spv.size() * sizeof(uint32_t)));
+    if (!heap) return false;
+    std::memcpy(heap, spv.data(), spv.size() * sizeof(uint32_t));
+    *out_words = heap;
+    *out_count = spv.size();
+    return true;
+}
+
+/* =========================== COMPUTE TESTBED =========================== */
+
+static Sirit::Id resolve_src_u32_cs(Sirit::Module &mod,
+                                    const Sirit::Id t_u32,
+                                    const std::array<Sirit::Id, 16> &sgprs,
+                                    const std::array<Sirit::Id, 16> &vgprs,
+                                    uint32_t src,
+                                    bool has_lit,
+                                    uint32_t lit) {
     if (src == 255u && has_lit) return mod.Constant(t_u32, lit);
     if (src >= 128u && src <= 192u) return mod.Constant(t_u32, src - 128u);
     if (src >= 193u && src <= 208u) {
@@ -67,7 +138,7 @@ bool gcn_recompile_cs_sirit(const GcnRecompileInput *input, GcnRecompileOutput *
     if (!output) return false;
     std::memset(output, 0, sizeof(*output));
     if (!input || !input->code || input->dword_count == 0) {
-        set_err(output, "invalid input buffer");
+        set_err(output->error, sizeof(output->error), "invalid input buffer");
         return false;
     }
 
@@ -79,7 +150,7 @@ bool gcn_recompile_cs_sirit(const GcnRecompileInput *input, GcnRecompileOutput *
     uint32_t lz = input->local_size_z ? input->local_size_z : 1u;
     output->shader_hash = gcn_hash_compute_shader(input);
 
-    Sirit::Module mod(0x00010300u); /* SPIR-V 1.3 (Vulkan 1.3 compatible) */
+    Sirit::Module mod(0x00010300u);
     mod.AddCapability(spv::Capability::Shader);
     mod.SetMemoryModel(spv::AddressingModel::Logical, spv::MemoryModel::GLSL450);
 
@@ -125,7 +196,7 @@ bool gcn_recompile_cs_sirit(const GcnRecompileInput *input, GcnRecompileOutput *
     while (pos < input->dword_count) {
         GcnInstruction ins{};
         if (!gcn_decode_instruction(input->code + pos, input->dword_count - pos, &ins)) {
-            set_err(output, "failed to decode GCN instruction");
+            set_err(output->error, sizeof(output->error), "failed to decode GCN instruction");
             return false;
         }
         output->instruction_count++;
@@ -135,67 +206,64 @@ bool gcn_recompile_cs_sirit(const GcnRecompileInput *input, GcnRecompileOutput *
                 saw_endpgm = true;
                 break;
             }
-            /* s_nop (0x00), s_waitcnt (0x0C): valid no-ops in structured SPIR-V */
         } else if (ins.format == GCN_FMT_SOPK && ins.opcode == 0u && ins.dst < 16u) {
-            /* s_movk_i32 */
             int32_t simm = static_cast<int16_t>(ins.src0 & 0xFFFFu);
             sgprs[ins.dst] = mod.Constant(t_u32, static_cast<uint32_t>(simm));
         } else if (ins.format == GCN_FMT_SOP2 && ins.dst < 16u) {
-            Sirit::Id a = resolve_src_u32(mod, t_u32, sgprs, vgprs, ins.src0, ins.has_literal, ins.literal);
-            Sirit::Id b = resolve_src_u32(mod, t_u32, sgprs, vgprs, ins.src1, ins.has_literal, ins.literal);
+            Sirit::Id a = resolve_src_u32_cs(mod, t_u32, sgprs, vgprs, ins.src0, ins.has_literal, ins.literal);
+            Sirit::Id b = resolve_src_u32_cs(mod, t_u32, sgprs, vgprs, ins.src1, ins.has_literal, ins.literal);
             switch (ins.opcode) {
-            case 0x00u: sgprs[ins.dst] = mod.OpIAdd(t_u32, a, b); break;       /* s_add_u32 */
-            case 0x01u: sgprs[ins.dst] = mod.OpISub(t_u32, a, b); break;       /* s_sub_u32 */
-            case 0x0Eu: sgprs[ins.dst] = mod.OpBitwiseAnd(t_u32, a, b); break; /* s_and_b32 */
-            case 0x10u: sgprs[ins.dst] = mod.OpBitwiseOr(t_u32, a, b); break;  /* s_or_b32 */
-            case 0x12u: sgprs[ins.dst] = mod.OpBitwiseXor(t_u32, a, b); break; /* s_xor_b32 */
+            case 0x00u: sgprs[ins.dst] = mod.OpIAdd(t_u32, a, b); break;
+            case 0x01u: sgprs[ins.dst] = mod.OpISub(t_u32, a, b); break;
+            case 0x0Eu: sgprs[ins.dst] = mod.OpBitwiseAnd(t_u32, a, b); break;
+            case 0x10u: sgprs[ins.dst] = mod.OpBitwiseOr(t_u32, a, b); break;
+            case 0x12u: sgprs[ins.dst] = mod.OpBitwiseXor(t_u32, a, b); break;
             default:
-                set_err(output, "unsupported SOP2 opcode");
+                set_err(output->error, sizeof(output->error), "unsupported SOP2 opcode");
                 return false;
             }
         } else if (ins.format == GCN_FMT_VOP1 && ins.dst < 16u) {
-            if (ins.opcode == 0x01u) { /* v_mov_b32 */
-                vgprs[ins.dst] = resolve_src_u32(mod, t_u32, sgprs, vgprs, ins.src0, ins.has_literal, ins.literal);
+            if (ins.opcode == 0x01u) {
+                vgprs[ins.dst] = resolve_src_u32_cs(mod, t_u32, sgprs, vgprs, ins.src0, ins.has_literal, ins.literal);
             } else {
-                set_err(output, "unsupported VOP1 opcode");
+                set_err(output->error, sizeof(output->error), "unsupported VOP1 opcode");
                 return false;
             }
         } else if (ins.format == GCN_FMT_VOP2 && ins.dst < 16u) {
-            Sirit::Id a = resolve_src_u32(mod, t_u32, sgprs, vgprs, ins.src0, ins.has_literal, ins.literal);
+            Sirit::Id a = resolve_src_u32_cs(mod, t_u32, sgprs, vgprs, ins.src0, ins.has_literal, ins.literal);
             uint32_t vsrc1 = 256u + (ins.src1 & 0xFu);
-            Sirit::Id b = resolve_src_u32(mod, t_u32, sgprs, vgprs, vsrc1, false, 0u);
+            Sirit::Id b = resolve_src_u32_cs(mod, t_u32, sgprs, vgprs, vsrc1, false, 0u);
             switch (ins.opcode) {
-            case 0x09u: vgprs[ins.dst] = mod.OpIMul(t_u32, a, b); break;              /* v_mul_i32_i24 */
-            case 0x16u: vgprs[ins.dst] = mod.OpShiftRightLogical(t_u32, b, a); break; /* v_lshrrev_b32 */
-            case 0x1Au: vgprs[ins.dst] = mod.OpShiftLeftLogical(t_u32, b, a); break;  /* v_lshlrev_b32 */
-            case 0x1Bu: vgprs[ins.dst] = mod.OpBitwiseAnd(t_u32, a, b); break;        /* v_and_b32 */
-            case 0x1Cu: vgprs[ins.dst] = mod.OpBitwiseOr(t_u32, a, b); break;         /* v_or_b32 */
-            case 0x1Du: vgprs[ins.dst] = mod.OpBitwiseXor(t_u32, a, b); break;        /* v_xor_b32 */
-            case 0x25u: vgprs[ins.dst] = mod.OpIAdd(t_u32, a, b); break;              /* v_add_i32 */
-            case 0x26u: vgprs[ins.dst] = mod.OpISub(t_u32, a, b); break;              /* v_sub_i32 */
+            case 0x09u: vgprs[ins.dst] = mod.OpIMul(t_u32, a, b); break;
+            case 0x16u: vgprs[ins.dst] = mod.OpShiftRightLogical(t_u32, b, a); break;
+            case 0x1Au: vgprs[ins.dst] = mod.OpShiftLeftLogical(t_u32, b, a); break;
+            case 0x1Bu: vgprs[ins.dst] = mod.OpBitwiseAnd(t_u32, a, b); break;
+            case 0x1Cu: vgprs[ins.dst] = mod.OpBitwiseOr(t_u32, a, b); break;
+            case 0x1Du: vgprs[ins.dst] = mod.OpBitwiseXor(t_u32, a, b); break;
+            case 0x25u: vgprs[ins.dst] = mod.OpIAdd(t_u32, a, b); break;
+            case 0x26u: vgprs[ins.dst] = mod.OpISub(t_u32, a, b); break;
             default:
-                set_err(output, "unsupported VOP2 opcode");
+                set_err(output->error, sizeof(output->error), "unsupported VOP2 opcode");
                 return false;
             }
         } else if (ins.format == GCN_FMT_MUBUF) {
-            /* GFX7 MUBUF word1: [7:0] vaddr, [15:8] vdata, [20:16] srsrc */
             uint32_t vaddr_reg = ins.raw1 & 0xFFu;
             uint32_t vdata_reg = (ins.raw1 >> 8) & 0xFFu;
             if (vaddr_reg >= 16u || vdata_reg >= 16u) {
-                set_err(output, "MUBUF VGPR out of testbed range");
+                set_err(output->error, sizeof(output->error), "MUBUF VGPR out of testbed range");
                 return false;
             }
             const Sirit::Id ptr = mod.OpAccessChain(t_ptr_elem, v_buf, c_0, vgprs[vaddr_reg]);
-            if (ins.opcode == 0x14u) { /* buffer_load_dword */
+            if (ins.opcode == 0x14u) {
                 vgprs[vdata_reg] = mod.OpLoad(t_u32, ptr);
-            } else if (ins.opcode == 0x1Cu) { /* buffer_store_dword */
+            } else if (ins.opcode == 0x1Cu) {
                 mod.OpStore(ptr, vgprs[vdata_reg]);
             } else {
-                set_err(output, "unsupported MUBUF opcode");
+                set_err(output->error, sizeof(output->error), "unsupported MUBUF opcode");
                 return false;
             }
         } else {
-            set_err(output, "unsupported GCN instruction format");
+            set_err(output->error, sizeof(output->error), "unsupported GCN instruction format");
             return false;
         }
 
@@ -203,31 +271,19 @@ bool gcn_recompile_cs_sirit(const GcnRecompileInput *input, GcnRecompileOutput *
     }
 
     if (!saw_endpgm) {
-        set_err(output, "missing s_endpgm terminator");
+        set_err(output->error, sizeof(output->error), "missing s_endpgm terminator");
         return false;
     }
 
     mod.OpReturn();
     mod.OpFunctionEnd();
-
     mod.AddEntryPoint(spv::ExecutionModel::GLCompute, fn_main, "main", v_gid);
     mod.AddExecutionMode(fn_main, spv::ExecutionMode::LocalSize, lx, ly, lz);
 
-    std::vector<uint32_t> spv = mod.Assemble();
-    if (spv.empty()) {
-        set_err(output, "Sirit assemble produced empty SPIR-V");
+    if (!copy_spv_out(mod.Assemble(), &output->spv_words, &output->spv_word_count)) {
+        set_err(output->error, sizeof(output->error), "Sirit assemble failed");
         return false;
     }
-
-    auto *heap = static_cast<uint32_t *>(std::malloc(spv.size() * sizeof(uint32_t)));
-    if (!heap) {
-        set_err(output, "out of memory allocating SPIR-V output");
-        return false;
-    }
-    std::memcpy(heap, spv.data(), spv.size() * sizeof(uint32_t));
-    output->spv_words = heap;
-    output->spv_word_count = spv.size();
-
     PROF_ADD_SHADER_COMPILE(PROF_TIME_NOW() - t0);
     return true;
 }
@@ -236,4 +292,1040 @@ void gcn_recompile_output_destroy(GcnRecompileOutput *output) {
     if (!output) return;
     std::free(output->spv_words);
     std::memset(output, 0, sizeof(*output));
+}
+
+void gcn_graphics_output_destroy(GcnGraphicsRecompileOutput *output) {
+    if (!output) return;
+    std::free(output->spv_words);
+    std::memset(output, 0, sizeof(*output));
+}
+
+/* =========================== RECTLIST GEOMETRY SHADER =========================== */
+
+bool gcn_emit_rectlist_gs_sirit(uint32_t num_params, GcnRecompileOutput *output) {
+    if (!output) return false;
+    std::memset(output, 0, sizeof(*output));
+    if (num_params > 16u) num_params = 16u;
+
+    Sirit::Module mod(0x00010300u);
+    mod.AddCapability(spv::Capability::Shader);
+    mod.AddCapability(spv::Capability::Geometry);
+    mod.SetMemoryModel(spv::AddressingModel::Logical, spv::MemoryModel::GLSL450);
+
+    const Sirit::Id t_void = mod.TypeVoid();
+    const Sirit::Id t_fn   = mod.TypeFunction(t_void);
+    const Sirit::Id t_u32  = mod.TypeUInt(32);
+    const Sirit::Id t_f32  = mod.TypeFloat(32);
+    const Sirit::Id t_v4f  = mod.TypeVector(t_f32, 4);
+    const Sirit::Id c_3    = mod.Constant(t_u32, 3u);
+    const Sirit::Id c_0    = mod.Constant(t_u32, 0u);
+    const Sirit::Id c_1    = mod.Constant(t_u32, 1u);
+    const Sirit::Id c_2    = mod.Constant(t_u32, 2u);
+
+    const Sirit::Id t_arr_v4f = mod.TypeArray(t_v4f, c_3);
+    const Sirit::Id t_per_vtx_blk = mod.TypeStruct(t_v4f);
+    mod.Decorate(t_per_vtx_blk, spv::Decoration::Block);
+    mod.MemberDecorate(t_per_vtx_blk, 0u, spv::Decoration::BuiltIn, static_cast<uint32_t>(spv::BuiltIn::Position));
+    const Sirit::Id t_in_blk_arr = mod.TypeArray(t_per_vtx_blk, c_3);
+    const Sirit::Id t_ptr_in_blk_arr = mod.TypePointer(spv::StorageClass::Input, t_in_blk_arr);
+    const Sirit::Id t_ptr_in_v4f     = mod.TypePointer(spv::StorageClass::Input, t_v4f);
+    const Sirit::Id t_ptr_in_arr_v4f = mod.TypePointer(spv::StorageClass::Input, t_arr_v4f);
+    const Sirit::Id t_ptr_out_blk    = mod.TypePointer(spv::StorageClass::Output, t_per_vtx_blk);
+    const Sirit::Id t_ptr_out_v4f    = mod.TypePointer(spv::StorageClass::Output, t_v4f);
+
+    std::vector<Sirit::Id> iface;
+    const Sirit::Id v_in_pos = mod.AddGlobalVariable(t_ptr_in_blk_arr, spv::StorageClass::Input);
+    const Sirit::Id v_out_pos = mod.AddGlobalVariable(t_ptr_out_blk, spv::StorageClass::Output);
+    iface.push_back(v_in_pos);
+    iface.push_back(v_out_pos);
+
+    std::vector<Sirit::Id> v_in_params, v_out_params;
+    for (uint32_t p = 0; p < num_params; ++p) {
+        Sirit::Id vin = mod.AddGlobalVariable(t_ptr_in_arr_v4f, spv::StorageClass::Input);
+        Sirit::Id vout = mod.AddGlobalVariable(t_ptr_out_v4f, spv::StorageClass::Output);
+        mod.Decorate(vin, spv::Decoration::Location, p);
+        mod.Decorate(vout, spv::Decoration::Location, p);
+        v_in_params.push_back(vin);
+        v_out_params.push_back(vout);
+        iface.push_back(vin);
+        iface.push_back(vout);
+    }
+
+    const Sirit::Id fn_main = mod.OpFunction(t_void, spv::FunctionControlMask::MaskNone, t_fn);
+    mod.AddLabel();
+
+    auto load_pos = [&](Sirit::Id idx) {
+        return mod.OpLoad(t_v4f, mod.OpAccessChain(t_ptr_in_v4f, v_in_pos, idx, c_0));
+    };
+    Sirit::Id p0 = load_pos(c_0);
+    Sirit::Id p1 = load_pos(c_1);
+    Sirit::Id p2 = load_pos(c_2);
+    Sirit::Id p3 = mod.OpFSub(t_v4f, mod.OpFAdd(t_v4f, p1, p2), p0);
+
+    std::vector<std::array<Sirit::Id, 4>> param_vals(num_params);
+    for (uint32_t p = 0; p < num_params; ++p) {
+        Sirit::Id a0 = mod.OpLoad(t_v4f, mod.OpAccessChain(t_ptr_in_v4f, v_in_params[p], c_0));
+        Sirit::Id a1 = mod.OpLoad(t_v4f, mod.OpAccessChain(t_ptr_in_v4f, v_in_params[p], c_1));
+        Sirit::Id a2 = mod.OpLoad(t_v4f, mod.OpAccessChain(t_ptr_in_v4f, v_in_params[p], c_2));
+        Sirit::Id a3 = mod.OpFSub(t_v4f, mod.OpFAdd(t_v4f, a1, a2), a0);
+        param_vals[p] = { a0, a1, a2, a3 };
+    }
+
+    const Sirit::Id pos_arr[4] = { p0, p1, p2, p3 };
+    const Sirit::Id out_pos_ptr = mod.OpAccessChain(t_ptr_out_v4f, v_out_pos, c_0);
+    for (int v = 0; v < 4; ++v) {
+        mod.OpStore(out_pos_ptr, pos_arr[v]);
+        for (uint32_t p = 0; p < num_params; ++p) {
+            mod.OpStore(v_out_params[p], param_vals[p][v]);
+        }
+        mod.OpEmitVertex();
+    }
+    mod.OpEndPrimitive();
+    mod.OpReturn();
+    mod.OpFunctionEnd();
+
+    mod.AddEntryPoint(spv::ExecutionModel::Geometry, fn_main, "main", iface);
+    mod.AddExecutionMode(fn_main, spv::ExecutionMode::Triangles);
+    mod.AddExecutionMode(fn_main, spv::ExecutionMode::Invocations, 1u);
+    mod.AddExecutionMode(fn_main, spv::ExecutionMode::OutputTriangleStrip);
+    mod.AddExecutionMode(fn_main, spv::ExecutionMode::OutputVertices, 4u);
+
+    output->shader_hash = fnv1a_u32(0x524543544C495354ULL, num_params);
+    if (!copy_spv_out(mod.Assemble(), &output->spv_words, &output->spv_word_count)) {
+        set_err(output->error, sizeof(output->error), "failed to assemble rectlist GS");
+        return false;
+    }
+    return true;
+}
+
+/* =========================== GRAPHICS RECOMPILER =========================== */
+
+namespace {
+
+struct GcnGfxCtx {
+    Sirit::Module mod;
+    const GcnGraphicsRecompileInput *in;
+    GcnGraphicsRecompileOutput *out;
+
+    Sirit::Id t_void{};
+    Sirit::Id t_bool{};
+    Sirit::Id t_u32{};
+    Sirit::Id t_i32{};
+    Sirit::Id t_f32{};
+    Sirit::Id t_v2f{};
+    Sirit::Id t_v3f{};
+    Sirit::Id t_v4f{};
+    Sirit::Id t_v2u{};
+    Sirit::Id t_v4u{};
+    Sirit::Id t_img2d{};
+    Sirit::Id t_sampled_img2d{};
+
+    Sirit::Id c_u0{}, c_u1{}, c_f0{}, c_f1{};
+    Sirit::Id c_true{}, c_false{};
+
+    Sirit::Id t_ptr_ssbo_u32{};
+    Sirit::Id t_ptr_ssbo_blk{};
+    Sirit::Id t_ptr_pc_u32{};
+    Sirit::Id t_ptr_in_v4f{};
+    Sirit::Id t_ptr_out_v4f{};
+    Sirit::Id t_ptr_in_u32{};
+
+    Sirit::Id v_pos{};     /* BuiltIn::Position (VS Output) */
+    Sirit::Id v_vid{};     /* BuiltIn::VertexIndex (VS Input) */
+    Sirit::Id v_iid{};     /* BuiltIn::InstanceIndex (VS Input) */
+    Sirit::Id v_fragpos{}; /* BuiltIn::FragCoord (PS Input) */
+    Sirit::Id v_pc{};      /* PushConstant struct { uint32_t ud[32]; } */
+    Sirit::Id ssbo_vars[GCN_MAX_SSBO_BINDINGS]{};
+    Sirit::Id tex_vars[GCN_MAX_TEX_BINDINGS]{};
+    Sirit::Id param_in[16]{};
+    Sirit::Id param_out[16]{};
+    Sirit::Id mrt_out[8]{};
+    std::vector<Sirit::Id> iface;
+
+    struct SgprOrigin {
+        bool from_indirect = false;
+        uint32_t table_sgpr = 0;
+        uint32_t dw_off = 0;
+    };
+
+    struct TexPairKey {
+        bool tex_ind = false;
+        uint32_t tex_sgpr = 0;
+        uint32_t tex_off = 0;
+        bool samp_ind = false;
+        uint32_t samp_sgpr = 0;
+        uint32_t samp_off = 0;
+        bool operator==(const TexPairKey &o) const {
+            return tex_ind == o.tex_ind && tex_sgpr == o.tex_sgpr && tex_off == o.tex_off &&
+                   samp_ind == o.samp_ind && samp_sgpr == o.samp_sgpr && samp_off == o.samp_off;
+        }
+    };
+
+    std::array<Sirit::Id, 104> sgprs{};
+    std::array<SgprOrigin, 104> sgpr_origin{};
+    std::array<Sirit::Id, 256> vgprs{};
+    Sirit::Id vcc{};
+    Sirit::Id scc{};
+    Sirit::Id exec{};
+
+    uint32_t ssbo_stage_count = 0;
+    uint32_t tex_count = 0;
+    struct SsboKey {
+        bool indirect = false;
+        uint32_t sgpr = 0;
+        uint32_t dw_off = 0;
+        bool operator==(const SsboKey &o) const {
+            return indirect == o.indirect && sgpr == o.sgpr && dw_off == o.dw_off;
+        }
+    };
+    SsboKey ssbo_keys[GCN_MAX_SSBO_BINDINGS]{};
+    TexPairKey tex_for_pair[GCN_MAX_TEX_BINDINGS]{};
+    bool in_fetch_shader = false;
+    uint32_t current_vsrc_param_mask = 0;
+    uint32_t interp_p1_attr[256]{};
+    uint32_t interp_p1_chan[256]{};
+    bool interp_p1_valid[256]{};
+
+    GcnGfxCtx(const GcnGraphicsRecompileInput *inp, GcnGraphicsRecompileOutput *outp)
+        : mod(0x00010300u), in(inp), out(outp) {
+        std::memset(interp_p1_valid, 0, sizeof(interp_p1_valid));
+        mod.AddCapability(spv::Capability::Shader);
+        mod.SetMemoryModel(spv::AddressingModel::Logical, spv::MemoryModel::GLSL450);
+
+        t_void = mod.TypeVoid();
+        t_bool = mod.TypeBool();
+        t_u32  = mod.TypeUInt(32);
+        t_i32  = mod.TypeSInt(32);
+        t_f32  = mod.TypeFloat(32);
+        t_v2f  = mod.TypeVector(t_f32, 2);
+        t_v3f  = mod.TypeVector(t_f32, 3);
+        t_v4f  = mod.TypeVector(t_f32, 4);
+        t_v2u  = mod.TypeVector(t_u32, 2);
+        t_v4u  = mod.TypeVector(t_u32, 4);
+        t_img2d = mod.TypeImage(t_f32, spv::Dim::Dim2D, 0, false, false, 1, spv::ImageFormat::Unknown);
+        t_sampled_img2d = mod.TypeSampledImage(t_img2d);
+
+        c_u0 = mod.Constant(t_u32, 0u);
+        c_u1 = mod.Constant(t_u32, 1u);
+        c_f0 = mod.Constant(t_f32, 0.0f);
+        c_f1 = mod.Constant(t_f32, 1.0f);
+        c_true = mod.ConstantTrue(t_bool);
+        c_false = mod.ConstantFalse(t_bool);
+
+        t_ptr_ssbo_u32 = mod.TypePointer(spv::StorageClass::StorageBuffer, t_u32);
+        t_ptr_in_v4f   = mod.TypePointer(spv::StorageClass::Input, t_v4f);
+        t_ptr_out_v4f  = mod.TypePointer(spv::StorageClass::Output, t_v4f);
+        t_ptr_in_u32   = mod.TypePointer(spv::StorageClass::Input, t_u32);
+
+        sgprs.fill(c_u0);
+        vgprs.fill(c_u0);
+        vcc = c_false;
+        scc = c_false;
+        exec = c_true;
+    }
+
+    Sirit::Id as_f32(Sirit::Id u) { return mod.OpBitcast(t_f32, u); }
+    Sirit::Id as_u32(Sirit::Id f) { return mod.OpBitcast(t_u32, f); }
+
+    void ensure_push_constants() {
+        if (v_pc.value != 0u) return;
+        Sirit::Id c_32 = mod.Constant(t_u32, 32u);
+        Sirit::Id t_arr = mod.TypeArray(t_u32, c_32);
+        Sirit::Id t_blk = mod.TypeStruct(t_arr);
+        mod.Decorate(t_arr, spv::Decoration::ArrayStride, 4u);
+        mod.Decorate(t_blk, spv::Decoration::Block);
+        mod.MemberDecorate(t_blk, 0u, spv::Decoration::Offset, 0u);
+        Sirit::Id t_ptr_blk = mod.TypePointer(spv::StorageClass::PushConstant, t_blk);
+        t_ptr_pc_u32 = mod.TypePointer(spv::StorageClass::PushConstant, t_u32);
+        v_pc = mod.AddGlobalVariable(t_ptr_blk, spv::StorageClass::PushConstant);
+    }
+
+    Sirit::Id get_or_add_ssbo(uint32_t sbase_sgpr, bool is_ptr) {
+        const uint32_t base = (in->stage == GCN_STAGE_PS) ? GCN_PS_SSBO_BASE : GCN_VS_SSBO_BASE;
+        SsboKey key{};
+        if (sbase_sgpr < 104u && sgpr_origin[sbase_sgpr].from_indirect) {
+            key.indirect = true;
+            key.sgpr = sgpr_origin[sbase_sgpr].table_sgpr;
+            key.dw_off = sgpr_origin[sbase_sgpr].dw_off;
+        } else {
+            key.indirect = false;
+            key.sgpr = sbase_sgpr;
+            key.dw_off = 0u;
+        }
+        for (uint32_t i = 0; i < ssbo_stage_count; ++i) {
+            if (ssbo_keys[base + i] == key) {
+                return ssbo_vars[base + i];
+            }
+        }
+        if (ssbo_stage_count >= GCN_STAGE_MAX_SSBOS) {
+            return ssbo_vars[base];
+        }
+        uint32_t binding = base + (ssbo_stage_count++);
+        ssbo_keys[binding] = key;
+        out->used_buffers_mask |= (1u << binding);
+        out->buf_sgpr_base[binding] = key.sgpr;
+        out->buf_is_ptr[binding] = is_ptr;
+        out->buf_is_indirect[binding] = key.indirect;
+        out->buf_indirect_dw_off[binding] = key.dw_off;
+
+        if (t_ptr_ssbo_blk.value == 0u) {
+            Sirit::Id t_rta = mod.TypeRuntimeArray(t_u32);
+            Sirit::Id t_blk = mod.TypeStruct(t_rta);
+            mod.Decorate(t_rta, spv::Decoration::ArrayStride, 4u);
+            mod.Decorate(t_blk, spv::Decoration::Block);
+            mod.MemberDecorate(t_blk, 0u, spv::Decoration::Offset, 0u);
+            mod.MemberDecorate(t_blk, 0u, spv::Decoration::NonWritable);
+            t_ptr_ssbo_blk = mod.TypePointer(spv::StorageClass::StorageBuffer, t_blk);
+        }
+        Sirit::Id var = mod.AddGlobalVariable(t_ptr_ssbo_blk, spv::StorageClass::StorageBuffer);
+        mod.Decorate(var, spv::Decoration::DescriptorSet, 0u);
+        mod.Decorate(var, spv::Decoration::Binding, binding);
+        ssbo_vars[binding] = var;
+        return var;
+    }
+
+    Sirit::Id get_or_add_tex(uint32_t tex_sgpr, uint32_t samp_sgpr) {
+        TexPairKey key{};
+        if (tex_sgpr < 104u && sgpr_origin[tex_sgpr].from_indirect) {
+            key.tex_ind = true;
+            key.tex_sgpr = sgpr_origin[tex_sgpr].table_sgpr;
+            key.tex_off = sgpr_origin[tex_sgpr].dw_off;
+        } else {
+            key.tex_ind = false;
+            key.tex_sgpr = tex_sgpr;
+            key.tex_off = 0u;
+        }
+        if (samp_sgpr < 104u && sgpr_origin[samp_sgpr].from_indirect) {
+            key.samp_ind = true;
+            key.samp_sgpr = sgpr_origin[samp_sgpr].table_sgpr;
+            key.samp_off = sgpr_origin[samp_sgpr].dw_off;
+        } else {
+            key.samp_ind = false;
+            key.samp_sgpr = samp_sgpr;
+            key.samp_off = 0u;
+        }
+
+        for (uint32_t s = 0; s < tex_count; ++s) {
+            if (tex_for_pair[s] == key) {
+                return tex_vars[s];
+            }
+        }
+        if (tex_count >= GCN_MAX_TEX_BINDINGS) {
+            return tex_vars[0];
+        }
+        uint32_t slot = tex_count++;
+        tex_for_pair[slot] = key;
+        out->used_textures_mask |= (1u << slot);
+        out->tex_sgpr_base[slot] = key.tex_sgpr;
+        out->samp_sgpr_base[slot] = key.samp_sgpr;
+        out->tex_is_indirect[slot] = key.tex_ind;
+        out->tex_indirect_dw_off[slot] = key.tex_off;
+        out->samp_is_indirect[slot] = key.samp_ind;
+        out->samp_indirect_dw_off[slot] = key.samp_off;
+
+        Sirit::Id t_ptr = mod.TypePointer(spv::StorageClass::UniformConstant, t_sampled_img2d);
+        Sirit::Id var = mod.AddGlobalVariable(t_ptr, spv::StorageClass::UniformConstant);
+        mod.Decorate(var, spv::Decoration::DescriptorSet, 0u);
+        mod.Decorate(var, spv::Decoration::Binding, 4u + slot);
+        tex_vars[slot] = var;
+        return var;
+    }
+
+    void ensure_param_in(uint32_t loc) {
+        if (loc >= 16u) return;
+        if (param_in[loc].value == 0u) {
+            Sirit::Id var = mod.AddGlobalVariable(t_ptr_in_v4f, spv::StorageClass::Input);
+            mod.Decorate(var, spv::Decoration::Location, loc);
+            param_in[loc] = var;
+            iface.push_back(var);
+        }
+        if (loc + 1u > out->num_params_in) out->num_params_in = loc + 1u;
+    }
+
+    void ensure_param_out(uint32_t loc) {
+        if (loc >= 16u) return;
+        if (param_out[loc].value == 0u) {
+            Sirit::Id var = mod.AddGlobalVariable(t_ptr_out_v4f, spv::StorageClass::Output);
+            mod.Decorate(var, spv::Decoration::Location, loc);
+            param_out[loc] = var;
+            iface.push_back(var);
+        }
+        if (loc + 1u > out->num_params_out) out->num_params_out = loc + 1u;
+    }
+
+    void ensure_mrt_out(uint32_t idx) {
+        if (idx >= 8u) return;
+        if (mrt_out[idx].value == 0u) {
+            Sirit::Id var = mod.AddGlobalVariable(t_ptr_out_v4f, spv::StorageClass::Output);
+            mod.Decorate(var, spv::Decoration::Location, idx);
+            mrt_out[idx] = var;
+            iface.push_back(var);
+        }
+    }
+
+    void setup_stage_io() {
+        if (in->stage == GCN_STAGE_VS) {
+            v_pos = mod.AddGlobalVariable(t_ptr_out_v4f, spv::StorageClass::Output);
+            mod.Decorate(v_pos, spv::Decoration::BuiltIn, spv::BuiltIn::Position);
+            iface.push_back(v_pos);
+
+            v_vid = mod.AddGlobalVariable(t_ptr_in_u32, spv::StorageClass::Input);
+            mod.Decorate(v_vid, spv::Decoration::BuiltIn, spv::BuiltIn::VertexIndex);
+            iface.push_back(v_vid);
+
+            v_iid = mod.AddGlobalVariable(t_ptr_in_u32, spv::StorageClass::Input);
+            mod.Decorate(v_iid, spv::Decoration::BuiltIn, spv::BuiltIn::InstanceIndex);
+            iface.push_back(v_iid);
+        } else if (in->stage == GCN_STAGE_PS) {
+            v_fragpos = mod.AddGlobalVariable(t_ptr_in_v4f, spv::StorageClass::Input);
+            mod.Decorate(v_fragpos, spv::Decoration::BuiltIn, spv::BuiltIn::FragCoord);
+            iface.push_back(v_fragpos);
+        }
+    }
+
+    void predeclare_used_io(const uint32_t *code, size_t dwords, bool allow_fetch_scan) {
+        size_t pos = 0;
+        while (pos < dwords) {
+            GcnInstruction ins{};
+            if (!gcn_decode_instruction(code + pos, dwords - pos, &ins)) break;
+            if (ins.format == GCN_FMT_SOPP && ins.is_endpgm) break;
+            if (ins.format == GCN_FMT_SOP1 && ins.opcode == 0x20u && !allow_fetch_scan) break;
+
+            if (in->stage == GCN_STAGE_VS && ins.format == GCN_FMT_EXP && ins.exp_target >= 32u) {
+                ensure_param_out(ins.exp_target - 32u);
+            } else if (in->stage == GCN_STAGE_PS) {
+                if (ins.format == GCN_FMT_VINTRP && ins.attr < 16u) {
+                    ensure_param_in(ins.attr);
+                } else if (ins.format == GCN_FMT_EXP && ins.exp_target < 8u) {
+                    ensure_mrt_out(ins.exp_target);
+                }
+            } else if (in->stage == GCN_STAGE_VS && ins.format == GCN_FMT_SOP1 &&
+                       ins.opcode == 0x21u && allow_fetch_scan && in->is_mapped_fn) {
+                /* Check if fetch shader pointer is valid */
+                if (ins.src0 + 1u < 16u) {
+                    uint64_t faddr = static_cast<uint64_t>(in->user_data[ins.src0]) |
+                                     (static_cast<uint64_t>(in->user_data[ins.src0 + 1u]) << 32);
+                    if (faddr >= 0x10000ULL && in->is_mapped_fn(in->is_mapped_ctx, static_cast<uintptr_t>(faddr), 64u)) {
+                        const uint32_t *fcode = reinterpret_cast<const uint32_t *>(static_cast<uintptr_t>(faddr));
+                        size_t fdw = gcn_measure_shader_dwords(fcode, 256u);
+                        if (fdw > 0u) predeclare_used_io(fcode, fdw, false);
+                    }
+                }
+            }
+            pos += ins.dword_len;
+        }
+        /* Honor hint for VS/PS interface matching (e.g. RectList GS or linked stages) */
+        for (uint32_t p = 0; p < in->max_params_hint && p < 16u; ++p) {
+            if (in->stage == GCN_STAGE_VS) ensure_param_out(p);
+            else if (in->stage == GCN_STAGE_PS) ensure_param_in(p);
+        }
+        if (in->stage == GCN_STAGE_PS && mrt_out[0].value == 0u) {
+            ensure_mrt_out(0u);
+        }
+    }
+
+    Sirit::Id inline_float_const(uint32_t src) {
+        float f = 0.0f;
+        switch (src) {
+        case 240u: f = 0.5f; break;
+        case 241u: f = -0.5f; break;
+        case 242u: f = 1.0f; break;
+        case 243u: f = -1.0f; break;
+        case 244u: f = 2.0f; break;
+        case 245u: f = -2.0f; break;
+        case 246u: f = 4.0f; break;
+        case 247u: f = -4.0f; break;
+        case 248u: f = 0.15915494f; break; /* 1 / (2*pi) */
+        default:   f = 0.0f; break;
+        }
+        return mod.Constant(t_f32, f);
+    }
+
+    Sirit::Id read_src_u32(uint32_t src, bool has_lit, uint32_t lit) {
+        if (src == 255u && has_lit) return mod.Constant(t_u32, lit);
+        if (src >= 128u && src <= 192u) return mod.Constant(t_u32, src - 128u);
+        if (src >= 193u && src <= 208u) {
+            int32_t neg = -static_cast<int32_t>(src - 192u);
+            return mod.Constant(t_u32, static_cast<uint32_t>(neg));
+        }
+        if (src >= 240u && src <= 248u) return as_u32(inline_float_const(src));
+        if (src >= 256u && src < 512u) return vgprs[src - 256u];
+        if (src < 104u) return sgprs[src];
+        if (src == 106u) return mod.OpSelect(t_u32, vcc, c_u1, c_u0);
+        if (src == 124u) return c_u0; /* m0 */
+        if (src == 126u) return mod.OpSelect(t_u32, exec, c_u1, c_u0);
+        return c_u0;
+    }
+
+    Sirit::Id read_src_f32(uint32_t src, bool has_lit, uint32_t lit, bool is_abs = false, bool is_neg = false) {
+        Sirit::Id val;
+        if (src >= 240u && src <= 248u) val = inline_float_const(src);
+        else val = as_f32(read_src_u32(src, has_lit, lit));
+        if (is_abs) val = mod.OpFAbs(t_f32, val);
+        if (is_neg) val = mod.OpFNegate(t_f32, val);
+        return val;
+    }
+
+    void write_sdst(uint32_t dst, Sirit::Id val) {
+        if (dst < 104u) sgprs[dst] = val;
+        else if (dst == 106u) vcc = mod.OpINotEqual(t_bool, val, c_u0);
+        else if (dst == 126u) exec = mod.OpINotEqual(t_bool, val, c_u0);
+    }
+
+    void write_vdst(uint32_t dst, Sirit::Id val) {
+        if (dst < 256u) vgprs[dst] = val;
+    }
+
+    Sirit::Id apply_clamp_f32(Sirit::Id v, bool clamp, uint32_t omod = 0u) {
+        if (omod == 1u) v = mod.OpFMul(t_f32, v, mod.Constant(t_f32, 2.0f));
+        else if (omod == 2u) v = mod.OpFMul(t_f32, v, mod.Constant(t_f32, 4.0f));
+        else if (omod == 3u) v = mod.OpFMul(t_f32, v, mod.Constant(t_f32, 0.5f));
+        if (clamp) v = mod.OpFClamp(t_f32, v, c_f0, c_f1);
+        return v;
+    }
+
+    Sirit::Id load_ssbo_dw(Sirit::Id ssbo, Sirit::Id dw_idx) {
+        Sirit::Id ptr = mod.OpAccessChain(t_ptr_ssbo_u32, ssbo, c_u0, dw_idx);
+        return mod.OpLoad(t_u32, ptr);
+    }
+
+    void emit_vop1(uint32_t op, uint32_t dst, uint32_t src0, bool has_lit, uint32_t lit,
+                   bool abs0 = false, bool neg0 = false, bool clamp = false, uint32_t omod = 0u) {
+        Sirit::Id res = c_u0;
+        bool is_float = false;
+        switch (op) {
+        case 0x01u: res = read_src_u32(src0, has_lit, lit); if (abs0 || neg0) { res = read_src_f32(src0, has_lit, lit, abs0, neg0); is_float = true; } break; /* v_mov_b32 */
+        case 0x02u: res = mod.OpBitcast(t_u32, read_src_u32(src0, has_lit, lit)); break; /* v_readfirstlane_b32 */
+        case 0x05u: res = mod.OpConvertSToF(t_f32, read_src_u32(src0, has_lit, lit)); is_float = true; break; /* v_cvt_f32_i32 */
+        case 0x06u: res = mod.OpConvertUToF(t_f32, read_src_u32(src0, has_lit, lit)); is_float = true; break; /* v_cvt_f32_u32 */
+        case 0x07u: res = mod.OpConvertFToU(t_u32, read_src_f32(src0, has_lit, lit, abs0, neg0)); break; /* v_cvt_u32_f32 */
+        case 0x08u: res = mod.OpConvertFToS(t_i32, read_src_f32(src0, has_lit, lit, abs0, neg0)); res = mod.OpBitcast(t_u32, res); break; /* v_cvt_i32_f32 */
+        case 0x0Bu: res = mod.OpCompositeExtract(t_f32, mod.OpUnpackHalf2x16(t_v2f, read_src_u32(src0, has_lit, lit)), 0u); is_float = true; break; /* v_cvt_f32_f16 */
+        case 0x0Au: {
+            Sirit::Id v2 = mod.OpCompositeConstruct(t_v2f, read_src_f32(src0, has_lit, lit, abs0, neg0), c_f0);
+            res = mod.OpPackHalf2x16(t_u32, v2);
+            break;
+        }
+        case 0x20u: res = mod.OpFract(t_f32, read_src_f32(src0, has_lit, lit, abs0, neg0)); is_float = true; break;
+        case 0x21u: res = mod.OpTrunc(t_f32, read_src_f32(src0, has_lit, lit, abs0, neg0)); is_float = true; break;
+        case 0x22u: res = mod.OpCeil(t_f32, read_src_f32(src0, has_lit, lit, abs0, neg0)); is_float = true; break;
+        case 0x23u: res = mod.OpRoundEven(t_f32, read_src_f32(src0, has_lit, lit, abs0, neg0)); is_float = true; break;
+        case 0x24u: res = mod.OpFloor(t_f32, read_src_f32(src0, has_lit, lit, abs0, neg0)); is_float = true; break;
+        case 0x25u: res = mod.OpExp2(t_f32, read_src_f32(src0, has_lit, lit, abs0, neg0)); is_float = true; break;
+        case 0x27u: res = mod.OpLog2(t_f32, read_src_f32(src0, has_lit, lit, abs0, neg0)); is_float = true; break;
+        case 0x2Au: res = mod.OpFDiv(t_f32, c_f1, read_src_f32(src0, has_lit, lit, abs0, neg0)); is_float = true; break; /* v_rcp_f32 */
+        case 0x2Eu: res = mod.OpInverseSqrt(t_f32, read_src_f32(src0, has_lit, lit, abs0, neg0)); is_float = true; break; /* v_rsq_f32 */
+        case 0x33u: res = mod.OpSqrt(t_f32, read_src_f32(src0, has_lit, lit, abs0, neg0)); is_float = true; break; /* v_sqrt_f32 */
+        case 0x35u: res = mod.OpSin(t_f32, mod.OpFMul(t_f32, read_src_f32(src0, has_lit, lit, abs0, neg0), mod.Constant(t_f32, 6.2831853f))); is_float = true; break;
+        case 0x36u: res = mod.OpCos(t_f32, mod.OpFMul(t_f32, read_src_f32(src0, has_lit, lit, abs0, neg0), mod.Constant(t_f32, 6.2831853f))); is_float = true; break;
+        case 0x37u: res = mod.OpNot(t_u32, read_src_u32(src0, has_lit, lit)); break;
+        case 0x38u: res = mod.OpBitReverse(t_u32, read_src_u32(src0, has_lit, lit)); break;
+        default:
+            out->unsupported_ops++;
+            res = read_src_u32(src0, has_lit, lit);
+            break;
+        }
+        if (is_float) res = as_u32(apply_clamp_f32(res, clamp, omod));
+        write_vdst(dst, res);
+    }
+
+    void emit_vop2(uint32_t op, uint32_t dst, uint32_t src0, uint32_t src1,
+                   bool has_lit, uint32_t lit,
+                   uint32_t abs_m = 0u, uint32_t neg_m = 0u, bool clamp = false, uint32_t omod = 0u) {
+        auto rf0 = [&]() { return read_src_f32(src0, has_lit, lit, (abs_m & 1u) != 0, (neg_m & 1u) != 0); };
+        auto rf1 = [&]() { return read_src_f32(src1, false, 0u, (abs_m & 2u) != 0, (neg_m & 2u) != 0); };
+        auto ru0 = [&]() { return read_src_u32(src0, has_lit, lit); };
+        auto ru1 = [&]() { return read_src_u32(src1, false, 0u); };
+
+        Sirit::Id res = c_u0;
+        bool is_float = false;
+        switch (op) {
+        case 0x00u: res = mod.OpSelect(t_u32, vcc, ru1(), ru0()); break; /* v_cndmask_b32: src1 if vcc else src0 */
+        case 0x03u: res = mod.OpFAdd(t_f32, rf0(), rf1()); is_float = true; break;
+        case 0x04u: res = mod.OpFSub(t_f32, rf0(), rf1()); is_float = true; break;
+        case 0x05u: res = mod.OpFSub(t_f32, rf1(), rf0()); is_float = true; break;
+        case 0x07u:
+        case 0x08u: res = mod.OpFMul(t_f32, rf0(), rf1()); is_float = true; break;
+        case 0x09u:
+        case 0x0Bu: res = mod.OpIMul(t_u32, ru0(), ru1()); break;
+        case 0x0Fu: res = mod.OpFMin(t_f32, rf0(), rf1()); is_float = true; break;
+        case 0x10u: res = mod.OpFMax(t_f32, rf0(), rf1()); is_float = true; break;
+        case 0x11u: res = mod.OpSMin(t_u32, ru0(), ru1()); break;
+        case 0x12u: res = mod.OpSMax(t_u32, ru0(), ru1()); break;
+        case 0x13u: res = mod.OpUMin(t_u32, ru0(), ru1()); break;
+        case 0x14u: res = mod.OpUMax(t_u32, ru0(), ru1()); break;
+        case 0x15u: res = mod.OpShiftRightLogical(t_u32, ru0(), mod.OpBitwiseAnd(t_u32, ru1(), mod.Constant(t_u32, 31u))); break;
+        case 0x16u: res = mod.OpShiftRightLogical(t_u32, ru1(), mod.OpBitwiseAnd(t_u32, ru0(), mod.Constant(t_u32, 31u))); break;
+        case 0x17u: res = mod.OpShiftRightArithmetic(t_u32, ru0(), mod.OpBitwiseAnd(t_u32, ru1(), mod.Constant(t_u32, 31u))); break;
+        case 0x18u: res = mod.OpShiftRightArithmetic(t_u32, ru1(), mod.OpBitwiseAnd(t_u32, ru0(), mod.Constant(t_u32, 31u))); break;
+        case 0x19u: res = mod.OpShiftLeftLogical(t_u32, ru0(), mod.OpBitwiseAnd(t_u32, ru1(), mod.Constant(t_u32, 31u))); break;
+        case 0x1Au: res = mod.OpShiftLeftLogical(t_u32, ru1(), mod.OpBitwiseAnd(t_u32, ru0(), mod.Constant(t_u32, 31u))); break;
+        case 0x1Bu: res = mod.OpBitwiseAnd(t_u32, ru0(), ru1()); break;
+        case 0x1Cu: res = mod.OpBitwiseOr(t_u32, ru0(), ru1()); break;
+        case 0x1Du: res = mod.OpBitwiseXor(t_u32, ru0(), ru1()); break;
+        case 0x1Fu: res = mod.OpFma(t_f32, rf0(), rf1(), as_f32(vgprs[dst < 256u ? dst : 0u])); is_float = true; break; /* v_mac_f32 */
+        case 0x20u: res = mod.OpFma(t_f32, rf0(), as_f32(mod.Constant(t_u32, lit)), rf1()); is_float = true; break; /* v_madmk_f32 */
+        case 0x21u: res = mod.OpFma(t_f32, rf0(), rf1(), as_f32(mod.Constant(t_u32, lit))); is_float = true; break; /* v_madak_f32 */
+        case 0x25u: res = mod.OpIAdd(t_u32, ru0(), ru1()); break;
+        case 0x26u: res = mod.OpISub(t_u32, ru0(), ru1()); break;
+        case 0x27u: res = mod.OpISub(t_u32, ru1(), ru0()); break;
+        case 0x2Fu: { /* v_cvt_pkrtz_f16_f32 */
+            Sirit::Id v2 = mod.OpCompositeConstruct(t_v2f, rf0(), rf1());
+            res = mod.OpPackHalf2x16(t_u32, v2);
+            break;
+        }
+        default:
+            out->unsupported_ops++;
+            res = ru0();
+            break;
+        }
+        if (is_float) res = as_u32(apply_clamp_f32(res, clamp, omod));
+        write_vdst(dst, res);
+    }
+
+    Sirit::Id eval_vopc(uint32_t op, uint32_t src0, uint32_t src1, bool has_lit, uint32_t lit,
+                        uint32_t abs_m = 0u, uint32_t neg_m = 0u) {
+        uint32_t kind = op & 0xF8u;
+        uint32_t cc = op & 0x7u;
+        if (kind == 0x00u || kind == 0x20u || kind == 0x40u || kind == 0x60u) {
+            Sirit::Id a = read_src_f32(src0, has_lit, lit, (abs_m & 1u) != 0, (neg_m & 1u) != 0);
+            Sirit::Id b = read_src_f32(src1, false, 0u, (abs_m & 2u) != 0, (neg_m & 2u) != 0);
+            switch (cc) {
+            case 0u: return c_false;
+            case 1u: return mod.OpFOrdLessThan(t_bool, a, b);
+            case 2u: return mod.OpFOrdEqual(t_bool, a, b);
+            case 3u: return mod.OpFOrdLessThanEqual(t_bool, a, b);
+            case 4u: return mod.OpFOrdGreaterThan(t_bool, a, b);
+            case 5u: return mod.OpFOrdNotEqual(t_bool, a, b);
+            case 6u: return mod.OpFOrdGreaterThanEqual(t_bool, a, b);
+            case 7u: return c_true;
+            }
+        }
+        Sirit::Id a = read_src_u32(src0, has_lit, lit);
+        Sirit::Id b = read_src_u32(src1, false, 0u);
+        bool is_unsigned = (kind == 0xC0u || kind == 0xE0u);
+        switch (cc) {
+        case 0u: return c_false;
+        case 1u: return is_unsigned ? mod.OpULessThan(t_bool, a, b) : mod.OpSLessThan(t_bool, a, b);
+        case 2u: return mod.OpIEqual(t_bool, a, b);
+        case 3u: return is_unsigned ? mod.OpULessThanEqual(t_bool, a, b) : mod.OpSLessThanEqual(t_bool, a, b);
+        case 4u: return is_unsigned ? mod.OpUGreaterThan(t_bool, a, b) : mod.OpSGreaterThan(t_bool, a, b);
+        case 5u: return mod.OpINotEqual(t_bool, a, b);
+        case 6u: return is_unsigned ? mod.OpUGreaterThanEqual(t_bool, a, b) : mod.OpSGreaterThanEqual(t_bool, a, b);
+        case 7u: return c_true;
+        }
+        return c_false;
+    }
+
+    void translate_stream(const uint32_t *code, size_t dwords, bool allow_swappc) {
+        size_t pos = 0;
+        while (pos < dwords) {
+            GcnInstruction ins{};
+            if (!gcn_decode_instruction(code + pos, dwords - pos, &ins)) break;
+            out->instruction_count++;
+
+            switch (ins.format) {
+            case GCN_FMT_SOPP:
+                if (ins.is_endpgm) return;
+                /* s_nop (0), s_barrier (0x0A), s_waitcnt (0x0C), etc. are safe no-ops */
+                break;
+
+            case GCN_FMT_SOP1:
+                if (ins.opcode == 0x03u) { /* s_mov_b32 */
+                    write_sdst(ins.dst, read_src_u32(ins.src0, ins.has_literal, ins.literal));
+                    if (ins.dst < 104u) sgpr_origin[ins.dst] = {};
+                } else if (ins.opcode == 0x04u) { /* s_mov_b64 */
+                    write_sdst(ins.dst, read_src_u32(ins.src0, ins.has_literal, ins.literal));
+                    if (ins.dst < 104u) sgpr_origin[ins.dst] = {};
+                    if (ins.dst + 1u < 104u && ins.src0 < 103u) {
+                        sgprs[ins.dst + 1u] = sgprs[ins.src0 + 1u];
+                        sgpr_origin[ins.dst + 1u] = {};
+                    }
+                } else if (ins.opcode == 0x07u) { /* s_not_b32 */
+                    write_sdst(ins.dst, mod.OpNot(t_u32, read_src_u32(ins.src0, ins.has_literal, ins.literal)));
+                    if (ins.dst < 104u) sgpr_origin[ins.dst] = {};
+                } else if (ins.opcode == 0x20u && !allow_swappc) { /* s_setpc_b64 (end of fetch shader) */
+                    return;
+                } else if (ins.opcode == 0x21u && allow_swappc && in->is_mapped_fn) { /* s_swappc_b64 */
+                    if (ins.src0 + 1u < 16u) {
+                        uint64_t faddr = static_cast<uint64_t>(in->user_data[ins.src0]) |
+                                         (static_cast<uint64_t>(in->user_data[ins.src0 + 1u]) << 32);
+                        if (faddr >= 0x10000ULL &&
+                            in->is_mapped_fn(in->is_mapped_ctx, static_cast<uintptr_t>(faddr), 64u)) {
+                            const uint32_t *fcode = reinterpret_cast<const uint32_t *>(static_cast<uintptr_t>(faddr));
+                            in_fetch_shader = true;
+                            translate_stream(fcode, 256u, false);
+                            in_fetch_shader = false;
+                        }
+                    }
+                }
+                /* s_wqm_b64 (0x0A/0x1C), s_and_saveexec_b64 (0x24): safe pass-through in straight-line */
+                break;
+
+            case GCN_FMT_SOPK: {
+                int32_t simm = static_cast<int16_t>(ins.src0 & 0xFFFFu);
+                Sirit::Id c_simm = mod.Constant(t_u32, static_cast<uint32_t>(simm));
+                if (ins.opcode == 0x00u) write_sdst(ins.dst, c_simm); /* s_movk_i32 */
+                else if (ins.opcode == 0x0Fu) write_sdst(ins.dst, mod.OpIAdd(t_u32, read_src_u32(ins.dst, false, 0u), c_simm));
+                else if (ins.opcode == 0x10u) write_sdst(ins.dst, mod.OpIMul(t_u32, read_src_u32(ins.dst, false, 0u), c_simm));
+                break;
+            }
+
+            case GCN_FMT_SOP2: {
+                Sirit::Id a = read_src_u32(ins.src0, ins.has_literal, ins.literal);
+                Sirit::Id b = read_src_u32(ins.src1, ins.has_literal, ins.literal);
+                switch (ins.opcode) {
+                case 0x00u: write_sdst(ins.dst, mod.OpIAdd(t_u32, a, b)); break;
+                case 0x01u: write_sdst(ins.dst, mod.OpISub(t_u32, a, b)); break;
+                case 0x02u: write_sdst(ins.dst, mod.OpIAdd(t_u32, a, b)); break;
+                case 0x03u: write_sdst(ins.dst, mod.OpISub(t_u32, a, b)); break;
+                case 0x0Au: write_sdst(ins.dst, mod.OpSelect(t_u32, scc, a, b)); break;
+                case 0x0Eu: write_sdst(ins.dst, mod.OpBitwiseAnd(t_u32, a, b)); break;
+                case 0x10u: write_sdst(ins.dst, mod.OpBitwiseOr(t_u32, a, b)); break;
+                case 0x12u: write_sdst(ins.dst, mod.OpBitwiseXor(t_u32, a, b)); break;
+                case 0x1Eu: write_sdst(ins.dst, mod.OpShiftLeftLogical(t_u32, a, mod.OpBitwiseAnd(t_u32, b, mod.Constant(t_u32, 31u)))); break;
+                case 0x20u: write_sdst(ins.dst, mod.OpShiftRightLogical(t_u32, a, mod.OpBitwiseAnd(t_u32, b, mod.Constant(t_u32, 31u)))); break;
+                case 0x24u: write_sdst(ins.dst, mod.OpIMul(t_u32, a, b)); break;
+                default: break;
+                }
+                break;
+            }
+
+            case GCN_FMT_SMRD: {
+                uint32_t count = 1u;
+                bool is_buf = false;
+                if (ins.opcode <= 0x04u) { count = 1u << ins.opcode; is_buf = false; }
+                else if (ins.opcode >= 0x08u && ins.opcode <= 0x0Cu) { count = 1u << (ins.opcode - 8u); is_buf = true; }
+                else break;
+                Sirit::Id ssbo = get_or_add_ssbo(ins.smrd_sbase, !is_buf);
+                Sirit::Id base_dw = ins.smrd_imm ? mod.Constant(t_u32, ins.smrd_offset)
+                                                 : read_src_u32(ins.smrd_offset, false, 0u);
+                for (uint32_t k = 0; k < count && ins.dst + k < 104u; ++k) {
+                    Sirit::Id idx = (k == 0u) ? base_dw : mod.OpIAdd(t_u32, base_dw, mod.Constant(t_u32, k));
+                    write_sdst(ins.dst + k, load_ssbo_dw(ssbo, idx));
+                    if (!is_buf && ins.smrd_imm && ins.smrd_sbase < 104u) {
+                        sgpr_origin[ins.dst + k] = { true, ins.smrd_sbase, ins.smrd_offset + k };
+                    } else {
+                        sgpr_origin[ins.dst + k] = {};
+                    }
+                }
+                break;
+            }
+
+            case GCN_FMT_VOP1:
+                emit_vop1(ins.opcode, ins.dst, ins.src0, ins.has_literal, ins.literal);
+                break;
+
+            case GCN_FMT_VOP2:
+                emit_vop2(ins.opcode, ins.dst, ins.src0, 256u + ins.src1, ins.has_literal, ins.literal);
+                break;
+
+            case GCN_FMT_VOPC:
+                vcc = eval_vopc(ins.opcode, ins.src0, 256u + ins.src1, ins.has_literal, ins.literal);
+                break;
+
+            case GCN_FMT_VOP3: {
+                uint32_t op = ins.opcode;
+                if (op < 0x100u) {
+                    Sirit::Id cmp = eval_vopc(op, ins.src0, ins.src1, false, 0u, ins.vop3_abs, ins.vop3_neg);
+                    if (ins.dst == 106u) vcc = cmp;
+                    else write_sdst(ins.dst, mod.OpSelect(t_u32, cmp, c_u1, c_u0));
+                } else if (op < 0x140u) {
+                    emit_vop2(op - 0x100u, ins.dst, ins.src0, ins.src1, false, 0u,
+                              ins.vop3_abs, ins.vop3_neg, ins.vop3_clamp, ins.vop3_omod);
+                } else if (op >= 0x180u) {
+                    emit_vop1(op - 0x180u, ins.dst, ins.src0, false, 0u,
+                              (ins.vop3_abs & 1u) != 0, (ins.vop3_neg & 1u) != 0,
+                              ins.vop3_clamp, ins.vop3_omod);
+                } else {
+                    auto rf = [&](uint32_t s, uint32_t i) {
+                        return read_src_f32(s, false, 0u, ((ins.vop3_abs >> i) & 1u) != 0,
+                                            ((ins.vop3_neg >> i) & 1u) != 0);
+                    };
+                    auto ru = [&](uint32_t s) { return read_src_u32(s, false, 0u); };
+                    Sirit::Id res = c_u0;
+                    bool is_float = false;
+                    switch (op) {
+                    case 0x140u:
+                    case 0x141u:
+                    case 0x14Bu: res = mod.OpFma(t_f32, rf(ins.src0, 0), rf(ins.src1, 1), rf(ins.src2, 2)); is_float = true; break;
+                    case 0x148u: res = mod.OpBitFieldUExtract(t_u32, ru(ins.src0), ru(ins.src1), ru(ins.src2)); break;
+                    case 0x149u: res = mod.OpBitFieldSExtract(t_u32, ru(ins.src0), ru(ins.src1), ru(ins.src2)); break;
+                    case 0x14Au: {
+                        Sirit::Id a = ru(ins.src0), b = ru(ins.src1), c = ru(ins.src2);
+                        res = mod.OpBitwiseOr(t_u32, mod.OpBitwiseAnd(t_u32, a, b),
+                                              mod.OpBitwiseAnd(t_u32, mod.OpNot(t_u32, a), c));
+                        break;
+                    }
+                    case 0x151u: res = mod.OpFMin(t_f32, mod.OpFMin(t_f32, rf(ins.src0, 0), rf(ins.src1, 1)), rf(ins.src2, 2)); is_float = true; break;
+                    case 0x154u: res = mod.OpFMax(t_f32, mod.OpFMax(t_f32, rf(ins.src0, 0), rf(ins.src1, 1)), rf(ins.src2, 2)); is_float = true; break;
+                    case 0x157u: {
+                        Sirit::Id a = rf(ins.src0, 0), b = rf(ins.src1, 1), c = rf(ins.src2, 2);
+                        res = mod.OpFMax(t_f32, mod.OpFMin(t_f32, mod.OpFMax(t_f32, a, b), c), mod.OpFMin(t_f32, a, b));
+                        is_float = true;
+                        break;
+                    }
+                    case 0x169u:
+                    case 0x16Bu: res = mod.OpIMul(t_u32, ru(ins.src0), ru(ins.src1)); break;
+                    default:
+                        out->unsupported_ops++;
+                        res = ru(ins.src0);
+                        break;
+                    }
+                    if (is_float) res = as_u32(apply_clamp_f32(res, ins.vop3_clamp, ins.vop3_omod));
+                    write_vdst(ins.dst, res);
+                }
+                break;
+            }
+
+            case GCN_FMT_VINTRP:
+                if (in->stage == GCN_STAGE_PS && ins.attr < 16u) {
+                    if (ins.opcode == 0u) { /* v_interp_p1_f32 */
+                        interp_p1_attr[ins.dst] = ins.attr;
+                        interp_p1_chan[ins.dst] = ins.attr_chan;
+                        interp_p1_valid[ins.dst] = true;
+                    } else { /* v_interp_p2_f32 / v_interp_mov_f32 */
+                        ensure_param_in(ins.attr);
+                        Sirit::Id vec = mod.OpLoad(t_v4f, param_in[ins.attr]);
+                        Sirit::Id comp = mod.OpCompositeExtract(t_f32, vec, ins.attr_chan);
+                        write_vdst(ins.dst, as_u32(comp));
+                    }
+                }
+                break;
+
+            case GCN_FMT_MUBUF:
+            case GCN_FMT_MTBUF: {
+                Sirit::Id ssbo = get_or_add_ssbo(ins.srsrc, false);
+                uint32_t stride_dw = 4u;
+                if (ins.srsrc + 1u < 16u) {
+                    uint32_t stride_bytes = (in->user_data[ins.srsrc + 1u] >> 16) & 0x3FFFu;
+                    if (stride_bytes >= 4u) stride_dw = stride_bytes / 4u;
+                }
+                Sirit::Id elem_idx = ins.idxen ? vgprs[ins.vaddr]
+                                   : (in->stage == GCN_STAGE_VS && in_fetch_shader ? vgprs[0] : c_u0);
+                Sirit::Id base_dw = mod.OpIMul(t_u32, elem_idx, mod.Constant(t_u32, stride_dw));
+                uint32_t imm_dw = ins.mem_offset / 4u;
+                if (imm_dw > 0u) base_dw = mod.OpIAdd(t_u32, base_dw, mod.Constant(t_u32, imm_dw));
+                uint32_t ncomp = 1u;
+                if (ins.format == GCN_FMT_MTBUF) {
+                    ncomp = (ins.opcode & 3u) + 1u;
+                } else if (ins.opcode <= 3u) {
+                    ncomp = ins.opcode + 1u;
+                } else if (ins.opcode == 0x0Cu) { /* SI/CI buffer_load_dword */
+                    ncomp = 1u;
+                } else if (ins.opcode == 0x0Du) { /* SI/CI buffer_load_dwordx2 */
+                    ncomp = 2u;
+                } else if (ins.opcode == 0x0Eu) { /* SI/CI buffer_load_dwordx4 */
+                    ncomp = 4u;
+                } else if (ins.opcode == 0x0Fu) { /* SI/CI buffer_load_dwordx3 */
+                    ncomp = 3u;
+                } else if (ins.opcode >= 0x14u && ins.opcode <= 0x17u) {
+                    ncomp = ins.opcode - 0x13u;
+                } else {
+                    break;
+                }
+                for (uint32_t k = 0; k < ncomp && ins.vdata + k < 256u; ++k) {
+                    Sirit::Id idx = (k == 0u) ? base_dw : mod.OpIAdd(t_u32, base_dw, mod.Constant(t_u32, k));
+                    write_vdst(ins.vdata + k, load_ssbo_dw(ssbo, idx));
+                }
+                break;
+            }
+
+            case GCN_FMT_MIMG: {
+                Sirit::Id tex = get_or_add_tex(ins.srsrc, ins.ssamp);
+                Sirit::Id sampled = mod.OpLoad(t_sampled_img2d, tex);
+                Sirit::Id u = as_f32(vgprs[ins.vaddr]);
+                Sirit::Id v = as_f32(vgprs[(ins.vaddr + 1u) & 0xFFu]);
+                Sirit::Id uv = mod.OpCompositeConstruct(t_v2f, u, v);
+                Sirit::Id sample;
+                if (ins.opcode == 0x27u) { /* image_sample_lz */
+                    sample = mod.OpImageSampleExplicitLod(t_v4f, sampled, uv, spv::ImageOperandsMask::Lod, c_f0);
+                } else { /* image_sample (0x20) & variants */
+                    sample = mod.OpImageSampleImplicitLod(t_v4f, sampled, uv);
+                }
+                uint32_t out_reg = ins.vdata;
+                for (uint32_t c = 0; c < 4u; ++c) {
+                    if ((ins.dmask & (1u << c)) != 0u && out_reg < 256u) {
+                        write_vdst(out_reg++, as_u32(mod.OpCompositeExtract(t_f32, sample, c)));
+                    }
+                }
+                break;
+            }
+
+            case GCN_FMT_EXP: {
+                uint32_t s0 = ins.raw1 & 0xFFu;
+                uint32_t s1 = (ins.raw1 >> 8) & 0xFFu;
+                uint32_t s2 = (ins.raw1 >> 16) & 0xFFu;
+                uint32_t s3 = (ins.raw1 >> 24) & 0xFFu;
+                Sirit::Id vec;
+                if (ins.exp_compr) {
+                    Sirit::Id lo = mod.OpUnpackHalf2x16(t_v2f, vgprs[s0]);
+                    Sirit::Id hi = mod.OpUnpackHalf2x16(t_v2f, vgprs[s1]);
+                    vec = mod.OpCompositeConstruct(t_v4f,
+                        mod.OpCompositeExtract(t_f32, lo, 0u),
+                        mod.OpCompositeExtract(t_f32, lo, 1u),
+                        mod.OpCompositeExtract(t_f32, hi, 0u),
+                        mod.OpCompositeExtract(t_f32, hi, 1u));
+                } else {
+                    vec = mod.OpCompositeConstruct(t_v4f,
+                        (ins.exp_en & 1u) ? as_f32(vgprs[s0]) : c_f0,
+                        (ins.exp_en & 2u) ? as_f32(vgprs[s1]) : c_f0,
+                        (ins.exp_en & 4u) ? as_f32(vgprs[s2]) : c_f0,
+                        (ins.exp_en & 8u) ? as_f32(vgprs[s3]) : c_f1);
+                }
+                if (in->stage == GCN_STAGE_VS) {
+                    if (ins.exp_target == 12u) { /* pos0 */
+                        mod.OpStore(v_pos, vec);
+                    } else if (ins.exp_target >= 32u && ins.exp_target < 48u) {
+                        uint32_t loc = ins.exp_target - 32u;
+                        ensure_param_out(loc);
+                        mod.OpStore(param_out[loc], vec);
+                    }
+                } else if (in->stage == GCN_STAGE_PS && ins.exp_target < 8u) {
+                    ensure_mrt_out(ins.exp_target);
+                    mod.OpStore(mrt_out[ins.exp_target], vec);
+                }
+                break;
+            }
+
+            default:
+                out->unsupported_ops++;
+                break;
+            }
+
+            pos += ins.dword_len;
+        }
+    }
+};
+
+} /* namespace */
+
+bool gcn_recompile_graphics_sirit(const GcnGraphicsRecompileInput *input,
+                                  GcnGraphicsRecompileOutput *output) {
+    if (!output) return false;
+    std::memset(output, 0, sizeof(*output));
+    if (!input) {
+        set_err(output->error, sizeof(output->error), "null graphics recompile input");
+        return false;
+    }
+    if (input->stage != GCN_STAGE_VS && input->stage != GCN_STAGE_PS) {
+        set_err(output->error, sizeof(output->error), "only VS/PS supported by graphics recompiler");
+        return false;
+    }
+
+    uint64_t t0 = PROF_TIME_NOW();
+    (void)t0;
+    output->shader_hash = gcn_hash_graphics_shader(input);
+
+    GcnGfxCtx ctx(input, output);
+    ctx.setup_stage_io();
+
+    /* Handle PS4 embedded shaders */
+    if (input->embedded_id >= 0) {
+        if (input->stage == GCN_STAGE_VS) {
+            ctx.ensure_param_out(0u);
+            for (uint32_t p = 1u; p < input->max_params_hint && p < 16u; ++p) {
+                ctx.ensure_param_out(p);
+            }
+            const Sirit::Id t_fn = ctx.mod.TypeFunction(ctx.t_void);
+            const Sirit::Id fn_main = ctx.mod.OpFunction(ctx.t_void, spv::FunctionControlMask::MaskNone, t_fn);
+            ctx.mod.AddLabel();
+
+            /* Fullscreen triangle from VertexIndex (0, 1, 2):
+             *   u = (vid == 1) ? 2.0 : 0.0
+             *   v = (vid == 2) ? 2.0 : 0.0
+             *   pos = vec4(u * 2.0 - 1.0, v * 2.0 - 1.0, 0.0, 1.0) */
+            Sirit::Id vid = ctx.mod.OpLoad(ctx.t_u32, ctx.v_vid);
+            Sirit::Id is1 = ctx.mod.OpIEqual(ctx.t_bool, vid, ctx.mod.Constant(ctx.t_u32, 1u));
+            Sirit::Id is2 = ctx.mod.OpIEqual(ctx.t_bool, vid, ctx.mod.Constant(ctx.t_u32, 2u));
+            Sirit::Id c_f2 = ctx.mod.Constant(ctx.t_f32, 2.0f);
+            Sirit::Id c_fn1 = ctx.mod.Constant(ctx.t_f32, -1.0f);
+            Sirit::Id u = ctx.mod.OpSelect(ctx.t_f32, is1, c_f2, ctx.c_f0);
+            Sirit::Id v = ctx.mod.OpSelect(ctx.t_f32, is2, c_f2, ctx.c_f0);
+            Sirit::Id px = ctx.mod.OpFma(ctx.t_f32, u, c_f2, c_fn1);
+            Sirit::Id py = ctx.mod.OpFma(ctx.t_f32, v, c_f2, c_fn1);
+            ctx.mod.OpStore(ctx.v_pos, ctx.mod.OpCompositeConstruct(ctx.t_v4f, px, py, ctx.c_f0, ctx.c_f1));
+            ctx.mod.OpStore(ctx.param_out[0], ctx.mod.OpCompositeConstruct(ctx.t_v4f, u, v, ctx.c_f0, ctx.c_f1));
+            for (uint32_t p = 1u; p < input->max_params_hint && p < 16u; ++p) {
+                ctx.mod.OpStore(ctx.param_out[p], ctx.mod.OpCompositeConstruct(ctx.t_v4f, ctx.c_f0, ctx.c_f0, ctx.c_f0, ctx.c_f1));
+            }
+            ctx.mod.OpReturn();
+            ctx.mod.OpFunctionEnd();
+            ctx.mod.AddEntryPoint(spv::ExecutionModel::Vertex, fn_main, "main", ctx.iface);
+            if (!copy_spv_out(ctx.mod.Assemble(), &output->spv_words, &output->spv_word_count)) {
+                set_err(output->error, sizeof(output->error), "failed to assemble embedded VS");
+                return false;
+            }
+            return true;
+        } else {
+            ctx.ensure_param_in(0u);
+            ctx.ensure_mrt_out(0u);
+            const Sirit::Id t_fn = ctx.mod.TypeFunction(ctx.t_void);
+            const Sirit::Id fn_main = ctx.mod.OpFunction(ctx.t_void, spv::FunctionControlMask::MaskNone, t_fn);
+            ctx.mod.AddLabel();
+            Sirit::Id uv = ctx.mod.OpLoad(ctx.t_v4f, ctx.param_in[0]);
+            Sirit::Id r = ctx.mod.OpFClamp(ctx.t_f32, ctx.mod.OpCompositeExtract(ctx.t_f32, uv, 0u), ctx.c_f0, ctx.c_f1);
+            Sirit::Id g = ctx.mod.OpFClamp(ctx.t_f32, ctx.mod.OpCompositeExtract(ctx.t_f32, uv, 1u), ctx.c_f0, ctx.c_f1);
+            ctx.mod.OpStore(ctx.mrt_out[0], ctx.mod.OpCompositeConstruct(ctx.t_v4f, r, g, ctx.mod.Constant(ctx.t_f32, 0.35f), ctx.c_f1));
+            ctx.mod.OpReturn();
+            ctx.mod.OpFunctionEnd();
+            ctx.mod.AddEntryPoint(spv::ExecutionModel::Fragment, fn_main, "main", ctx.iface);
+            ctx.mod.AddExecutionMode(fn_main, spv::ExecutionMode::OriginUpperLeft);
+            if (!copy_spv_out(ctx.mod.Assemble(), &output->spv_words, &output->spv_word_count)) {
+                set_err(output->error, sizeof(output->error), "failed to assemble embedded PS");
+                return false;
+            }
+            return true;
+        }
+    }
+
+    if (!input->code || input->dword_count == 0u) {
+        set_err(output->error, sizeof(output->error), "missing GCN shader bytecode");
+        return false;
+    }
+
+    ctx.predeclare_used_io(input->code, input->dword_count, true);
+    ctx.ensure_push_constants();
+
+    const Sirit::Id t_fn = ctx.mod.TypeFunction(ctx.t_void);
+    const Sirit::Id fn_main = ctx.mod.OpFunction(ctx.t_void, spv::FunctionControlMask::MaskNone, t_fn);
+    ctx.mod.AddLabel();
+
+    /* Load SGPRs s0..s15 dynamically from push constants (ud[0..15] for VS, ud[16..31] for PS). */
+    const uint32_t pc_base = (input->stage == GCN_STAGE_PS) ? 16u : 0u;
+    for (uint32_t i = 0; i < 16u; ++i) {
+        Sirit::Id pc_ptr = ctx.mod.OpAccessChain(ctx.t_ptr_pc_u32, ctx.v_pc, ctx.c_u0,
+                                                 ctx.mod.Constant(ctx.t_u32, pc_base + i));
+        ctx.sgprs[i] = ctx.mod.OpLoad(ctx.t_u32, pc_ptr);
+    }
+
+    /* Initialize stage input VGPRs */
+    if (input->stage == GCN_STAGE_VS) {
+        ctx.vgprs[0] = ctx.mod.OpLoad(ctx.t_u32, ctx.v_vid);
+        ctx.vgprs[3] = ctx.mod.OpLoad(ctx.t_u32, ctx.v_iid);
+    } else {
+        Sirit::Id fc = ctx.mod.OpLoad(ctx.t_v4f, ctx.v_fragpos);
+        ctx.vgprs[2] = ctx.as_u32(ctx.mod.OpCompositeExtract(ctx.t_f32, fc, 0u));
+        ctx.vgprs[3] = ctx.as_u32(ctx.mod.OpCompositeExtract(ctx.t_f32, fc, 1u));
+    }
+
+    ctx.translate_stream(input->code, input->dword_count, true);
+
+    ctx.mod.OpReturn();
+    ctx.mod.OpFunctionEnd();
+
+    if (input->stage == GCN_STAGE_VS) {
+        ctx.mod.AddEntryPoint(spv::ExecutionModel::Vertex, fn_main, "main", ctx.iface);
+    } else {
+        ctx.mod.AddEntryPoint(spv::ExecutionModel::Fragment, fn_main, "main", ctx.iface);
+        ctx.mod.AddExecutionMode(fn_main, spv::ExecutionMode::OriginUpperLeft);
+    }
+
+    if (!copy_spv_out(ctx.mod.Assemble(), &output->spv_words, &output->spv_word_count)) {
+        set_err(output->error, sizeof(output->error), "Sirit assemble failed");
+        return false;
+    }
+
+    PROF_ADD_SHADER_COMPILE(PROF_TIME_NOW() - t0);
+    return true;
 }
