@@ -115,11 +115,12 @@ static void test_graphics_and_fxbps4_recompilation(void) {
     gcn_graphics_output_destroy(&tps_out);
 
     /* 3. Opt-in real MLB 17 .FXBPS4 extraction & SPIR-V validation if game dump is present */
-    const char *fxb_paths[2] = {
+    const char *fxb_paths[3] = {
         "D:/mlb17/CUSA06387/PS4/SHADERS/BANK_ISOLATE/SIMPLE.FXBPS4",
-        "D:/mlb17/CUSA06387/PS4/SHADERS/BANK_STANDARD/SPRITE.FXBPS4"
+        "D:/mlb17/CUSA06387/PS4/SHADERS/BANK_STANDARD/SPRITE.FXBPS4",
+        "D:/mlb17/CUSA06387/PS4/SHADERS/BANK_STANDARD/DOF.FXBPS4"
     };
-    for (int f = 0; f < 2; ++f) {
+    for (int f = 0; f < 3; ++f) {
         FILE *fp = std::fopen(fxb_paths[f], "rb");
         if (!fp) continue;
         std::fseek(fp, 0, SEEK_END);
@@ -136,8 +137,10 @@ static void test_graphics_and_fxbps4_recompilation(void) {
         size_t checked = 0;
         size_t ok_count = 0;
         for (size_t i = 0; i < n; ++i) {
-            /* Validate first 32 shaders plus BinkOpaque VS/PS (indices 130, 131) and BinkAlpha PS (81). */
-            if (i >= 32u && i != 81u && i != 130u && i != 131u) continue;
+            /* Validate first 32 shaders plus branched SPRITE shaders (5, 77),
+             * BinkAlpha PS (81), and BinkOpaque VS/PS (130, 131). */
+            if (f == 1 && i >= 32u && i != 77u && i != 81u && i != 130u && i != 131u) continue;
+            if (f != 1 && i >= 32u) continue;
             checked++;
             const uint32_t *code = reinterpret_cast<const uint32_t *>(buf.data() + entries[i].code_offset);
             /* Stage hint 0x45 = VS, 0x41 = PS in PSSL OrbShdr */
@@ -589,6 +592,67 @@ static void test_bink_multi_ssbo_fetch_and_yuv_ps(VideoCore *vc) {
     vc_set_mapping_callback(vc, nullptr, nullptr);
 }
 
+static void test_large_buf_cache_and_depth_only_render(VideoCore *vc) {
+    /* 8 KiB index buffer (>= kLargeBufCacheThreshold = 4096) to exercise persistent cache reuse. */
+    std::vector<uint16_t> idx_buf(4096u, 0u);
+    idx_buf[0] = 0u; idx_buf[1] = 1u; idx_buf[2] = 2u;
+    uint64_t ib_addr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(idx_buf.data()));
+    uint64_t rt_addr = 0x1060000000ULL;
+    uint64_t db_addr = 0x1070000000ULL;
+
+    Pm4Processor pm4;
+    pm4_init(&pm4);
+    vc_attach_pm4(vc, &pm4);
+
+    VideoCoreStats before{};
+    vc_get_stats(vc, &before);
+
+    /* Draw 1: depth-only pass (cb0 disabled, DB_Z_INFO=3 D32_SFLOAT, DB_DEPTH_CONTROL=0x536 LEQUAL+ZWRITE) */
+    const uint32_t depth_only[] = {
+        pm4_make_type3_header(PM4_IT_SET_CONTEXT_REG, 3), PM4_CTX_PA_SC_SCREEN_SCISSOR_TL, 0u, (64u << 16) | 64u,
+        pm4_make_type3_header(PM4_IT_SET_CONTEXT_REG, 2), PM4_CTX_CB_COLOR_CONTROL, 0x00CC0000u,
+        pm4_make_type3_header(PM4_IT_SET_CONTEXT_REG, 7), PM4_CTX_CB_COLOR0_BASE, 0u, 0u, 0u, 0u, 0u, 0u,
+        pm4_make_type3_header(PM4_IT_SET_CONTEXT_REG, 2), PM4_CTX_DB_Z_INFO, 3u,
+        pm4_make_type3_header(PM4_IT_SET_CONTEXT_REG, 2), PM4_CTX_DB_Z_WRITE_BASE, static_cast<uint32_t>(db_addr >> 8),
+        pm4_make_type3_header(PM4_IT_SET_CONTEXT_REG, 2), PM4_CTX_DB_DEPTH_CONTROL, 0x536u,
+        pm4_make_type3_header(PM4_IT_SET_SH_REG, 5), PM4_SH_SPI_SHADER_PGM_LO_VS, 0xFFFFFF00u, 0xFFu, 0u, 0u,
+        pm4_make_type3_header(PM4_IT_SET_SH_REG, 5), PM4_SH_SPI_SHADER_PGM_LO_PS, 0xFFFFFF00u, 0xFFu, 0u, 0u,
+        pm4_make_type3_header(PM4_IT_SET_UCONFIG_REG, 2), PM4_UCFG_VGT_PRIMITIVE_TYPE, 0x04u,
+        pm4_make_type3_header(PM4_IT_INDEX_TYPE, 1), 0u, /* 16-bit */
+        pm4_make_type3_header(PM4_IT_DRAW_INDEX_2, 5), 4096u,
+            static_cast<uint32_t>(ib_addr), static_cast<uint32_t>(ib_addr >> 32), 4096u, 0u
+    };
+    TEST_CHECK(pm4_process_stream(&pm4, depth_only, sizeof(depth_only) / sizeof(depth_only[0])) == PM4_OK);
+
+    /* Draw 2: color + depth pass reusing the same 8 KiB index buffer from persistent cache */
+    const uint32_t color_depth[] = {
+        pm4_make_type3_header(PM4_IT_SET_CONTEXT_REG, 2), PM4_CTX_CB_COLOR_CONTROL, 0x00CC0010u,
+        pm4_make_type3_header(PM4_IT_SET_CONTEXT_REG, 7), PM4_CTX_CB_COLOR0_BASE,
+            static_cast<uint32_t>(rt_addr >> 8), 7u, 63u, 0u, (1u << 11) | (6u << 8) | (10u << 2), 0u,
+        pm4_make_type3_header(PM4_IT_DRAW_INDEX_2, 5), 4096u,
+            static_cast<uint32_t>(ib_addr), static_cast<uint32_t>(ib_addr >> 32), 4096u, 0u
+    };
+    TEST_CHECK(pm4_process_stream(&pm4, color_depth, sizeof(color_depth) / sizeof(color_depth[0])) == PM4_OK);
+
+    vc_flush(vc);
+
+    VideoCoreStats after{};
+    vc_get_stats(vc, &after);
+    TEST_CHECK(after.draws_skipped - before.draws_skipped == 0u);
+    TEST_CHECK(after.draws_executed - before.draws_executed == 2u);
+    TEST_CHECK(after.buffer_cache_misses - before.buffer_cache_misses == 1u);
+    TEST_CHECK(after.buffer_cache_hits - before.buffer_cache_hits == 1u);
+    TEST_CHECK(after.frame_flushes - before.frame_flushes == 1u);
+    TEST_CHECK(vc_get_last_render_target_addr(vc) == rt_addr);
+    LOG_INFO_MSG(LOG_CAT_VK,
+                 "Large buffer cache + depth-only/color+depth test PASSED (draws=%llu, buf_hits=%llu, flushes=%llu)",
+                 static_cast<unsigned long long>(after.draws_executed - before.draws_executed),
+                 static_cast<unsigned long long>(after.buffer_cache_hits - before.buffer_cache_hits),
+                 static_cast<unsigned long long>(after.frame_flushes - before.frame_flushes));
+
+    vc_attach_pm4(vc, nullptr);
+}
+
 int main() {
     log_init(LOG_INFO, false);
 
@@ -689,6 +753,10 @@ int main() {
     /* 7. End-to-end Bink-style multi-SSBO fetch shader (indirect V# + C#) + 3-plane YUV PS + BGRA_SRGB readback */
     LOG_INFO_MSG(LOG_CAT_VK, "Step 7: test_bink_multi_ssbo_fetch_and_yuv_ps");
     test_bink_multi_ssbo_fetch_and_yuv_ps(vc);
+
+    /* 8. Persistent large buffer cache reuse + depth-only & color+depth dynamic rendering */
+    LOG_INFO_MSG(LOG_CAT_VK, "Step 8: test_large_buf_cache_and_depth_only_render");
+    test_large_buf_cache_and_depth_only_render(vc);
 
     vc_destroy(vc);
     vk_ctx_destroy(&vk);

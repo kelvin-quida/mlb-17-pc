@@ -241,17 +241,32 @@ bool gcn_decode_instruction(const uint32_t *code, size_t avail_dwords, GcnInstru
 size_t gcn_measure_shader_dwords(const uint32_t *code, size_t max_dwords) {
     if (!code || max_dwords == 0u) return 0u;
     size_t pos = 0u;
+    size_t max_target = 0u;
+    size_t last_endpgm = 0u;
     while (pos < max_dwords) {
         GcnInstruction ins;
         if (!gcn_decode_instruction(code + pos, max_dwords - pos, &ins)) {
-            return 0u;
+            return last_endpgm;
+        }
+        if (ins.format == GCN_FMT_SOPP &&
+            (ins.opcode == 2u || (ins.opcode >= 4u && ins.opcode <= 9u))) {
+            int32_t simm = (int16_t)(ins.src0 & 0xFFFFu);
+            if (simm > 0) {
+                size_t tgt = pos + ins.dword_len + (size_t)simm;
+                if (tgt < max_dwords && tgt > max_target) {
+                    max_target = tgt;
+                }
+            }
         }
         pos += ins.dword_len;
         if (ins.format == GCN_FMT_SOPP && ins.is_endpgm) {
-            return pos;
+            last_endpgm = pos;
+            if (pos > max_target) {
+                return pos;
+            }
         }
     }
-    return 0u;
+    return last_endpgm;
 }
 
 static uint32_t read_le32(const uint8_t *p) {

@@ -42,7 +42,11 @@ extern "C" {
 #define PM4_UCONFIG_REG_BASE 0x0C000u
 
 /* Named context register offsets (relative to 0x0A000) */
+#define PM4_CTX_DB_HTILE_DATA_BASE      0x0005u
 #define PM4_CTX_PA_SC_SCREEN_SCISSOR_TL 0x000Cu
+#define PM4_CTX_DB_Z_INFO               0x0010u
+#define PM4_CTX_DB_Z_READ_BASE          0x0012u
+#define PM4_CTX_DB_Z_WRITE_BASE         0x0014u
 #define PM4_CTX_CB_TARGET_MASK          0x008Eu
 #define PM4_CTX_CB_SHADER_MASK          0x008Fu
 #define PM4_CTX_PA_CL_VPORT_XSCALE      0x010Fu
@@ -88,6 +92,7 @@ static inline uint32_t pm4_make_type2_nop(void) {
 
 typedef struct Pm4ColorTarget {
     uint64_t base_addr;
+    uint64_t cmask_addr;
     uint32_t pitch_px;
     uint32_t slice_tiles;
     uint32_t height_est;
@@ -148,6 +153,10 @@ typedef struct Pm4DrawInfo {
     uint32_t cb_target_mask;
     uint32_t cb_shader_mask;
     uint32_t cb_blend0;
+    uint32_t db_depth_control;
+    uint32_t db_z_info;
+    uint64_t db_z_write_base;
+    uint64_t db_htile_base;
     uint32_t spi_vs_out_config;
     uint32_t spi_ps_input_ena;
     uint32_t spi_ps_in_control;

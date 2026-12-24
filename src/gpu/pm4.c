@@ -86,6 +86,7 @@ static void decode_color_target(const uint32_t *ctx_regs, uint32_t base_off, Pm4
     uint32_t height_est = (pitch_px > 0u) ? (total_px / pitch_px) : 0u;
 
     out->base_addr = base_addr;
+    out->cmask_addr = (uint64_t)cb[7] << 8;
     out->pitch_px = pitch_px;
     out->slice_tiles = slice_tile_max + 1u;
     out->height_est = height_est;
@@ -161,6 +162,10 @@ static void decode_draw_info(const Pm4Processor *proc,
     out->cb_target_mask = proc->context_regs[PM4_CTX_CB_TARGET_MASK];
     out->cb_shader_mask = proc->context_regs[PM4_CTX_CB_SHADER_MASK];
     out->cb_blend0 = proc->context_regs[PM4_CTX_CB_BLEND0_CONTROL];
+    out->db_depth_control = proc->context_regs[PM4_CTX_DB_DEPTH_CONTROL];
+    out->db_z_info = proc->context_regs[PM4_CTX_DB_Z_INFO];
+    out->db_z_write_base = (uint64_t)proc->context_regs[PM4_CTX_DB_Z_WRITE_BASE] << 8;
+    out->db_htile_base = (uint64_t)proc->context_regs[PM4_CTX_DB_HTILE_DATA_BASE] << 8;
     out->spi_vs_out_config = proc->context_regs[PM4_CTX_SPI_VS_OUT_CONFIG];
     out->spi_ps_input_ena = proc->context_regs[PM4_CTX_SPI_PS_INPUT_ENA];
     out->spi_ps_in_control = proc->context_regs[PM4_CTX_SPI_PS_IN_CONTROL];

@@ -519,20 +519,26 @@ int32_t hle_pool_decommit(VmemManager *vm, void *addr, uint64_t len) {
 
 bool hle_vmem_is_mapped(VmemManager *vm, uintptr_t addr, uint64_t size) {
     if (!vm || !vm->initialized || size == 0) return false;
-    uint64_t start = (uint64_t)addr;
-    uint64_t end = start + size;
-    if (end < start) return false;
+    uint64_t cur = (uint64_t)addr;
+    uint64_t end = cur + size;
+    if (end < cur) return false;
 
+    const uint32_t readable_mask = ORBIS_PROT_CPU_READ | ORBIS_PROT_CPU_WRITE |
+                                   ORBIS_PROT_GPU_READ | ORBIS_PROT_GPU_WRITE;
     lock_vm(vm);
-    bool ok = false;
     for (size_t i = 0; i < vm->mapping_count; ++i) {
-        if (start >= vm->mappings[i].start && end <= vm->mappings[i].end) {
-            ok = true;
-            break;
+        const VmemMapping *m = &vm->mappings[i];
+        if (m->end <= cur) continue;
+        if (m->start > cur) break;
+        if ((m->prot & readable_mask) == 0u) break;
+        cur = m->end;
+        if (cur >= end) {
+            unlock_vm(vm);
+            return true;
         }
     }
     unlock_vm(vm);
-    return ok;
+    return false;
 }
 
 bool hle_vmem_ensure_committed(VmemManager *vm, const void *addr, uint64_t size, bool is_write) {

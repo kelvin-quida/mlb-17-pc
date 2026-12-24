@@ -138,7 +138,7 @@ static void on_video_out_flip(void *udata,
         uint64_t rt_addr = slot ? (uint64_t)(uintptr_t)slot->left_addr : 0u;
         uint64_t nonblack = 0;
         if (vc_dump_render_target_ppm(fc->vc, rt_addr, fc->dump_frame_path, &nonblack)) {
-            if (nonblack > 0u) {
+            if (nonblack > 0u || fc->flip_seen >= fc->dump_frame_index + 30u) {
                 fc->dumped_once = true;
                 printf("FrameDump  : %s (flip=%llu rt=0x%llx nonblack=%llu)\n",
                        fc->dump_frame_path,

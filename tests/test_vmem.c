@@ -42,6 +42,17 @@ int main(void) {
     TEST_CHECK(hle_mprotect(&vm, addr1, 65536, ORBIS_PROT_CPU_READ) == ORBIS_OK);
     TEST_CHECK(hle_virtual_query(&vm, addr1, &q) == ORBIS_OK);
     TEST_CHECK(q.prot == ORBIS_PROT_CPU_READ);
+    TEST_CHECK(hle_vmem_is_mapped(&vm, (uintptr_t)addr1, 65536));
+
+    /* ORBIS_PROT_NONE mapping must fail readable is_mapped check */
+    void *none_addr = NULL;
+    TEST_CHECK(hle_map_flexible_memory(&vm, &none_addr, 65536, 0u, "prot_none") == ORBIS_OK);
+    TEST_CHECK(!hle_vmem_is_mapped(&vm, (uintptr_t)none_addr, 65536));
+    TEST_CHECK(hle_munmap(&vm, none_addr, 65536) == ORBIS_OK);
+
+    /* Unmapped range past addr1 must fail is_mapped check */
+    TEST_CHECK(!hle_vmem_is_mapped(&vm, (uintptr_t)addr1 + 2 * 1024 * 1024, 65536));
+    TEST_CHECK(!hle_vmem_is_mapped(&vm, (uintptr_t)addr1, 2 * 1024 * 1024 + 65536));
 
     /* Memory pool expand/commit bounds */
     void *pool_addr = NULL;

@@ -154,7 +154,7 @@ uint64_t gcn_hash_graphics_shader(const GcnGraphicsRecompileInput *input) {
                 track_meta(ins);
             }
             pos += ins.dword_len;
-            if (ins.format == GCN_FMT_SOPP && ins.is_endpgm) break;
+            if (ins.format == GCN_FMT_SOPP && ins.is_endpgm && pos >= input->dword_count) break;
         }
     }
     return h;
@@ -522,6 +522,57 @@ struct GcnGfxCtx {
     Sirit::Id scc{};
     Sirit::Id exec{};
 
+    /* Structured CFG state (activated only when shader contains SOPP branches) */
+    bool cfg_mode = false;
+    bool exec_modified = false;
+    std::array<bool, 104> used_sgpr{};
+    std::array<bool, 256> used_vgpr{};
+    Sirit::Id t_ptr_fn_u32{};
+    Sirit::Id t_ptr_fn_bool{};
+    Sirit::Id pc_var{};
+    Sirit::Id iter_var{};
+    Sirit::Id vcc_var{};
+    Sirit::Id scc_var{};
+    Sirit::Id exec_var{};
+    std::array<Sirit::Id, 104> sgpr_vars{};
+    std::array<Sirit::Id, 256> vgpr_vars{};
+    uint32_t cfg_fallthrough_pc = 0xFFFFFFFFu;
+    uint32_t cfg_dwords = 0u;
+    bool cfg_block_terminated = false;
+
+    Sirit::Id get_sgpr(uint32_t r) {
+        if (r >= 104u) return c_u0;
+        if (cfg_mode && sgpr_vars[r].value != 0u) return mod.OpLoad(t_u32, sgpr_vars[r]);
+        return sgprs[r];
+    }
+    void set_sgpr(uint32_t r, Sirit::Id v) {
+        if (r >= 104u) return;
+        if (cfg_mode) {
+            if (sgpr_vars[r].value != 0u) mod.OpStore(sgpr_vars[r], v);
+        } else {
+            sgprs[r] = v;
+        }
+    }
+    Sirit::Id get_vgpr(uint32_t r) {
+        if (r >= 256u) return c_u0;
+        if (cfg_mode && vgpr_vars[r].value != 0u) return mod.OpLoad(t_u32, vgpr_vars[r]);
+        return vgprs[r];
+    }
+    void set_vgpr(uint32_t r, Sirit::Id v) {
+        if (r >= 256u) return;
+        if (cfg_mode) {
+            if (vgpr_vars[r].value != 0u) mod.OpStore(vgpr_vars[r], v);
+        } else {
+            vgprs[r] = v;
+        }
+    }
+    Sirit::Id get_vcc() { return cfg_mode ? mod.OpLoad(t_bool, vcc_var) : vcc; }
+    void set_vcc(Sirit::Id b) { if (cfg_mode) mod.OpStore(vcc_var, b); else vcc = b; }
+    Sirit::Id get_scc() { return cfg_mode ? mod.OpLoad(t_bool, scc_var) : scc; }
+    void set_scc(Sirit::Id b) { if (cfg_mode) mod.OpStore(scc_var, b); else scc = b; }
+    Sirit::Id get_exec() { return cfg_mode ? mod.OpLoad(t_bool, exec_var) : exec; }
+    void set_exec(Sirit::Id b) { if (cfg_mode) mod.OpStore(exec_var, b); else exec = b; }
+
     uint32_t ssbo_stage_count = 0;
     uint32_t tex_count = 0;
     struct SsboKey {
@@ -570,6 +621,8 @@ struct GcnGfxCtx {
         t_ptr_in_v4f   = mod.TypePointer(spv::StorageClass::Input, t_v4f);
         t_ptr_out_v4f  = mod.TypePointer(spv::StorageClass::Output, t_v4f);
         t_ptr_in_u32   = mod.TypePointer(spv::StorageClass::Input, t_u32);
+        t_ptr_fn_u32   = mod.TypePointer(spv::StorageClass::Function, t_u32);
+        t_ptr_fn_bool  = mod.TypePointer(spv::StorageClass::Function, t_bool);
 
         sgprs.fill(c_u0);
         vgprs.fill(c_u0);
@@ -742,7 +795,6 @@ struct GcnGfxCtx {
         while (pos < dwords) {
             GcnInstruction ins{};
             if (!gcn_decode_instruction(code + pos, dwords - pos, &ins)) break;
-            if (ins.format == GCN_FMT_SOPP && ins.is_endpgm) break;
             if (ins.format == GCN_FMT_SOP1 && ins.opcode == 0x20u && !allow_fetch_scan) break;
 
             if (in->stage == GCN_STAGE_VS && ins.format == GCN_FMT_EXP && ins.exp_target >= 32u) {
@@ -803,11 +855,11 @@ struct GcnGfxCtx {
             return mod.Constant(t_u32, static_cast<uint32_t>(neg));
         }
         if (src >= 240u && src <= 248u) return as_u32(inline_float_const(src));
-        if (src >= 256u && src < 512u) return vgprs[src - 256u];
-        if (src < 104u) return sgprs[src];
-        if (src == 106u) return mod.OpSelect(t_u32, vcc, c_u1, c_u0);
+        if (src >= 256u && src < 512u) return get_vgpr(src - 256u);
+        if (src < 104u) return get_sgpr(src);
+        if (src == 106u) return mod.OpSelect(t_u32, get_vcc(), c_u1, c_u0);
         if (src == 124u) return c_u0; /* m0 */
-        if (src == 126u) return mod.OpSelect(t_u32, exec, c_u1, c_u0);
+        if (src == 126u) return mod.OpSelect(t_u32, get_exec(), c_u1, c_u0);
         return c_u0;
     }
 
@@ -821,13 +873,20 @@ struct GcnGfxCtx {
     }
 
     void write_sdst(uint32_t dst, Sirit::Id val) {
-        if (dst < 104u) sgprs[dst] = val;
-        else if (dst == 106u) vcc = mod.OpINotEqual(t_bool, val, c_u0);
-        else if (dst == 126u) exec = mod.OpINotEqual(t_bool, val, c_u0);
+        if (dst < 104u) set_sgpr(dst, val);
+        else if (dst == 106u) set_vcc(mod.OpINotEqual(t_bool, val, c_u0));
+        else if (dst == 126u) {
+            set_exec(mod.OpINotEqual(t_bool, val, c_u0));
+            exec_modified = true;
+        }
     }
 
     void write_vdst(uint32_t dst, Sirit::Id val) {
-        if (dst < 256u) vgprs[dst] = val;
+        if (dst >= 256u) return;
+        if (exec_modified) {
+            val = mod.OpSelect(t_u32, get_exec(), val, get_vgpr(dst));
+        }
+        set_vgpr(dst, val);
     }
 
     Sirit::Id apply_clamp_f32(Sirit::Id v, bool clamp, uint32_t omod = 0u) {
@@ -900,7 +959,7 @@ struct GcnGfxCtx {
         Sirit::Id res = c_u0;
         bool is_float = false;
         switch (op) {
-        case 0x00u: res = mod.OpSelect(t_u32, vcc, ru1(), ru0()); break; /* v_cndmask_b32: src1 if vcc else src0 */
+        case 0x00u: res = mod.OpSelect(t_u32, get_vcc(), ru1(), ru0()); break; /* v_cndmask_b32: src1 if vcc else src0 */
         case 0x03u: res = mod.OpFAdd(t_f32, rf0(), rf1()); is_float = true; break;
         case 0x04u: res = mod.OpFSub(t_f32, rf0(), rf1()); is_float = true; break;
         case 0x05u: res = mod.OpFSub(t_f32, rf1(), rf0()); is_float = true; break;
@@ -923,7 +982,7 @@ struct GcnGfxCtx {
         case 0x1Bu: res = mod.OpBitwiseAnd(t_u32, ru0(), ru1()); break;
         case 0x1Cu: res = mod.OpBitwiseOr(t_u32, ru0(), ru1()); break;
         case 0x1Du: res = mod.OpBitwiseXor(t_u32, ru0(), ru1()); break;
-        case 0x1Fu: res = mod.OpFma(t_f32, rf0(), rf1(), as_f32(vgprs[dst < 256u ? dst : 0u])); is_float = true; break; /* v_mac_f32 */
+        case 0x1Fu: res = mod.OpFma(t_f32, rf0(), rf1(), as_f32(get_vgpr(dst < 256u ? dst : 0u))); is_float = true; break; /* v_mac_f32 */
         case 0x20u: res = mod.OpFma(t_f32, rf0(), as_f32(mod.Constant(t_u32, lit)), rf1()); is_float = true; break; /* v_madmk_f32 */
         case 0x21u: res = mod.OpFma(t_f32, rf0(), rf1(), as_f32(mod.Constant(t_u32, lit))); is_float = true; break; /* v_madak_f32 */
         case 0x25u: res = mod.OpIAdd(t_u32, ru0(), ru1()); break;
@@ -977,446 +1036,727 @@ struct GcnGfxCtx {
         return c_false;
     }
 
+    static bool is_sopp_branch(uint32_t op) {
+        return op == 2u || (op >= 4u && op <= 9u);
+    }
+
+    void mark_used_regs(const uint32_t *code, size_t dwords, bool allow_swappc) {
+        auto ms = [&](uint32_t r) { if (r < 104u) used_sgpr[r] = true; };
+        auto mv = [&](uint32_t r) { if (r < 256u) used_vgpr[r] = true; };
+        auto msrc = [&](uint32_t s) {
+            if (s < 104u) used_sgpr[s] = true;
+            else if (s >= 256u && s < 512u) used_vgpr[s - 256u] = true;
+        };
+        size_t pos = 0;
+        while (pos < dwords) {
+            GcnInstruction ins{};
+            if (!gcn_decode_instruction(code + pos, dwords - pos, &ins)) break;
+            switch (ins.format) {
+            case GCN_FMT_SOP1:
+                if (ins.dst < 104u) { ms(ins.dst); if (ins.opcode == 0x04u) ms(ins.dst + 1u); }
+                else if (ins.dst == 126u) exec_modified = true;
+                if (ins.opcode >= 0x24u && ins.opcode <= 0x2Bu) exec_modified = true;
+                msrc(ins.src0);
+                if (ins.opcode == 0x04u && ins.src0 < 103u) ms(ins.src0 + 1u);
+                if (ins.opcode == 0x20u && !allow_swappc) return;
+                if (ins.opcode == 0x21u && allow_swappc && in->is_mapped_fn && ins.src0 + 1u < 16u) {
+                    uint64_t faddr = static_cast<uint64_t>(in->user_data[ins.src0]) |
+                                     (static_cast<uint64_t>(in->user_data[ins.src0 + 1u]) << 32);
+                    if (faddr >= 0x10000ULL &&
+                        in->is_mapped_fn(in->is_mapped_ctx, static_cast<uintptr_t>(faddr), 64u)) {
+                        mark_used_regs(reinterpret_cast<const uint32_t *>(static_cast<uintptr_t>(faddr)), 256u, false);
+                    }
+                }
+                break;
+            case GCN_FMT_SOPK:
+                ms(ins.dst);
+                break;
+            case GCN_FMT_SOP2:
+                ms(ins.dst);
+                if (ins.dst == 126u) exec_modified = true;
+                msrc(ins.src0);
+                msrc(ins.src1);
+                break;
+            case GCN_FMT_SOPC:
+                msrc(ins.src0);
+                msrc(ins.src1);
+                break;
+            case GCN_FMT_SMRD: {
+                uint32_t cnt = 1u;
+                if (ins.opcode <= 0x04u) cnt = 1u << ins.opcode;
+                else if (ins.opcode >= 0x08u && ins.opcode <= 0x0Cu) cnt = 1u << (ins.opcode - 8u);
+                for (uint32_t k = 0; k < cnt; ++k) ms(ins.dst + k);
+                if (!ins.smrd_imm) msrc(ins.smrd_offset);
+                ms(ins.smrd_sbase);
+                break;
+            }
+            case GCN_FMT_VOP1:
+                mv(ins.dst); msrc(ins.src0); break;
+            case GCN_FMT_VOP2:
+                mv(ins.dst); msrc(ins.src0); mv(ins.src1); break;
+            case GCN_FMT_VOPC:
+                msrc(ins.src0); mv(ins.src1); break;
+            case GCN_FMT_VOP3:
+                if (ins.opcode < 0x100u) ms(ins.dst);
+                else mv(ins.dst);
+                msrc(ins.src0); msrc(ins.src1); msrc(ins.src2);
+                break;
+            case GCN_FMT_VINTRP:
+                mv(ins.dst); break;
+            case GCN_FMT_MUBUF:
+            case GCN_FMT_MTBUF:
+                for (uint32_t k = 0; k < 4u; ++k) mv(ins.vdata + k);
+                mv(ins.vaddr); mv((ins.vaddr + 1u) & 0xFFu);
+                break;
+            case GCN_FMT_MIMG:
+                for (uint32_t k = 0; k < 4u; ++k) mv(ins.vdata + k);
+                for (uint32_t k = 0; k < 4u; ++k) mv((ins.vaddr + k) & 0xFFu);
+                break;
+            case GCN_FMT_EXP:
+                mv(ins.raw1 & 0xFFu);
+                mv((ins.raw1 >> 8) & 0xFFu);
+                mv((ins.raw1 >> 16) & 0xFFu);
+                mv((ins.raw1 >> 24) & 0xFFu);
+                break;
+            default:
+                break;
+            }
+            pos += ins.dword_len;
+        }
+    }
+
+    void emit_instruction(const GcnInstruction &ins, size_t abs_pc, bool allow_swappc, bool *out_stop) {
+        *out_stop = false;
+        out->instruction_count++;
+        switch (ins.format) {
+        case GCN_FMT_SOPP:
+            if (ins.is_endpgm) {
+                if (cfg_mode) {
+                    mod.OpStore(pc_var, mod.Constant(t_u32, 0xFFFFFFFFu));
+                    cfg_block_terminated = true;
+                }
+                *out_stop = true;
+                return;
+            }
+            if (cfg_mode && is_sopp_branch(ins.opcode)) {
+                int32_t simm = static_cast<int16_t>(ins.src0 & 0xFFFFu);
+                int64_t tgt_s = static_cast<int64_t>(abs_pc) + ins.dword_len + simm;
+                uint32_t tgt_u = (tgt_s >= 0 && tgt_s < static_cast<int64_t>(cfg_dwords))
+                                     ? static_cast<uint32_t>(tgt_s)
+                                     : 0xFFFFFFFFu;
+                Sirit::Id c_tgt = mod.Constant(t_u32, tgt_u);
+                if (ins.opcode == 2u) { /* s_branch */
+                    mod.OpStore(pc_var, c_tgt);
+                } else {
+                    Sirit::Id cond = c_false;
+                    switch (ins.opcode) {
+                    case 4u: cond = mod.OpLogicalNot(t_bool, get_scc()); break;
+                    case 5u: cond = get_scc(); break;
+                    case 6u: cond = mod.OpLogicalNot(t_bool, get_vcc()); break;
+                    case 7u: cond = get_vcc(); break;
+                    case 8u: cond = mod.OpLogicalNot(t_bool, get_exec()); break;
+                    case 9u: cond = get_exec(); break;
+                    default: break;
+                    }
+                    Sirit::Id c_ft = mod.Constant(t_u32, cfg_fallthrough_pc);
+                    mod.OpStore(pc_var, mod.OpSelect(t_u32, cond, c_tgt, c_ft));
+                }
+                cfg_block_terminated = true;
+                *out_stop = true;
+                return;
+            }
+            break;
+
+        case GCN_FMT_SOP1:
+            if (ins.opcode == 0x03u) { /* s_mov_b32 */
+                write_sdst(ins.dst, read_src_u32(ins.src0, ins.has_literal, ins.literal));
+                if (ins.dst < 104u) sgpr_origin[ins.dst] = {};
+            } else if (ins.opcode == 0x04u) { /* s_mov_b64 */
+                write_sdst(ins.dst, read_src_u32(ins.src0, ins.has_literal, ins.literal));
+                if (ins.dst < 104u) sgpr_origin[ins.dst] = {};
+                if (ins.dst + 1u < 104u && ins.src0 < 103u) {
+                    set_sgpr(ins.dst + 1u, get_sgpr(ins.src0 + 1u));
+                    sgpr_origin[ins.dst + 1u] = {};
+                }
+            } else if (ins.opcode == 0x07u) { /* s_not_b32 */
+                Sirit::Id r = mod.OpNot(t_u32, read_src_u32(ins.src0, ins.has_literal, ins.literal));
+                write_sdst(ins.dst, r);
+                set_scc(mod.OpINotEqual(t_bool, r, c_u0));
+                if (ins.dst < 104u) sgpr_origin[ins.dst] = {};
+            } else if (ins.opcode == 0x1Cu) { /* s_wqm_b64 */
+                Sirit::Id r = read_src_u32(ins.src0, ins.has_literal, ins.literal);
+                write_sdst(ins.dst, r);
+                set_scc(mod.OpINotEqual(t_bool, r, c_u0));
+                if (ins.dst < 104u) sgpr_origin[ins.dst] = {};
+            } else if (ins.opcode >= 0x24u && ins.opcode <= 0x2Bu) { /* s_*_saveexec_b64 */
+                Sirit::Id old_e = get_exec();
+                Sirit::Id src_b = mod.OpINotEqual(t_bool, read_src_u32(ins.src0, ins.has_literal, ins.literal), c_u0);
+                write_sdst(ins.dst, mod.OpSelect(t_u32, old_e, c_u1, c_u0));
+                if (ins.dst < 104u) sgpr_origin[ins.dst] = {};
+                Sirit::Id new_e = old_e;
+                switch (ins.opcode) {
+                case 0x24u: new_e = mod.OpLogicalAnd(t_bool, old_e, src_b); break; /* AND */
+                case 0x25u: new_e = mod.OpLogicalOr(t_bool, old_e, src_b); break;  /* OR */
+                case 0x26u: new_e = mod.OpLogicalNotEqual(t_bool, old_e, src_b); break; /* XOR */
+                case 0x27u: new_e = mod.OpLogicalAnd(t_bool, src_b, mod.OpLogicalNot(t_bool, old_e)); break; /* ANDN2 */
+                case 0x28u: new_e = mod.OpLogicalOr(t_bool, src_b, mod.OpLogicalNot(t_bool, old_e)); break;  /* ORN2 */
+                case 0x29u: new_e = mod.OpLogicalNot(t_bool, mod.OpLogicalAnd(t_bool, old_e, src_b)); break; /* NAND */
+                case 0x2Au: new_e = mod.OpLogicalNot(t_bool, mod.OpLogicalOr(t_bool, old_e, src_b)); break;  /* NOR */
+                case 0x2Bu: new_e = mod.OpLogicalEqual(t_bool, old_e, src_b); break; /* XNOR */
+                }
+                set_exec(new_e);
+                set_scc(new_e);
+                exec_modified = true;
+            } else if (ins.opcode == 0x20u && !allow_swappc) { /* s_setpc_b64 (end of fetch shader) */
+                *out_stop = true;
+                return;
+            } else if (ins.opcode == 0x21u && allow_swappc && in->is_mapped_fn) { /* s_swappc_b64 */
+                if (ins.src0 + 1u < 16u) {
+                    uint64_t faddr = static_cast<uint64_t>(in->user_data[ins.src0]) |
+                                     (static_cast<uint64_t>(in->user_data[ins.src0 + 1u]) << 32);
+                    if (faddr >= 0x10000ULL &&
+                        in->is_mapped_fn(in->is_mapped_ctx, static_cast<uintptr_t>(faddr), 64u)) {
+                        const uint32_t *fcode = reinterpret_cast<const uint32_t *>(static_cast<uintptr_t>(faddr));
+                        in_fetch_shader = true;
+                        translate_stream(fcode, 256u, false);
+                        in_fetch_shader = false;
+                    }
+                }
+            }
+            break;
+
+        case GCN_FMT_SOPK: {
+            int32_t simm = static_cast<int16_t>(ins.src0 & 0xFFFFu);
+            Sirit::Id c_simm = mod.Constant(t_u32, static_cast<uint32_t>(simm));
+            Sirit::Id cur = read_src_u32(ins.dst, false, 0u);
+            if (ins.opcode == 0x00u) write_sdst(ins.dst, c_simm); /* s_movk_i32 */
+            else if (ins.opcode == 0x02u) set_scc(mod.OpIEqual(t_bool, cur, c_simm));
+            else if (ins.opcode == 0x03u) set_scc(mod.OpINotEqual(t_bool, cur, c_simm));
+            else if (ins.opcode == 0x04u) set_scc(mod.OpSGreaterThan(t_bool, cur, c_simm));
+            else if (ins.opcode == 0x05u) set_scc(mod.OpSGreaterThanEqual(t_bool, cur, c_simm));
+            else if (ins.opcode == 0x06u) set_scc(mod.OpSLessThan(t_bool, cur, c_simm));
+            else if (ins.opcode == 0x07u) set_scc(mod.OpSLessThanEqual(t_bool, cur, c_simm));
+            else if (ins.opcode == 0x08u) set_scc(mod.OpIEqual(t_bool, cur, c_simm));
+            else if (ins.opcode == 0x09u) set_scc(mod.OpINotEqual(t_bool, cur, c_simm));
+            else if (ins.opcode == 0x0Au) set_scc(mod.OpUGreaterThan(t_bool, cur, c_simm));
+            else if (ins.opcode == 0x0Bu) set_scc(mod.OpUGreaterThanEqual(t_bool, cur, c_simm));
+            else if (ins.opcode == 0x0Cu) set_scc(mod.OpULessThan(t_bool, cur, c_simm));
+            else if (ins.opcode == 0x0Du) set_scc(mod.OpULessThanEqual(t_bool, cur, c_simm));
+            else if (ins.opcode == 0x0Fu) write_sdst(ins.dst, mod.OpIAdd(t_u32, cur, c_simm));
+            else if (ins.opcode == 0x10u) write_sdst(ins.dst, mod.OpIMul(t_u32, cur, c_simm));
+            break;
+        }
+
+        case GCN_FMT_SOPC: {
+            Sirit::Id a = read_src_u32(ins.src0, ins.has_literal, ins.literal);
+            Sirit::Id b = read_src_u32(ins.src1, ins.has_literal, ins.literal);
+            switch (ins.opcode) {
+            case 0x00u: set_scc(mod.OpIEqual(t_bool, a, b)); break;
+            case 0x01u: set_scc(mod.OpINotEqual(t_bool, a, b)); break;
+            case 0x02u: set_scc(mod.OpSGreaterThan(t_bool, a, b)); break;
+            case 0x03u: set_scc(mod.OpSGreaterThanEqual(t_bool, a, b)); break;
+            case 0x04u: set_scc(mod.OpSLessThan(t_bool, a, b)); break;
+            case 0x05u: set_scc(mod.OpSLessThanEqual(t_bool, a, b)); break;
+            case 0x06u: set_scc(mod.OpIEqual(t_bool, a, b)); break;
+            case 0x07u: set_scc(mod.OpINotEqual(t_bool, a, b)); break;
+            case 0x08u: set_scc(mod.OpUGreaterThan(t_bool, a, b)); break;
+            case 0x09u: set_scc(mod.OpUGreaterThanEqual(t_bool, a, b)); break;
+            case 0x0Au: set_scc(mod.OpULessThan(t_bool, a, b)); break;
+            case 0x0Bu: set_scc(mod.OpULessThanEqual(t_bool, a, b)); break;
+            case 0x0Cu: { /* s_bitcmp0_b32 */
+                Sirit::Id bit = mod.OpBitwiseAnd(t_u32, mod.OpShiftRightLogical(t_u32, a, mod.OpBitwiseAnd(t_u32, b, mod.Constant(t_u32, 31u))), c_u1);
+                set_scc(mod.OpIEqual(t_bool, bit, c_u0));
+                break;
+            }
+            case 0x0Du: { /* s_bitcmp1_b32 */
+                Sirit::Id bit = mod.OpBitwiseAnd(t_u32, mod.OpShiftRightLogical(t_u32, a, mod.OpBitwiseAnd(t_u32, b, mod.Constant(t_u32, 31u))), c_u1);
+                set_scc(mod.OpINotEqual(t_bool, bit, c_u0));
+                break;
+            }
+            default: break;
+            }
+            break;
+        }
+
+        case GCN_FMT_SOP2: {
+            Sirit::Id a = read_src_u32(ins.src0, ins.has_literal, ins.literal);
+            Sirit::Id b = read_src_u32(ins.src1, ins.has_literal, ins.literal);
+            Sirit::Id ba = mod.OpINotEqual(t_bool, a, c_u0);
+            Sirit::Id bb = mod.OpINotEqual(t_bool, b, c_u0);
+            auto mask_res = [&](Sirit::Id cond) {
+                Sirit::Id r = mod.OpSelect(t_u32, cond, c_u1, c_u0);
+                write_sdst(ins.dst, r);
+                set_scc(cond);
+            };
+            switch (ins.opcode) {
+            case 0x00u: { Sirit::Id r = mod.OpIAdd(t_u32, a, b); write_sdst(ins.dst, r); set_scc(mod.OpINotEqual(t_bool, r, c_u0)); break; }
+            case 0x01u: { Sirit::Id r = mod.OpISub(t_u32, a, b); write_sdst(ins.dst, r); set_scc(mod.OpINotEqual(t_bool, r, c_u0)); break; }
+            case 0x02u: { Sirit::Id r = mod.OpIAdd(t_u32, a, b); write_sdst(ins.dst, r); set_scc(mod.OpINotEqual(t_bool, r, c_u0)); break; }
+            case 0x03u: { Sirit::Id r = mod.OpISub(t_u32, a, b); write_sdst(ins.dst, r); set_scc(mod.OpINotEqual(t_bool, r, c_u0)); break; }
+            case 0x0Au: write_sdst(ins.dst, mod.OpSelect(t_u32, get_scc(), a, b)); break;
+            case 0x0Eu: { Sirit::Id r = mod.OpBitwiseAnd(t_u32, a, b); write_sdst(ins.dst, r); set_scc(mod.OpINotEqual(t_bool, r, c_u0)); break; }
+            case 0x0Fu: mask_res(mod.OpLogicalAnd(t_bool, ba, bb)); break;
+            case 0x10u: { Sirit::Id r = mod.OpBitwiseOr(t_u32, a, b); write_sdst(ins.dst, r); set_scc(mod.OpINotEqual(t_bool, r, c_u0)); break; }
+            case 0x11u: mask_res(mod.OpLogicalOr(t_bool, ba, bb)); break;
+            case 0x12u: { Sirit::Id r = mod.OpBitwiseXor(t_u32, a, b); write_sdst(ins.dst, r); set_scc(mod.OpINotEqual(t_bool, r, c_u0)); break; }
+            case 0x13u: mask_res(mod.OpLogicalNotEqual(t_bool, ba, bb)); break;
+            case 0x15u: mask_res(mod.OpLogicalAnd(t_bool, ba, mod.OpLogicalNot(t_bool, bb))); break;
+            case 0x17u: mask_res(mod.OpLogicalOr(t_bool, ba, mod.OpLogicalNot(t_bool, bb))); break;
+            case 0x19u: mask_res(mod.OpLogicalNot(t_bool, mod.OpLogicalAnd(t_bool, ba, bb))); break;
+            case 0x1Bu: mask_res(mod.OpLogicalNot(t_bool, mod.OpLogicalOr(t_bool, ba, bb))); break;
+            case 0x1Du: mask_res(mod.OpLogicalEqual(t_bool, ba, bb)); break;
+            case 0x1Eu: { Sirit::Id r = mod.OpShiftLeftLogical(t_u32, a, mod.OpBitwiseAnd(t_u32, b, mod.Constant(t_u32, 31u))); write_sdst(ins.dst, r); set_scc(mod.OpINotEqual(t_bool, r, c_u0)); break; }
+            case 0x20u: { Sirit::Id r = mod.OpShiftRightLogical(t_u32, a, mod.OpBitwiseAnd(t_u32, b, mod.Constant(t_u32, 31u))); write_sdst(ins.dst, r); set_scc(mod.OpINotEqual(t_bool, r, c_u0)); break; }
+            case 0x24u: write_sdst(ins.dst, mod.OpIMul(t_u32, a, b)); break;
+            default: break;
+            }
+            break;
+        }
+
+        case GCN_FMT_SMRD: {
+            uint32_t count = 1u;
+            bool is_buf = false;
+            if (ins.opcode <= 0x04u) { count = 1u << ins.opcode; is_buf = false; }
+            else if (ins.opcode >= 0x08u && ins.opcode <= 0x0Cu) { count = 1u << (ins.opcode - 8u); is_buf = true; }
+            else break;
+            uint32_t src_sbase = ins.smrd_sbase;
+            Sirit::Id ssbo = get_or_add_ssbo(src_sbase, !is_buf);
+            Sirit::Id base_dw = ins.smrd_imm ? mod.Constant(t_u32, ins.smrd_offset)
+                                             : read_src_u32(ins.smrd_offset, false, 0u);
+            for (uint32_t k = 0; k < count && ins.dst + k < 104u; ++k) {
+                Sirit::Id idx = (k == 0u) ? base_dw : mod.OpIAdd(t_u32, base_dw, mod.Constant(t_u32, k));
+                write_sdst(ins.dst + k, load_ssbo_dw(ssbo, idx));
+                if (!is_buf && ins.smrd_imm && src_sbase < 104u) {
+                    sgpr_origin[ins.dst + k] = { true, src_sbase, ins.smrd_offset + k };
+                } else {
+                    sgpr_origin[ins.dst + k] = {};
+                }
+            }
+            break;
+        }
+
+        case GCN_FMT_VOP1:
+            emit_vop1(ins.opcode, ins.dst, ins.src0, ins.has_literal, ins.literal);
+            break;
+
+        case GCN_FMT_VOP2:
+            emit_vop2(ins.opcode, ins.dst, ins.src0, 256u + ins.src1, ins.has_literal, ins.literal);
+            break;
+
+        case GCN_FMT_VOPC:
+            set_vcc(eval_vopc(ins.opcode, ins.src0, 256u + ins.src1, ins.has_literal, ins.literal));
+            break;
+
+        case GCN_FMT_VOP3: {
+            uint32_t op = ins.opcode;
+            if (op < 0x100u) {
+                Sirit::Id cmp = eval_vopc(op, ins.src0, ins.src1, false, 0u, ins.vop3_abs, ins.vop3_neg);
+                if (ins.dst == 106u) set_vcc(cmp);
+                else write_sdst(ins.dst, mod.OpSelect(t_u32, cmp, c_u1, c_u0));
+            } else if (op < 0x140u) {
+                emit_vop2(op - 0x100u, ins.dst, ins.src0, ins.src1, false, 0u,
+                          ins.vop3_abs, ins.vop3_neg, ins.vop3_clamp, ins.vop3_omod);
+            } else if (op >= 0x180u) {
+                emit_vop1(op - 0x180u, ins.dst, ins.src0, false, 0u,
+                          (ins.vop3_abs & 1u) != 0, (ins.vop3_neg & 1u) != 0,
+                          ins.vop3_clamp, ins.vop3_omod);
+            } else {
+                auto rf = [&](uint32_t s, uint32_t i) {
+                    return read_src_f32(s, false, 0u, ((ins.vop3_abs >> i) & 1u) != 0,
+                                        ((ins.vop3_neg >> i) & 1u) != 0);
+                };
+                auto ru = [&](uint32_t s) { return read_src_u32(s, false, 0u); };
+                Sirit::Id res = c_u0;
+                bool is_float = false;
+                switch (op) {
+                case 0x140u:
+                case 0x141u:
+                case 0x14Bu: res = mod.OpFma(t_f32, rf(ins.src0, 0), rf(ins.src1, 1), rf(ins.src2, 2)); is_float = true; break;
+                case 0x148u: res = mod.OpBitFieldUExtract(t_u32, ru(ins.src0), ru(ins.src1), ru(ins.src2)); break;
+                case 0x149u: res = mod.OpBitFieldSExtract(t_u32, ru(ins.src0), ru(ins.src1), ru(ins.src2)); break;
+                case 0x14Au: {
+                    Sirit::Id a = ru(ins.src0), b = ru(ins.src1), c = ru(ins.src2);
+                    res = mod.OpBitwiseOr(t_u32, mod.OpBitwiseAnd(t_u32, a, b),
+                                          mod.OpBitwiseAnd(t_u32, mod.OpNot(t_u32, a), c));
+                    break;
+                }
+                case 0x151u: res = mod.OpFMin(t_f32, mod.OpFMin(t_f32, rf(ins.src0, 0), rf(ins.src1, 1)), rf(ins.src2, 2)); is_float = true; break;
+                case 0x154u: res = mod.OpFMax(t_f32, mod.OpFMax(t_f32, rf(ins.src0, 0), rf(ins.src1, 1)), rf(ins.src2, 2)); is_float = true; break;
+                case 0x157u: {
+                    Sirit::Id a = rf(ins.src0, 0), b = rf(ins.src1, 1), c = rf(ins.src2, 2);
+                    res = mod.OpFMax(t_f32, mod.OpFMin(t_f32, mod.OpFMax(t_f32, a, b), c), mod.OpFMin(t_f32, a, b));
+                    is_float = true;
+                    break;
+                }
+                case 0x169u:
+                case 0x16Bu: res = mod.OpIMul(t_u32, ru(ins.src0), ru(ins.src1)); break;
+                default:
+                    out->unsupported_ops++;
+                    res = ru(ins.src0);
+                    break;
+                }
+                if (is_float) res = as_u32(apply_clamp_f32(res, ins.vop3_clamp, ins.vop3_omod));
+                write_vdst(ins.dst, res);
+            }
+            break;
+        }
+
+        case GCN_FMT_VINTRP:
+            if (in->stage == GCN_STAGE_PS && ins.attr < 16u) {
+                if (ins.opcode == 0u) {
+                    interp_p1_attr[ins.dst] = ins.attr;
+                    interp_p1_chan[ins.dst] = ins.attr_chan;
+                    interp_p1_valid[ins.dst] = true;
+                } else {
+                    ensure_param_in(ins.attr);
+                    Sirit::Id vec = mod.OpLoad(t_v4f, param_in[ins.attr]);
+                    Sirit::Id comp = mod.OpCompositeExtract(t_f32, vec, ins.attr_chan);
+                    write_vdst(ins.dst, as_u32(comp));
+                }
+            }
+            break;
+
+        case GCN_FMT_MUBUF:
+        case GCN_FMT_MTBUF: {
+            Sirit::Id ssbo = get_or_add_ssbo(ins.srsrc, false);
+            uint32_t vsharp[4]{};
+            bool has_vsharp = read_vsharp_from_input(in, sgpr_origin, ins.srsrc, vsharp);
+            uint32_t stride_bytes = has_vsharp ? ((vsharp[1] >> 16) & 0x3FFFu) : 16u;
+
+            Sirit::Id idx = c_u0;
+            Sirit::Id voff = c_u0;
+            bool uses_idx = false;
+            if (ins.idxen && ins.offen) {
+                idx = get_vgpr(ins.vaddr);
+                voff = get_vgpr((ins.vaddr + 1u) & 0xFFu);
+                uses_idx = true;
+            } else if (ins.idxen) {
+                idx = get_vgpr(ins.vaddr);
+                uses_idx = true;
+            } else if (ins.offen) {
+                voff = get_vgpr(ins.vaddr);
+            } else if (in->stage == GCN_STAGE_VS && in_fetch_shader) {
+                idx = get_vgpr(0);
+                uses_idx = true;
+            }
+
+            Sirit::Id byte_off = c_u0;
+            if (uses_idx && stride_bytes > 0u) {
+                byte_off = mod.OpIMul(t_u32, idx, mod.Constant(t_u32, stride_bytes));
+            }
+            if (ins.offen) {
+                byte_off = mod.OpIAdd(t_u32, byte_off, voff);
+            }
+            if (ins.mem_offset > 0u) {
+                byte_off = mod.OpIAdd(t_u32, byte_off, mod.Constant(t_u32, ins.mem_offset));
+            }
+            uint32_t soff = (ins.raw1 >> 24) & 0xFFu;
+            if (soff >= 129u && soff <= 192u) {
+                byte_off = mod.OpIAdd(t_u32, byte_off, mod.Constant(t_u32, soff - 128u));
+            }
+
+            bool aligned4 = ((stride_bytes & 3u) == 0u) && ((ins.mem_offset & 3u) == 0u) &&
+                            !ins.offen && !(soff >= 129u && soff <= 192u && ((soff - 128u) & 3u) != 0u);
+            auto load_u32_byte = [&](uint32_t extra_bytes) -> Sirit::Id {
+                Sirit::Id off = (extra_bytes == 0u)
+                                    ? byte_off
+                                    : mod.OpIAdd(t_u32, byte_off, mod.Constant(t_u32, extra_bytes));
+                Sirit::Id dw = mod.OpShiftRightLogical(t_u32, off, mod.Constant(t_u32, 2u));
+                Sirit::Id w0 = load_ssbo_dw(ssbo, dw);
+                if (aligned4 && ((extra_bytes & 3u) == 0u)) return w0;
+                Sirit::Id rem = mod.OpBitwiseAnd(t_u32, off, mod.Constant(t_u32, 3u));
+                Sirit::Id is_zero = mod.OpIEqual(t_bool, rem, c_u0);
+                Sirit::Id sh_lo = mod.OpShiftLeftLogical(t_u32, rem, mod.Constant(t_u32, 3u));
+                Sirit::Id sh_hi = mod.OpISub(t_u32, mod.Constant(t_u32, 32u), sh_lo);
+                Sirit::Id w1 = load_ssbo_dw(ssbo, mod.OpIAdd(t_u32, dw, c_u1));
+                Sirit::Id lo = mod.OpShiftRightLogical(t_u32, w0, sh_lo);
+                Sirit::Id hi = mod.OpShiftLeftLogical(t_u32, w1, sh_hi);
+                return mod.OpSelect(t_u32, is_zero, w0, mod.OpBitwiseOr(t_u32, lo, hi));
+            };
+
+            bool is_formatted = (ins.format == GCN_FMT_MTBUF && ins.opcode <= 3u) ||
+                                (ins.format == GCN_FMT_MUBUF && ins.opcode <= 3u);
+            if (!is_formatted) {
+                uint32_t ncomp = 1u;
+                if (ins.opcode == 0x0Cu) ncomp = 1u;
+                else if (ins.opcode == 0x0Du) ncomp = 2u;
+                else if (ins.opcode == 0x0Eu) ncomp = 4u;
+                else if (ins.opcode == 0x0Fu) ncomp = 3u;
+                else if (ins.opcode >= 0x14u && ins.opcode <= 0x17u) ncomp = ins.opcode - 0x13u;
+                else break;
+                for (uint32_t k = 0; k < ncomp && ins.vdata + k < 256u; ++k) {
+                    write_vdst(ins.vdata + k, load_u32_byte(k * 4u));
+                }
+                break;
+            }
+
+            uint32_t ncomp = (ins.opcode & 3u) + 1u;
+            uint32_t dfmt = 14u;
+            uint32_t nfmt = 7u;
+            if (ins.format == GCN_FMT_MTBUF) {
+                dfmt = (ins.raw0 >> 19) & 0xFu;
+                nfmt = (ins.raw0 >> 23) & 0x7u;
+            } else if (has_vsharp) {
+                dfmt = (vsharp[3] >> 15) & 0xFu;
+                nfmt = (vsharp[3] >> 12) & 0x7u;
+            }
+            uint32_t dst_sel[4] = { 4u, 5u, 6u, 7u };
+            if (has_vsharp && (vsharp[3] & 0xFFFu) != 0u) {
+                for (uint32_t c = 0; c < 4u; ++c) {
+                    dst_sel[c] = (vsharp[3] >> (c * 3u)) & 7u;
+                }
+            }
+
+            bool is_int_fmt = (nfmt == 4u || nfmt == 5u);
+            Sirit::Id zero_val = is_int_fmt ? c_u0 : as_u32(c_f0);
+            Sirit::Id one_val = is_int_fmt ? c_u1 : as_u32(c_f1);
+            Sirit::Id raw[4] = { zero_val, zero_val, zero_val, one_val };
+
+            auto unpack_16 = [&](Sirit::Id w, uint32_t lane) -> Sirit::Id {
+                uint32_t shift = lane * 16u;
+                Sirit::Id c_sh = mod.Constant(t_u32, shift);
+                Sirit::Id c_16 = mod.Constant(t_u32, 16u);
+                switch (nfmt) {
+                case 7u: return as_u32(mod.OpCompositeExtract(t_f32, mod.OpUnpackHalf2x16(t_v2f, w), lane));
+                case 0u: return as_u32(mod.OpCompositeExtract(t_f32, mod.OpUnpackUnorm2x16(t_v2f, w), lane));
+                case 1u: return as_u32(mod.OpCompositeExtract(t_f32, mod.OpUnpackSnorm2x16(t_v2f, w), lane));
+                case 2u: return as_u32(mod.OpConvertUToF(t_f32, mod.OpBitFieldUExtract(t_u32, w, c_sh, c_16)));
+                case 3u: return as_u32(mod.OpConvertSToF(t_f32, mod.OpBitFieldSExtract(t_i32, mod.OpBitcast(t_i32, w), c_sh, c_16)));
+                case 4u: return mod.OpBitFieldUExtract(t_u32, w, c_sh, c_16);
+                case 5u: return mod.OpBitcast(t_u32, mod.OpBitFieldSExtract(t_i32, mod.OpBitcast(t_i32, w), c_sh, c_16));
+                default: return as_u32(mod.OpCompositeExtract(t_f32, mod.OpUnpackHalf2x16(t_v2f, w), lane));
+                }
+            };
+            auto unpack_8 = [&](Sirit::Id w, uint32_t lane) -> Sirit::Id {
+                uint32_t shift = lane * 8u;
+                Sirit::Id c_sh = mod.Constant(t_u32, shift);
+                Sirit::Id c_8 = mod.Constant(t_u32, 8u);
+                switch (nfmt) {
+                case 0u: return as_u32(mod.OpCompositeExtract(t_f32, mod.OpUnpackUnorm4x8(t_v4f, w), lane));
+                case 1u: return as_u32(mod.OpCompositeExtract(t_f32, mod.OpUnpackSnorm4x8(t_v4f, w), lane));
+                case 2u: return as_u32(mod.OpConvertUToF(t_f32, mod.OpBitFieldUExtract(t_u32, w, c_sh, c_8)));
+                case 3u: return as_u32(mod.OpConvertSToF(t_f32, mod.OpBitFieldSExtract(t_i32, mod.OpBitcast(t_i32, w), c_sh, c_8)));
+                case 4u: return mod.OpBitFieldUExtract(t_u32, w, c_sh, c_8);
+                case 5u: return mod.OpBitcast(t_u32, mod.OpBitFieldSExtract(t_i32, mod.OpBitcast(t_i32, w), c_sh, c_8));
+                default: return as_u32(mod.OpCompositeExtract(t_f32, mod.OpUnpackUnorm4x8(t_v4f, w), lane));
+                }
+            };
+
+            switch (dfmt) {
+            case 1u: raw[0] = unpack_8(load_u32_byte(0u), 0u); break;
+            case 2u: raw[0] = unpack_16(load_u32_byte(0u), 0u); break;
+            case 3u: { Sirit::Id w0 = load_u32_byte(0u); raw[0] = unpack_8(w0, 0u); raw[1] = unpack_8(w0, 1u); break; }
+            case 4u: raw[0] = load_u32_byte(0u); break;
+            case 5u: { Sirit::Id w0 = load_u32_byte(0u); raw[0] = unpack_16(w0, 0u); raw[1] = unpack_16(w0, 1u); break; }
+            case 10u: { Sirit::Id w0 = load_u32_byte(0u); for (uint32_t c = 0; c < 4u; ++c) raw[c] = unpack_8(w0, c); break; }
+            case 11u: raw[0] = load_u32_byte(0u); raw[1] = load_u32_byte(4u); break;
+            case 12u: { Sirit::Id w0 = load_u32_byte(0u); Sirit::Id w1 = load_u32_byte(4u); raw[0] = unpack_16(w0, 0u); raw[1] = unpack_16(w0, 1u); raw[2] = unpack_16(w1, 0u); raw[3] = unpack_16(w1, 1u); break; }
+            case 13u: raw[0] = load_u32_byte(0u); raw[1] = load_u32_byte(4u); raw[2] = load_u32_byte(8u); break;
+            case 14u:
+            default:
+                for (uint32_t c = 0; c < ncomp && c < 4u; ++c) raw[c] = load_u32_byte(c * 4u);
+                break;
+            }
+
+            for (uint32_t k = 0; k < ncomp && ins.vdata + k < 256u; ++k) {
+                Sirit::Id out_val = zero_val;
+                switch (dst_sel[k]) {
+                case 0u: out_val = zero_val; break;
+                case 1u: out_val = one_val; break;
+                case 4u: out_val = raw[0]; break;
+                case 5u: out_val = raw[1]; break;
+                case 6u: out_val = raw[2]; break;
+                case 7u: out_val = raw[3]; break;
+                default: out_val = (k < 4u) ? raw[k] : zero_val; break;
+                }
+                write_vdst(ins.vdata + k, out_val);
+            }
+            break;
+        }
+
+        case GCN_FMT_MIMG: {
+            Sirit::Id tex = get_or_add_tex(ins.srsrc, ins.ssamp);
+            Sirit::Id sampled = mod.OpLoad(t_sampled_img2d, tex);
+            Sirit::Id u = as_f32(get_vgpr(ins.vaddr));
+            Sirit::Id v = as_f32(get_vgpr((ins.vaddr + 1u) & 0xFFu));
+            Sirit::Id uv = mod.OpCompositeConstruct(t_v2f, u, v);
+            Sirit::Id sample;
+            if (ins.opcode == 0x25u) { /* image_sample_l */
+                Sirit::Id lod = as_f32(get_vgpr((ins.vaddr + 2u) & 0xFFu));
+                sample = mod.OpImageSampleExplicitLod(t_v4f, sampled, uv, spv::ImageOperandsMask::Lod, lod);
+            } else if (ins.opcode == 0x27u) { /* image_sample_lz */
+                sample = mod.OpImageSampleExplicitLod(t_v4f, sampled, uv, spv::ImageOperandsMask::Lod, c_f0);
+            } else { /* image_sample (0x20) & variants */
+                sample = mod.OpImageSampleImplicitLod(t_v4f, sampled, uv);
+            }
+            uint32_t out_reg = ins.vdata;
+            for (uint32_t c = 0; c < 4u; ++c) {
+                if ((ins.dmask & (1u << c)) != 0u && out_reg < 256u) {
+                    write_vdst(out_reg++, as_u32(mod.OpCompositeExtract(t_f32, sample, c)));
+                }
+            }
+            break;
+        }
+
+        case GCN_FMT_EXP: {
+            uint32_t s0 = ins.raw1 & 0xFFu;
+            uint32_t s1 = (ins.raw1 >> 8) & 0xFFu;
+            uint32_t s2 = (ins.raw1 >> 16) & 0xFFu;
+            uint32_t s3 = (ins.raw1 >> 24) & 0xFFu;
+            Sirit::Id vec;
+            if (ins.exp_compr) {
+                Sirit::Id lo = mod.OpUnpackHalf2x16(t_v2f, get_vgpr(s0));
+                Sirit::Id hi = mod.OpUnpackHalf2x16(t_v2f, get_vgpr(s1));
+                vec = mod.OpCompositeConstruct(t_v4f,
+                    mod.OpCompositeExtract(t_f32, lo, 0u),
+                    mod.OpCompositeExtract(t_f32, lo, 1u),
+                    mod.OpCompositeExtract(t_f32, hi, 0u),
+                    mod.OpCompositeExtract(t_f32, hi, 1u));
+            } else {
+                vec = mod.OpCompositeConstruct(t_v4f,
+                    (ins.exp_en & 1u) ? as_f32(get_vgpr(s0)) : c_f0,
+                    (ins.exp_en & 2u) ? as_f32(get_vgpr(s1)) : c_f0,
+                    (ins.exp_en & 4u) ? as_f32(get_vgpr(s2)) : c_f0,
+                    (ins.exp_en & 8u) ? as_f32(get_vgpr(s3)) : c_f1);
+            }
+            if (in->stage == GCN_STAGE_VS) {
+                if (ins.exp_target == 12u) {
+                    mod.OpStore(v_pos, vec);
+                } else if (ins.exp_target >= 32u && ins.exp_target < 48u) {
+                    uint32_t loc = ins.exp_target - 32u;
+                    ensure_param_out(loc);
+                    mod.OpStore(param_out[loc], vec);
+                }
+            } else if (in->stage == GCN_STAGE_PS && ins.exp_target < 8u) {
+                ensure_mrt_out(ins.exp_target);
+                mod.OpStore(mrt_out[ins.exp_target], vec);
+            }
+            break;
+        }
+
+        default:
+            out->unsupported_ops++;
+            break;
+        }
+    }
+
     void translate_stream(const uint32_t *code, size_t dwords, bool allow_swappc) {
         size_t pos = 0;
         while (pos < dwords) {
             GcnInstruction ins{};
             if (!gcn_decode_instruction(code + pos, dwords - pos, &ins)) break;
-            out->instruction_count++;
-
-            switch (ins.format) {
-            case GCN_FMT_SOPP:
-                if (ins.is_endpgm) return;
-                /* s_nop (0), s_barrier (0x0A), s_waitcnt (0x0C), etc. are safe no-ops */
-                break;
-
-            case GCN_FMT_SOP1:
-                if (ins.opcode == 0x03u) { /* s_mov_b32 */
-                    write_sdst(ins.dst, read_src_u32(ins.src0, ins.has_literal, ins.literal));
-                    if (ins.dst < 104u) sgpr_origin[ins.dst] = {};
-                } else if (ins.opcode == 0x04u) { /* s_mov_b64 */
-                    write_sdst(ins.dst, read_src_u32(ins.src0, ins.has_literal, ins.literal));
-                    if (ins.dst < 104u) sgpr_origin[ins.dst] = {};
-                    if (ins.dst + 1u < 104u && ins.src0 < 103u) {
-                        sgprs[ins.dst + 1u] = sgprs[ins.src0 + 1u];
-                        sgpr_origin[ins.dst + 1u] = {};
-                    }
-                } else if (ins.opcode == 0x07u) { /* s_not_b32 */
-                    write_sdst(ins.dst, mod.OpNot(t_u32, read_src_u32(ins.src0, ins.has_literal, ins.literal)));
-                    if (ins.dst < 104u) sgpr_origin[ins.dst] = {};
-                } else if (ins.opcode == 0x20u && !allow_swappc) { /* s_setpc_b64 (end of fetch shader) */
-                    return;
-                } else if (ins.opcode == 0x21u && allow_swappc && in->is_mapped_fn) { /* s_swappc_b64 */
-                    if (ins.src0 + 1u < 16u) {
-                        uint64_t faddr = static_cast<uint64_t>(in->user_data[ins.src0]) |
-                                         (static_cast<uint64_t>(in->user_data[ins.src0 + 1u]) << 32);
-                        if (faddr >= 0x10000ULL &&
-                            in->is_mapped_fn(in->is_mapped_ctx, static_cast<uintptr_t>(faddr), 64u)) {
-                            const uint32_t *fcode = reinterpret_cast<const uint32_t *>(static_cast<uintptr_t>(faddr));
-                            in_fetch_shader = true;
-                            translate_stream(fcode, 256u, false);
-                            in_fetch_shader = false;
-                        }
-                    }
-                }
-                /* s_wqm_b64 (0x0A/0x1C), s_and_saveexec_b64 (0x24): safe pass-through in straight-line */
-                break;
-
-            case GCN_FMT_SOPK: {
-                int32_t simm = static_cast<int16_t>(ins.src0 & 0xFFFFu);
-                Sirit::Id c_simm = mod.Constant(t_u32, static_cast<uint32_t>(simm));
-                if (ins.opcode == 0x00u) write_sdst(ins.dst, c_simm); /* s_movk_i32 */
-                else if (ins.opcode == 0x0Fu) write_sdst(ins.dst, mod.OpIAdd(t_u32, read_src_u32(ins.dst, false, 0u), c_simm));
-                else if (ins.opcode == 0x10u) write_sdst(ins.dst, mod.OpIMul(t_u32, read_src_u32(ins.dst, false, 0u), c_simm));
-                break;
-            }
-
-            case GCN_FMT_SOP2: {
-                Sirit::Id a = read_src_u32(ins.src0, ins.has_literal, ins.literal);
-                Sirit::Id b = read_src_u32(ins.src1, ins.has_literal, ins.literal);
-                switch (ins.opcode) {
-                case 0x00u: write_sdst(ins.dst, mod.OpIAdd(t_u32, a, b)); break;
-                case 0x01u: write_sdst(ins.dst, mod.OpISub(t_u32, a, b)); break;
-                case 0x02u: write_sdst(ins.dst, mod.OpIAdd(t_u32, a, b)); break;
-                case 0x03u: write_sdst(ins.dst, mod.OpISub(t_u32, a, b)); break;
-                case 0x0Au: write_sdst(ins.dst, mod.OpSelect(t_u32, scc, a, b)); break;
-                case 0x0Eu: write_sdst(ins.dst, mod.OpBitwiseAnd(t_u32, a, b)); break;
-                case 0x10u: write_sdst(ins.dst, mod.OpBitwiseOr(t_u32, a, b)); break;
-                case 0x12u: write_sdst(ins.dst, mod.OpBitwiseXor(t_u32, a, b)); break;
-                case 0x1Eu: write_sdst(ins.dst, mod.OpShiftLeftLogical(t_u32, a, mod.OpBitwiseAnd(t_u32, b, mod.Constant(t_u32, 31u)))); break;
-                case 0x20u: write_sdst(ins.dst, mod.OpShiftRightLogical(t_u32, a, mod.OpBitwiseAnd(t_u32, b, mod.Constant(t_u32, 31u)))); break;
-                case 0x24u: write_sdst(ins.dst, mod.OpIMul(t_u32, a, b)); break;
-                default: break;
-                }
-                break;
-            }
-
-            case GCN_FMT_SMRD: {
-                uint32_t count = 1u;
-                bool is_buf = false;
-                if (ins.opcode <= 0x04u) { count = 1u << ins.opcode; is_buf = false; }
-                else if (ins.opcode >= 0x08u && ins.opcode <= 0x0Cu) { count = 1u << (ins.opcode - 8u); is_buf = true; }
-                else break;
-                uint32_t src_sbase = ins.smrd_sbase;
-                Sirit::Id ssbo = get_or_add_ssbo(src_sbase, !is_buf);
-                Sirit::Id base_dw = ins.smrd_imm ? mod.Constant(t_u32, ins.smrd_offset)
-                                                 : read_src_u32(ins.smrd_offset, false, 0u);
-                for (uint32_t k = 0; k < count && ins.dst + k < 104u; ++k) {
-                    Sirit::Id idx = (k == 0u) ? base_dw : mod.OpIAdd(t_u32, base_dw, mod.Constant(t_u32, k));
-                    write_sdst(ins.dst + k, load_ssbo_dw(ssbo, idx));
-                    if (!is_buf && ins.smrd_imm && src_sbase < 104u) {
-                        sgpr_origin[ins.dst + k] = { true, src_sbase, ins.smrd_offset + k };
-                    } else {
-                        sgpr_origin[ins.dst + k] = {};
-                    }
-                }
-                break;
-            }
-
-            case GCN_FMT_VOP1:
-                emit_vop1(ins.opcode, ins.dst, ins.src0, ins.has_literal, ins.literal);
-                break;
-
-            case GCN_FMT_VOP2:
-                emit_vop2(ins.opcode, ins.dst, ins.src0, 256u + ins.src1, ins.has_literal, ins.literal);
-                break;
-
-            case GCN_FMT_VOPC:
-                vcc = eval_vopc(ins.opcode, ins.src0, 256u + ins.src1, ins.has_literal, ins.literal);
-                break;
-
-            case GCN_FMT_VOP3: {
-                uint32_t op = ins.opcode;
-                if (op < 0x100u) {
-                    Sirit::Id cmp = eval_vopc(op, ins.src0, ins.src1, false, 0u, ins.vop3_abs, ins.vop3_neg);
-                    if (ins.dst == 106u) vcc = cmp;
-                    else write_sdst(ins.dst, mod.OpSelect(t_u32, cmp, c_u1, c_u0));
-                } else if (op < 0x140u) {
-                    emit_vop2(op - 0x100u, ins.dst, ins.src0, ins.src1, false, 0u,
-                              ins.vop3_abs, ins.vop3_neg, ins.vop3_clamp, ins.vop3_omod);
-                } else if (op >= 0x180u) {
-                    emit_vop1(op - 0x180u, ins.dst, ins.src0, false, 0u,
-                              (ins.vop3_abs & 1u) != 0, (ins.vop3_neg & 1u) != 0,
-                              ins.vop3_clamp, ins.vop3_omod);
-                } else {
-                    auto rf = [&](uint32_t s, uint32_t i) {
-                        return read_src_f32(s, false, 0u, ((ins.vop3_abs >> i) & 1u) != 0,
-                                            ((ins.vop3_neg >> i) & 1u) != 0);
-                    };
-                    auto ru = [&](uint32_t s) { return read_src_u32(s, false, 0u); };
-                    Sirit::Id res = c_u0;
-                    bool is_float = false;
-                    switch (op) {
-                    case 0x140u:
-                    case 0x141u:
-                    case 0x14Bu: res = mod.OpFma(t_f32, rf(ins.src0, 0), rf(ins.src1, 1), rf(ins.src2, 2)); is_float = true; break;
-                    case 0x148u: res = mod.OpBitFieldUExtract(t_u32, ru(ins.src0), ru(ins.src1), ru(ins.src2)); break;
-                    case 0x149u: res = mod.OpBitFieldSExtract(t_u32, ru(ins.src0), ru(ins.src1), ru(ins.src2)); break;
-                    case 0x14Au: {
-                        Sirit::Id a = ru(ins.src0), b = ru(ins.src1), c = ru(ins.src2);
-                        res = mod.OpBitwiseOr(t_u32, mod.OpBitwiseAnd(t_u32, a, b),
-                                              mod.OpBitwiseAnd(t_u32, mod.OpNot(t_u32, a), c));
-                        break;
-                    }
-                    case 0x151u: res = mod.OpFMin(t_f32, mod.OpFMin(t_f32, rf(ins.src0, 0), rf(ins.src1, 1)), rf(ins.src2, 2)); is_float = true; break;
-                    case 0x154u: res = mod.OpFMax(t_f32, mod.OpFMax(t_f32, rf(ins.src0, 0), rf(ins.src1, 1)), rf(ins.src2, 2)); is_float = true; break;
-                    case 0x157u: {
-                        Sirit::Id a = rf(ins.src0, 0), b = rf(ins.src1, 1), c = rf(ins.src2, 2);
-                        res = mod.OpFMax(t_f32, mod.OpFMin(t_f32, mod.OpFMax(t_f32, a, b), c), mod.OpFMin(t_f32, a, b));
-                        is_float = true;
-                        break;
-                    }
-                    case 0x169u:
-                    case 0x16Bu: res = mod.OpIMul(t_u32, ru(ins.src0), ru(ins.src1)); break;
-                    default:
-                        out->unsupported_ops++;
-                        res = ru(ins.src0);
-                        break;
-                    }
-                    if (is_float) res = as_u32(apply_clamp_f32(res, ins.vop3_clamp, ins.vop3_omod));
-                    write_vdst(ins.dst, res);
-                }
-                break;
-            }
-
-            case GCN_FMT_VINTRP:
-                if (in->stage == GCN_STAGE_PS && ins.attr < 16u) {
-                    if (ins.opcode == 0u) { /* v_interp_p1_f32 */
-                        interp_p1_attr[ins.dst] = ins.attr;
-                        interp_p1_chan[ins.dst] = ins.attr_chan;
-                        interp_p1_valid[ins.dst] = true;
-                    } else { /* v_interp_p2_f32 / v_interp_mov_f32 */
-                        ensure_param_in(ins.attr);
-                        Sirit::Id vec = mod.OpLoad(t_v4f, param_in[ins.attr]);
-                        Sirit::Id comp = mod.OpCompositeExtract(t_f32, vec, ins.attr_chan);
-                        write_vdst(ins.dst, as_u32(comp));
-                    }
-                }
-                break;
-
-            case GCN_FMT_MUBUF:
-            case GCN_FMT_MTBUF: {
-                Sirit::Id ssbo = get_or_add_ssbo(ins.srsrc, false);
-                uint32_t vsharp[4]{};
-                bool has_vsharp = read_vsharp_from_input(in, sgpr_origin, ins.srsrc, vsharp);
-                uint32_t stride_bytes = has_vsharp ? ((vsharp[1] >> 16) & 0x3FFFu) : 16u;
-
-                Sirit::Id idx = c_u0;
-                Sirit::Id voff = c_u0;
-                bool uses_idx = false;
-                if (ins.idxen && ins.offen) {
-                    idx = vgprs[ins.vaddr];
-                    voff = vgprs[(ins.vaddr + 1u) & 0xFFu];
-                    uses_idx = true;
-                } else if (ins.idxen) {
-                    idx = vgprs[ins.vaddr];
-                    uses_idx = true;
-                } else if (ins.offen) {
-                    voff = vgprs[ins.vaddr];
-                } else if (in->stage == GCN_STAGE_VS && in_fetch_shader) {
-                    idx = vgprs[0];
-                    uses_idx = true;
-                }
-
-                Sirit::Id byte_off = c_u0;
-                if (uses_idx && stride_bytes > 0u) {
-                    byte_off = mod.OpIMul(t_u32, idx, mod.Constant(t_u32, stride_bytes));
-                }
-                if (ins.offen) {
-                    byte_off = mod.OpIAdd(t_u32, byte_off, voff);
-                }
-                if (ins.mem_offset > 0u) {
-                    byte_off = mod.OpIAdd(t_u32, byte_off, mod.Constant(t_u32, ins.mem_offset));
-                }
-                uint32_t soff = (ins.raw1 >> 24) & 0xFFu;
-                if (soff >= 129u && soff <= 192u) {
-                    byte_off = mod.OpIAdd(t_u32, byte_off, mod.Constant(t_u32, soff - 128u));
-                }
-
-                bool aligned4 = ((stride_bytes & 3u) == 0u) && ((ins.mem_offset & 3u) == 0u) &&
-                                !ins.offen && !(soff >= 129u && soff <= 192u && ((soff - 128u) & 3u) != 0u);
-                auto load_u32_byte = [&](uint32_t extra_bytes) -> Sirit::Id {
-                    Sirit::Id off = (extra_bytes == 0u)
-                                        ? byte_off
-                                        : mod.OpIAdd(t_u32, byte_off, mod.Constant(t_u32, extra_bytes));
-                    Sirit::Id dw = mod.OpShiftRightLogical(t_u32, off, mod.Constant(t_u32, 2u));
-                    Sirit::Id w0 = load_ssbo_dw(ssbo, dw);
-                    if (aligned4 && ((extra_bytes & 3u) == 0u)) return w0;
-                    Sirit::Id rem = mod.OpBitwiseAnd(t_u32, off, mod.Constant(t_u32, 3u));
-                    Sirit::Id is_zero = mod.OpIEqual(t_bool, rem, c_u0);
-                    Sirit::Id sh_lo = mod.OpShiftLeftLogical(t_u32, rem, mod.Constant(t_u32, 3u));
-                    Sirit::Id sh_hi = mod.OpISub(t_u32, mod.Constant(t_u32, 32u), sh_lo);
-                    Sirit::Id w1 = load_ssbo_dw(ssbo, mod.OpIAdd(t_u32, dw, c_u1));
-                    Sirit::Id lo = mod.OpShiftRightLogical(t_u32, w0, sh_lo);
-                    Sirit::Id hi = mod.OpShiftLeftLogical(t_u32, w1, sh_hi);
-                    return mod.OpSelect(t_u32, is_zero, w0, mod.OpBitwiseOr(t_u32, lo, hi));
-                };
-
-                bool is_formatted = (ins.format == GCN_FMT_MTBUF && ins.opcode <= 3u) ||
-                                    (ins.format == GCN_FMT_MUBUF && ins.opcode <= 3u);
-                if (!is_formatted) {
-                    uint32_t ncomp = 1u;
-                    if (ins.opcode == 0x0Cu) ncomp = 1u;      /* SI/CI buffer_load_dword */
-                    else if (ins.opcode == 0x0Du) ncomp = 2u; /* SI/CI buffer_load_dwordx2 */
-                    else if (ins.opcode == 0x0Eu) ncomp = 4u; /* SI/CI buffer_load_dwordx4 */
-                    else if (ins.opcode == 0x0Fu) ncomp = 3u; /* SI/CI buffer_load_dwordx3 */
-                    else if (ins.opcode >= 0x14u && ins.opcode <= 0x17u) ncomp = ins.opcode - 0x13u;
-                    else break;
-                    for (uint32_t k = 0; k < ncomp && ins.vdata + k < 256u; ++k) {
-                        write_vdst(ins.vdata + k, load_u32_byte(k * 4u));
-                    }
-                    break;
-                }
-
-                uint32_t ncomp = (ins.opcode & 3u) + 1u;
-                uint32_t dfmt = 14u;
-                uint32_t nfmt = 7u;
-                if (ins.format == GCN_FMT_MTBUF) {
-                    dfmt = (ins.raw0 >> 19) & 0xFu;
-                    nfmt = (ins.raw0 >> 23) & 0x7u;
-                } else if (has_vsharp) {
-                    dfmt = (vsharp[3] >> 15) & 0xFu;
-                    nfmt = (vsharp[3] >> 12) & 0x7u;
-                }
-                uint32_t dst_sel[4] = { 4u, 5u, 6u, 7u };
-                if (has_vsharp && (vsharp[3] & 0xFFFu) != 0u) {
-                    for (uint32_t c = 0; c < 4u; ++c) {
-                        dst_sel[c] = (vsharp[3] >> (c * 3u)) & 7u;
-                    }
-                }
-
-                bool is_int_fmt = (nfmt == 4u || nfmt == 5u);
-                Sirit::Id zero_val = is_int_fmt ? c_u0 : as_u32(c_f0);
-                Sirit::Id one_val = is_int_fmt ? c_u1 : as_u32(c_f1);
-                Sirit::Id raw[4] = { zero_val, zero_val, zero_val, one_val };
-
-                auto unpack_16 = [&](Sirit::Id w, uint32_t lane) -> Sirit::Id {
-                    uint32_t shift = lane * 16u;
-                    Sirit::Id c_sh = mod.Constant(t_u32, shift);
-                    Sirit::Id c_16 = mod.Constant(t_u32, 16u);
-                    switch (nfmt) {
-                    case 7u: return as_u32(mod.OpCompositeExtract(t_f32, mod.OpUnpackHalf2x16(t_v2f, w), lane));
-                    case 0u: return as_u32(mod.OpCompositeExtract(t_f32, mod.OpUnpackUnorm2x16(t_v2f, w), lane));
-                    case 1u: return as_u32(mod.OpCompositeExtract(t_f32, mod.OpUnpackSnorm2x16(t_v2f, w), lane));
-                    case 2u: return as_u32(mod.OpConvertUToF(t_f32, mod.OpBitFieldUExtract(t_u32, w, c_sh, c_16)));
-                    case 3u: return as_u32(mod.OpConvertSToF(t_f32, mod.OpBitFieldSExtract(t_i32, mod.OpBitcast(t_i32, w), c_sh, c_16)));
-                    case 4u: return mod.OpBitFieldUExtract(t_u32, w, c_sh, c_16);
-                    case 5u: return mod.OpBitcast(t_u32, mod.OpBitFieldSExtract(t_i32, mod.OpBitcast(t_i32, w), c_sh, c_16));
-                    default: return as_u32(mod.OpCompositeExtract(t_f32, mod.OpUnpackHalf2x16(t_v2f, w), lane));
-                    }
-                };
-                auto unpack_8 = [&](Sirit::Id w, uint32_t lane) -> Sirit::Id {
-                    uint32_t shift = lane * 8u;
-                    Sirit::Id c_sh = mod.Constant(t_u32, shift);
-                    Sirit::Id c_8 = mod.Constant(t_u32, 8u);
-                    switch (nfmt) {
-                    case 0u: return as_u32(mod.OpCompositeExtract(t_f32, mod.OpUnpackUnorm4x8(t_v4f, w), lane));
-                    case 1u: return as_u32(mod.OpCompositeExtract(t_f32, mod.OpUnpackSnorm4x8(t_v4f, w), lane));
-                    case 2u: return as_u32(mod.OpConvertUToF(t_f32, mod.OpBitFieldUExtract(t_u32, w, c_sh, c_8)));
-                    case 3u: return as_u32(mod.OpConvertSToF(t_f32, mod.OpBitFieldSExtract(t_i32, mod.OpBitcast(t_i32, w), c_sh, c_8)));
-                    case 4u: return mod.OpBitFieldUExtract(t_u32, w, c_sh, c_8);
-                    case 5u: return mod.OpBitcast(t_u32, mod.OpBitFieldSExtract(t_i32, mod.OpBitcast(t_i32, w), c_sh, c_8));
-                    default: return as_u32(mod.OpCompositeExtract(t_f32, mod.OpUnpackUnorm4x8(t_v4f, w), lane));
-                    }
-                };
-
-                switch (dfmt) {
-                case 1u: { /* 8 */
-                    Sirit::Id w0 = load_u32_byte(0u);
-                    raw[0] = unpack_8(w0, 0u);
-                    break;
-                }
-                case 2u: { /* 16 */
-                    Sirit::Id w0 = load_u32_byte(0u);
-                    raw[0] = unpack_16(w0, 0u);
-                    break;
-                }
-                case 3u: { /* 8_8 */
-                    Sirit::Id w0 = load_u32_byte(0u);
-                    raw[0] = unpack_8(w0, 0u);
-                    raw[1] = unpack_8(w0, 1u);
-                    break;
-                }
-                case 4u: /* 32 */
-                    raw[0] = load_u32_byte(0u);
-                    break;
-                case 5u: { /* 16_16 */
-                    Sirit::Id w0 = load_u32_byte(0u);
-                    raw[0] = unpack_16(w0, 0u);
-                    raw[1] = unpack_16(w0, 1u);
-                    break;
-                }
-                case 10u: { /* 8_8_8_8 */
-                    Sirit::Id w0 = load_u32_byte(0u);
-                    for (uint32_t c = 0; c < 4u; ++c) raw[c] = unpack_8(w0, c);
-                    break;
-                }
-                case 11u: /* 32_32 */
-                    raw[0] = load_u32_byte(0u);
-                    raw[1] = load_u32_byte(4u);
-                    break;
-                case 12u: { /* 16_16_16_16 */
-                    Sirit::Id w0 = load_u32_byte(0u);
-                    Sirit::Id w1 = load_u32_byte(4u);
-                    raw[0] = unpack_16(w0, 0u);
-                    raw[1] = unpack_16(w0, 1u);
-                    raw[2] = unpack_16(w1, 0u);
-                    raw[3] = unpack_16(w1, 1u);
-                    break;
-                }
-                case 13u: /* 32_32_32 */
-                    raw[0] = load_u32_byte(0u);
-                    raw[1] = load_u32_byte(4u);
-                    raw[2] = load_u32_byte(8u);
-                    break;
-                case 14u: /* 32_32_32_32 */
-                default:
-                    for (uint32_t c = 0; c < ncomp && c < 4u; ++c) {
-                        raw[c] = load_u32_byte(c * 4u);
-                    }
-                    break;
-                }
-
-                for (uint32_t k = 0; k < ncomp && ins.vdata + k < 256u; ++k) {
-                    Sirit::Id out_val = zero_val;
-                    switch (dst_sel[k]) {
-                    case 0u: out_val = zero_val; break;
-                    case 1u: out_val = one_val; break;
-                    case 4u: out_val = raw[0]; break;
-                    case 5u: out_val = raw[1]; break;
-                    case 6u: out_val = raw[2]; break;
-                    case 7u: out_val = raw[3]; break;
-                    default: out_val = (k < 4u) ? raw[k] : zero_val; break;
-                    }
-                    write_vdst(ins.vdata + k, out_val);
-                }
-                break;
-            }
-
-            case GCN_FMT_MIMG: {
-                Sirit::Id tex = get_or_add_tex(ins.srsrc, ins.ssamp);
-                Sirit::Id sampled = mod.OpLoad(t_sampled_img2d, tex);
-                Sirit::Id u = as_f32(vgprs[ins.vaddr]);
-                Sirit::Id v = as_f32(vgprs[(ins.vaddr + 1u) & 0xFFu]);
-                Sirit::Id uv = mod.OpCompositeConstruct(t_v2f, u, v);
-                Sirit::Id sample;
-                if (ins.opcode == 0x27u) { /* image_sample_lz */
-                    sample = mod.OpImageSampleExplicitLod(t_v4f, sampled, uv, spv::ImageOperandsMask::Lod, c_f0);
-                } else { /* image_sample (0x20) & variants */
-                    sample = mod.OpImageSampleImplicitLod(t_v4f, sampled, uv);
-                }
-                uint32_t out_reg = ins.vdata;
-                for (uint32_t c = 0; c < 4u; ++c) {
-                    if ((ins.dmask & (1u << c)) != 0u && out_reg < 256u) {
-                        write_vdst(out_reg++, as_u32(mod.OpCompositeExtract(t_f32, sample, c)));
-                    }
-                }
-                break;
-            }
-
-            case GCN_FMT_EXP: {
-                uint32_t s0 = ins.raw1 & 0xFFu;
-                uint32_t s1 = (ins.raw1 >> 8) & 0xFFu;
-                uint32_t s2 = (ins.raw1 >> 16) & 0xFFu;
-                uint32_t s3 = (ins.raw1 >> 24) & 0xFFu;
-                Sirit::Id vec;
-                if (ins.exp_compr) {
-                    Sirit::Id lo = mod.OpUnpackHalf2x16(t_v2f, vgprs[s0]);
-                    Sirit::Id hi = mod.OpUnpackHalf2x16(t_v2f, vgprs[s1]);
-                    vec = mod.OpCompositeConstruct(t_v4f,
-                        mod.OpCompositeExtract(t_f32, lo, 0u),
-                        mod.OpCompositeExtract(t_f32, lo, 1u),
-                        mod.OpCompositeExtract(t_f32, hi, 0u),
-                        mod.OpCompositeExtract(t_f32, hi, 1u));
-                } else {
-                    vec = mod.OpCompositeConstruct(t_v4f,
-                        (ins.exp_en & 1u) ? as_f32(vgprs[s0]) : c_f0,
-                        (ins.exp_en & 2u) ? as_f32(vgprs[s1]) : c_f0,
-                        (ins.exp_en & 4u) ? as_f32(vgprs[s2]) : c_f0,
-                        (ins.exp_en & 8u) ? as_f32(vgprs[s3]) : c_f1);
-                }
-                if (in->stage == GCN_STAGE_VS) {
-                    if (ins.exp_target == 12u) { /* pos0 */
-                        mod.OpStore(v_pos, vec);
-                    } else if (ins.exp_target >= 32u && ins.exp_target < 48u) {
-                        uint32_t loc = ins.exp_target - 32u;
-                        ensure_param_out(loc);
-                        mod.OpStore(param_out[loc], vec);
-                    }
-                } else if (in->stage == GCN_STAGE_PS && ins.exp_target < 8u) {
-                    ensure_mrt_out(ins.exp_target);
-                    mod.OpStore(mrt_out[ins.exp_target], vec);
-                }
-                break;
-            }
-
-            default:
-                out->unsupported_ops++;
-                break;
-            }
-
+            bool stop = false;
+            emit_instruction(ins, pos, allow_swappc, &stop);
+            if (stop) return;
             pos += ins.dword_len;
         }
+    }
+
+    bool has_branches(const uint32_t *code, size_t dwords) const {
+        size_t pos = 0;
+        while (pos < dwords) {
+            GcnInstruction ins{};
+            if (!gcn_decode_instruction(code + pos, dwords - pos, &ins)) break;
+            if (ins.format == GCN_FMT_SOPP && is_sopp_branch(ins.opcode)) return true;
+            pos += ins.dword_len;
+        }
+        return false;
+    }
+
+    void translate_cfg(const uint32_t *code, size_t dwords) {
+        cfg_dwords = static_cast<uint32_t>(dwords);
+        std::vector<uint32_t> block_pcs;
+        block_pcs.push_back(0u);
+        size_t pos = 0;
+        while (pos < dwords) {
+            GcnInstruction ins{};
+            if (!gcn_decode_instruction(code + pos, dwords - pos, &ins)) break;
+            size_t next_pos = pos + ins.dword_len;
+            if (ins.format == GCN_FMT_SOPP && (is_sopp_branch(ins.opcode) || ins.is_endpgm)) {
+                if (is_sopp_branch(ins.opcode)) {
+                    int32_t simm = static_cast<int16_t>(ins.src0 & 0xFFFFu);
+                    int64_t tgt_s = static_cast<int64_t>(next_pos) + simm;
+                    if (tgt_s >= 0 && tgt_s < static_cast<int64_t>(dwords)) {
+                        block_pcs.push_back(static_cast<uint32_t>(tgt_s));
+                    }
+                }
+                if (next_pos < dwords) {
+                    block_pcs.push_back(static_cast<uint32_t>(next_pos));
+                }
+            }
+            pos = next_pos;
+        }
+        std::sort(block_pcs.begin(), block_pcs.end());
+        block_pcs.erase(std::unique(block_pcs.begin(), block_pcs.end()), block_pcs.end());
+
+        std::vector<Sirit::Literal> switch_lits;
+        std::vector<Sirit::Id> switch_lbls;
+        switch_lits.reserve(block_pcs.size());
+        switch_lbls.reserve(block_pcs.size());
+        for (uint32_t bpc : block_pcs) {
+            switch_lits.push_back(bpc);
+            switch_lbls.push_back(mod.OpLabel());
+        }
+
+        Sirit::Id loop_header = mod.OpLabel();
+        Sirit::Id loop_cond = mod.OpLabel();
+        Sirit::Id loop_body = mod.OpLabel();
+        Sirit::Id sw_default = mod.OpLabel();
+        Sirit::Id sw_merge = mod.OpLabel();
+        Sirit::Id loop_cont = mod.OpLabel();
+        Sirit::Id loop_merge = mod.OpLabel();
+
+        mod.OpBranch(loop_header);
+
+        mod.AddLabel(loop_header);
+        mod.OpLoopMerge(loop_merge, loop_cont, spv::LoopControlMask::MaskNone);
+        mod.OpBranch(loop_cond);
+
+        mod.AddLabel(loop_cond);
+        Sirit::Id cur_pc = mod.OpLoad(t_u32, pc_var);
+        Sirit::Id cur_it = mod.OpLoad(t_u32, iter_var);
+        Sirit::Id pc_ok = mod.OpINotEqual(t_bool, cur_pc, mod.Constant(t_u32, 0xFFFFFFFFu));
+        Sirit::Id it_ok = mod.OpULessThan(t_bool, cur_it, mod.Constant(t_u32, 256u));
+        mod.OpBranchConditional(mod.OpLogicalAnd(t_bool, pc_ok, it_ok), loop_body, loop_merge);
+
+        mod.AddLabel(loop_body);
+        mod.OpStore(iter_var, mod.OpIAdd(t_u32, cur_it, c_u1));
+        mod.OpSelectionMerge(sw_merge, spv::SelectionControlMask::MaskNone);
+        mod.OpSwitch(cur_pc, sw_default, switch_lits, switch_lbls);
+
+        for (size_t bi = 0; bi < block_pcs.size(); ++bi) {
+            uint32_t bstart = block_pcs[bi];
+            uint32_t bend = (bi + 1u < block_pcs.size()) ? block_pcs[bi + 1u] : static_cast<uint32_t>(dwords);
+            cfg_fallthrough_pc = (bi + 1u < block_pcs.size()) ? bend : 0xFFFFFFFFu;
+            cfg_block_terminated = false;
+
+            mod.AddLabel(switch_lbls[bi]);
+            size_t p = bstart;
+            while (p < bend) {
+                GcnInstruction ins{};
+                if (!gcn_decode_instruction(code + p, dwords - p, &ins)) break;
+                bool stop = false;
+                emit_instruction(ins, p, true, &stop);
+                if (stop) break;
+                p += ins.dword_len;
+            }
+            if (!cfg_block_terminated) {
+                mod.OpStore(pc_var, mod.Constant(t_u32, cfg_fallthrough_pc));
+            }
+            mod.OpBranch(sw_merge);
+        }
+
+        mod.AddLabel(sw_default);
+        mod.OpStore(pc_var, mod.Constant(t_u32, 0xFFFFFFFFu));
+        mod.OpBranch(sw_merge);
+
+        mod.AddLabel(sw_merge);
+        mod.OpBranch(loop_cont);
+
+        mod.AddLabel(loop_cont);
+        mod.OpBranch(loop_header);
+
+        mod.AddLabel(loop_merge);
     }
 };
 
@@ -1508,30 +1848,72 @@ bool gcn_recompile_graphics_sirit(const GcnGraphicsRecompileInput *input,
 
     ctx.predeclare_used_io(input->code, input->dword_count, true);
     ctx.ensure_push_constants();
+    ctx.cfg_mode = ctx.has_branches(input->code, input->dword_count);
+    if (ctx.cfg_mode) {
+        ctx.used_sgpr.fill(false);
+        ctx.used_vgpr.fill(false);
+        for (uint32_t i = 0; i < 16u; ++i) ctx.used_sgpr[i] = true;
+        for (uint32_t i = 0; i < 4u; ++i) ctx.used_vgpr[i] = true;
+        ctx.mark_used_regs(input->code, input->dword_count, true);
+    }
 
     const Sirit::Id t_fn = ctx.mod.TypeFunction(ctx.t_void);
     const Sirit::Id fn_main = ctx.mod.OpFunction(ctx.t_void, spv::FunctionControlMask::MaskNone, t_fn);
     ctx.mod.AddLabel();
+
+    if (ctx.cfg_mode) {
+        /* All Function-storage OpVariable instructions MUST precede non-variable instructions. */
+        ctx.pc_var = ctx.mod.AddLocalVariable(ctx.t_ptr_fn_u32, spv::StorageClass::Function);
+        ctx.iter_var = ctx.mod.AddLocalVariable(ctx.t_ptr_fn_u32, spv::StorageClass::Function);
+        ctx.vcc_var = ctx.mod.AddLocalVariable(ctx.t_ptr_fn_bool, spv::StorageClass::Function);
+        ctx.scc_var = ctx.mod.AddLocalVariable(ctx.t_ptr_fn_bool, spv::StorageClass::Function);
+        ctx.exec_var = ctx.mod.AddLocalVariable(ctx.t_ptr_fn_bool, spv::StorageClass::Function);
+        for (uint32_t r = 0; r < 104u; ++r) {
+            if (ctx.used_sgpr[r]) {
+                ctx.sgpr_vars[r] = ctx.mod.AddLocalVariable(ctx.t_ptr_fn_u32, spv::StorageClass::Function);
+            }
+        }
+        for (uint32_t r = 0; r < 256u; ++r) {
+            if (ctx.used_vgpr[r]) {
+                ctx.vgpr_vars[r] = ctx.mod.AddLocalVariable(ctx.t_ptr_fn_u32, spv::StorageClass::Function);
+            }
+        }
+        ctx.mod.OpStore(ctx.pc_var, ctx.c_u0);
+        ctx.mod.OpStore(ctx.iter_var, ctx.c_u0);
+        ctx.mod.OpStore(ctx.vcc_var, ctx.c_false);
+        ctx.mod.OpStore(ctx.scc_var, ctx.c_false);
+        ctx.mod.OpStore(ctx.exec_var, ctx.c_true);
+        for (uint32_t r = 16u; r < 104u; ++r) {
+            if (ctx.used_sgpr[r]) ctx.mod.OpStore(ctx.sgpr_vars[r], ctx.c_u0);
+        }
+        for (uint32_t r = 0; r < 256u; ++r) {
+            if (ctx.used_vgpr[r]) ctx.mod.OpStore(ctx.vgpr_vars[r], ctx.c_u0);
+        }
+    }
 
     /* Load SGPRs s0..s15 dynamically from push constants (ud[0..15] for VS, ud[16..31] for PS). */
     const uint32_t pc_base = (input->stage == GCN_STAGE_PS) ? 16u : 0u;
     for (uint32_t i = 0; i < 16u; ++i) {
         Sirit::Id pc_ptr = ctx.mod.OpAccessChain(ctx.t_ptr_pc_u32, ctx.v_pc, ctx.c_u0,
                                                  ctx.mod.Constant(ctx.t_u32, pc_base + i));
-        ctx.sgprs[i] = ctx.mod.OpLoad(ctx.t_u32, pc_ptr);
+        ctx.set_sgpr(i, ctx.mod.OpLoad(ctx.t_u32, pc_ptr));
     }
 
     /* Initialize stage input VGPRs */
     if (input->stage == GCN_STAGE_VS) {
-        ctx.vgprs[0] = ctx.mod.OpLoad(ctx.t_u32, ctx.v_vid);
-        ctx.vgprs[3] = ctx.mod.OpLoad(ctx.t_u32, ctx.v_iid);
+        ctx.set_vgpr(0, ctx.mod.OpLoad(ctx.t_u32, ctx.v_vid));
+        ctx.set_vgpr(3, ctx.mod.OpLoad(ctx.t_u32, ctx.v_iid));
     } else {
         Sirit::Id fc = ctx.mod.OpLoad(ctx.t_v4f, ctx.v_fragpos);
-        ctx.vgprs[2] = ctx.as_u32(ctx.mod.OpCompositeExtract(ctx.t_f32, fc, 0u));
-        ctx.vgprs[3] = ctx.as_u32(ctx.mod.OpCompositeExtract(ctx.t_f32, fc, 1u));
+        ctx.set_vgpr(2, ctx.as_u32(ctx.mod.OpCompositeExtract(ctx.t_f32, fc, 0u)));
+        ctx.set_vgpr(3, ctx.as_u32(ctx.mod.OpCompositeExtract(ctx.t_f32, fc, 1u)));
     }
 
-    ctx.translate_stream(input->code, input->dword_count, true);
+    if (ctx.cfg_mode) {
+        ctx.translate_cfg(input->code, input->dword_count);
+    } else {
+        ctx.translate_stream(input->code, input->dword_count, true);
+    }
 
     ctx.mod.OpReturn();
     ctx.mod.OpFunctionEnd();

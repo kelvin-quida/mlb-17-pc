@@ -1053,11 +1053,33 @@ int runtime_execute_stages(RuntimeContext *ctx, RuntimeBootStage max_stage) {
 bool runtime_is_guest_mapped(void *ctx, uintptr_t guest_addr, uint64_t size) {
     RuntimeContext *rt = (RuntimeContext *)ctx;
     if (!rt || guest_addr < 0x10000ULL || size == 0ULL) return false;
+    uintptr_t end = guest_addr + (uintptr_t)size;
+    if (end < guest_addr) return false;
+
+    /* Fast path 1: contiguous readable range inside VMem mappings (zero syscalls;
+     * reserved pages within a valid VmemMapping are demand-committed by VEH on read). */
+    if (hle_vmem_is_mapped(&rt->vmem, guest_addr, size)) return true;
+
+    /* Fast path 2: unmapped or PROT_NONE range inside the VMem arena. */
+    if (rt->vmem.initialized && rt->vmem.arena_base != NULL) {
+        uintptr_t abase = (uintptr_t)rt->vmem.arena_base;
+        if (guest_addr >= abase && guest_addr < abase + rt->vmem.arena_size) {
+            return false;
+        }
+    }
+
+    /* Fast path 3: loaded guest module segments. */
+    for (size_t i = 0; i < rt->modmgr.module_count; ++i) {
+        const LoadedModule *m = &rt->modmgr.modules[i];
+        if (m->active && m->base_addr != 0 &&
+            guest_addr >= m->base_addr && end <= m->base_addr + m->mapped_size) {
+            return true;
+        }
+    }
+
 #ifdef _WIN32
     MEMORY_BASIC_INFORMATION mbi;
     uintptr_t cur = guest_addr;
-    uintptr_t end = guest_addr + (uintptr_t)size;
-    if (end < cur) return false;
     while (cur < end) {
         if (VirtualQuery((LPCVOID)cur, &mbi, sizeof(mbi)) == 0) return false;
         if (mbi.State != MEM_COMMIT) return false;
@@ -1069,7 +1091,6 @@ bool runtime_is_guest_mapped(void *ctx, uintptr_t guest_addr, uint64_t size) {
     }
     return true;
 #else
-    (void)rt;
     return true;
 #endif
 }
