@@ -115,33 +115,57 @@ int main(void) {
     TEST_CHECK(vo_resst(handle, &rs) == ORBIS_OK);
     TEST_CHECK(rs.full_width == 1920 && rs.full_height == 1080);
 
-    /* GnmDriver SDK 3.50/4.00 PM4 emission -> SubmitAndFlip -> Pm4Processor + VideoOut */
+    /* GnmDriver SDK 3.50/4.00 PM4 emission -> SubmitAndFlip -> Pm4Processor + VideoOut
+     * Note: Init funcs return dword count; Set/Draw/Dispatch/Marker funcs return ORBIS_OK (0). */
     typedef uint32_t (PS4_ABI *Init400Fn)(uint32_t *, uint32_t);
-    typedef uint32_t (PS4_ABI *DrawAutoFn)(uint32_t *, uint32_t, uint32_t, uint32_t);
-    typedef uint32_t (PS4_ABI *DispDirectFn)(uint32_t *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
+    typedef int32_t (PS4_ABI *SetVsFn)(uint32_t *, uint32_t, const void *, uint32_t);
+    typedef int32_t (PS4_ABI *SetPsFn)(uint32_t *, uint32_t, const void *);
+    typedef int32_t (PS4_ABI *DrawAutoFn)(uint32_t *, uint32_t, uint32_t, uint32_t);
+    typedef int32_t (PS4_ABI *DispDirectFn)(uint32_t *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
     typedef int32_t (PS4_ABI *MipStatsFn)(uint32_t *, uint32_t, void *, uint32_t);
     typedef int32_t (PS4_ABI *SubmitFlipFn)(uint32_t, const void *const *, const uint32_t *,
                                             const void *const *, const uint32_t *,
                                             int32_t, int32_t, int32_t, int64_t);
 
     Init400Fn init400 = (Init400Fn)must_resolve(&reg, "libSceGnmDriver", "im2ZuItabu4");
+    SetVsFn set_vs = (SetVsFn)must_resolve(&reg, "libSceGnmDriver", "gAhCn6UiU4Y");
+    SetPsFn set_ps = (SetPsFn)must_resolve(&reg, "libSceGnmDriver", "5uFKckiJYRM");
     DrawAutoFn draw_auto = (DrawAutoFn)must_resolve(&reg, "libSceGnmDriver", "GGsn7jMTxw4");
     DispDirectFn disp_dir = (DispDirectFn)must_resolve(&reg, "libSceGnmDriver", "0BzLGljcwBo");
     MipStatsFn mip_req = (MipStatsFn)must_resolve(&reg, "libSceGnmDriver", "f85orjx7qts");
     SubmitFlipFn sub_flip = (SubmitFlipFn)must_resolve(&reg, "libSceGnmDriver", "xbxNatawohc");
 
-    uint32_t dcb[64];
+    uint32_t vs_regs[7] = { 0x00123400u, 0x11u, 0x00001111u, 0x00002222u, 0x01u, 0x04u, 0x00u };
+    uint32_t ps_regs[12] = { 0x00567800u, 0x11u, 0x00003333u, 0x00004444u,
+                             0x00u, 0x04u, 0x02u, 0x02u, 0x01u, 0x00u, 0x00u, 0x0Fu };
+
+    uint32_t dcb[128];
+    memset(dcb, 0xCC, sizeof(dcb));
     uint32_t off = 0;
-    off += init400(dcb + off, 64 - off);
-    off += draw_auto(dcb + off, 64 - off, 36, 1);
-    off += disp_dir(dcb + off, 64 - off, 8, 4, 1, 0);
-    off += (uint32_t)mip_req(dcb + off, 64 - off, (void *)0x8000, 0);
+    uint32_t init_dw = init400(dcb + off, 128 - off);
+    TEST_CHECK(init_dw == 3u);
+    off += init_dw;
+    TEST_CHECK(set_vs(dcb + off, 29u, vs_regs, 0x10u) == ORBIS_OK);
+    off += 29u;
+    TEST_CHECK(set_ps(dcb + off, 40u, ps_regs) == ORBIS_OK);
+    off += 40u;
+    TEST_CHECK(draw_auto(dcb + off, 7u, 36, 0) == ORBIS_OK);
+    off += 7u;
+    TEST_CHECK(disp_dir(dcb + off, 9u, 8, 4, 1, 0) == ORBIS_OK);
+    off += 9u;
+    TEST_CHECK(mip_req(dcb + off, 4u, (void *)0x8000, 0) == ORBIS_OK);
+    off += 4u;
 
     const void *dcbs[1] = { dcb };
     uint32_t sizes[1] = { off * 4u };
     TEST_CHECK(sub_flip(1, dcbs, sizes, NULL, NULL, handle, 0, 0, 0x1717) == ORBIS_OK);
 
-    TEST_CHECK(pm4.stats.reg_writes >= 1);
+    TEST_CHECK(pm4.stats.reg_writes >= 16);
+    TEST_CHECK(pm4.sh_regs[0x0048u] == 0x00123400u && pm4.sh_regs[0x0049u] == 0x11u);
+    TEST_CHECK(pm4.sh_regs[0x004Au] == (0x00001111u | 0x10u) && pm4.sh_regs[0x004Bu] == 0x00002222u);
+    TEST_CHECK(pm4.context_regs[0x01B1u] == 0x01u && pm4.context_regs[0x01C3u] == 0x04u);
+    TEST_CHECK(pm4.sh_regs[0x0008u] == 0x00567800u && pm4.sh_regs[0x0009u] == 0x11u);
+    TEST_CHECK(pm4.context_regs[0x01C5u] == 0x04u && pm4.context_regs[0x008Fu] == 0x0Fu);
     TEST_CHECK(pm4.stats.draw_calls == 1 && pm4.last_draw_verts == 36);
     TEST_CHECK(pm4.stats.compute_dispatches == 1 && pm4.last_dispatch_x == 8);
     TEST_CHECK(pm4.stats.lod_stats_queries == 1);
@@ -185,14 +209,14 @@ int main(void) {
     TEST_CHECK(enwl(wl_id) == ORBIS_OK);
     TEST_CHECK(dswl(stream) == ORBIS_OK);
 
-    /* Regression test: tail dwords unused by sceGnm* emitters must be padded with
-     * PM4_TYPE_2 NOPs so advancing DCB pointer by num_dw never exposes stale garbage. */
-    typedef uint32_t (PS4_ABI *PopMarkerFn)(uint32_t *, uint32_t);
+    /* Regression test: fixed-size emitters return ORBIS_OK (0) and pad unused tail dwords
+     * with PM4_TYPE_2 NOPs so advancing DCB pointer by num_dw never exposes stale garbage. */
+    typedef int32_t (PS4_ABI *PopMarkerFn)(uint32_t *, uint32_t);
     PopMarkerFn pop_marker = (PopMarkerFn)must_resolve(&reg, "libSceGnmDriver", "7qZVNgEu+SY");
     uint32_t pad_dcb[28];
     for (size_t i = 0; i < 28u; ++i) pad_dcb[i] = 0xDEADBEEFu;
-    TEST_CHECK(pop_marker(pad_dcb, 18u) == 2u);
-    TEST_CHECK(draw_auto(pad_dcb + 18u, 10u, 3u, 1u) == 3u);
+    TEST_CHECK(pop_marker(pad_dcb, 18u) == ORBIS_OK);
+    TEST_CHECK(draw_auto(pad_dcb + 18u, 10u, 3u, 0u) == ORBIS_OK);
     for (size_t i = 0; i < 28u; ++i) {
         TEST_CHECK(pad_dcb[i] != 0xDEADBEEFu);
     }

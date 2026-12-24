@@ -20,180 +20,351 @@ void hle_gnm_attach(GnmDriverState *state) {
     g_gnm = state;
 }
 
-static uint32_t emit_type3(uint32_t *cmdbuf, uint32_t num_dw, uint32_t opcode,
-                           const uint32_t *body, uint32_t body_dw) {
+static uint32_t emit_type3_nopad(uint32_t *cmdbuf, uint32_t cap_dw, uint32_t opcode,
+                                 const uint32_t *body, uint32_t body_dw) {
     uint32_t total = 1u + body_dw;
-    if (!cmdbuf || num_dw < total) return 0;
+    if (!cmdbuf || cap_dw < total) return 0u;
     cmdbuf[0] = pm4_make_type3_header(opcode, body_dw);
     for (uint32_t i = 0; i < body_dw; ++i) {
         cmdbuf[1u + i] = body ? body[i] : 0u;
     }
-    if (num_dw <= 4096u) {
-        for (uint32_t i = total; i < num_dw; ++i) {
-            cmdbuf[i] = pm4_make_type2_nop();
-        }
-    }
     return total;
 }
 
-static uint32_t emit_set_sh_reg(uint32_t *cmdbuf, uint32_t num_dw, uint32_t reg, uint32_t val) {
-    uint32_t body[2] = { reg & 0xFFFFu, val };
-    return emit_type3(cmdbuf, num_dw, PM4_IT_SET_SH_REG, body, 2);
+static void pad_type2_nops(uint32_t *cmdbuf, uint32_t written, uint32_t num_dw) {
+    if (!cmdbuf || num_dw > 4096u) return;
+    for (uint32_t i = written; i < num_dw; ++i) {
+        cmdbuf[i] = pm4_make_type2_nop();
+    }
 }
 
-static uint32_t emit_set_ctx_reg(uint32_t *cmdbuf, uint32_t num_dw, uint32_t reg, uint32_t val) {
-    uint32_t body[2] = { reg & 0xFFFFu, val };
-    return emit_type3(cmdbuf, num_dw, PM4_IT_SET_CONTEXT_REG, body, 2);
+static int32_t emit_type3_status(uint32_t *cmdbuf, uint32_t num_dw, uint32_t opcode,
+                                 const uint32_t *body, uint32_t body_dw) {
+    uint32_t written = emit_type3_nopad(cmdbuf, num_dw, opcode, body, body_dw);
+    if (written == 0u) return ORBIS_KERNEL_ERROR_EINVAL;
+    pad_type2_nops(cmdbuf, written, num_dw);
+    return ORBIS_OK;
 }
 
-/* ---- SDK 3.50 / 4.00 Initialization & State Emitters ---- */
+static uint32_t emit_set_sh_reg_nopad(uint32_t *cmdbuf, uint32_t cap_dw, uint32_t reg, uint32_t val) {
+    uint32_t body[2] = { reg & 0xFFFFu, val };
+    return emit_type3_nopad(cmdbuf, cap_dw, PM4_IT_SET_SH_REG, body, 2);
+}
+
+static uint32_t emit_set_sh_reg_n_nopad(uint32_t *cmdbuf, uint32_t cap_dw, uint32_t reg,
+                                        const uint32_t *vals, uint32_t count) {
+    if (count == 0u || count > 16u) return 0u;
+    uint32_t body[17];
+    body[0] = reg & 0xFFFFu;
+    for (uint32_t i = 0; i < count; ++i) body[1u + i] = vals[i];
+    return emit_type3_nopad(cmdbuf, cap_dw, PM4_IT_SET_SH_REG, body, 1u + count);
+}
+
+static uint32_t emit_set_ctx_reg_nopad(uint32_t *cmdbuf, uint32_t cap_dw, uint32_t reg, uint32_t val) {
+    uint32_t body[2] = { reg & 0xFFFFu, val };
+    return emit_type3_nopad(cmdbuf, cap_dw, PM4_IT_SET_CONTEXT_REG, body, 2);
+}
+
+static uint32_t emit_set_ctx_reg_n_nopad(uint32_t *cmdbuf, uint32_t cap_dw, uint32_t reg,
+                                         const uint32_t *vals, uint32_t count) {
+    if (count == 0u || count > 16u) return 0u;
+    uint32_t body[17];
+    body[0] = reg & 0xFFFFu;
+    for (uint32_t i = 0; i < count; ++i) body[1u + i] = vals[i];
+    return emit_type3_nopad(cmdbuf, cap_dw, PM4_IT_SET_CONTEXT_REG, body, 1u + count);
+}
+
+/* ---- SDK 3.50 / 4.00 Initialization & State Emitters ----
+ * These three return the number of dwords written (NOT ORBIS_OK). */
 static PS4_ABI uint32_t gnm_draw_init_ctx_400(uint32_t *cmd, uint32_t num_dw) {
-    return emit_set_ctx_reg(cmd, num_dw, 0x0000u, 0u);
+    return emit_set_ctx_reg_nopad(cmd, num_dw, 0x0000u, 0u);
 }
 static PS4_ABI uint32_t gnm_draw_init_hw_350(uint32_t *cmd, uint32_t num_dw) {
-    return emit_set_ctx_reg(cmd, num_dw, 0x0001u, 0u);
+    return emit_set_ctx_reg_nopad(cmd, num_dw, 0x0001u, 0u);
 }
 static PS4_ABI uint32_t gnm_dispatch_init_hw(uint32_t *cmd, uint32_t num_dw) {
-    return emit_set_sh_reg(cmd, num_dw, 0x0200u, 0u);
+    return emit_set_sh_reg_nopad(cmd, num_dw, 0x0200u, 0u);
 }
-static PS4_ABI uint32_t gnm_set_vgt_control(uint32_t *cmd, uint32_t num_dw,
-                                            uint32_t prim_group_sz, uint32_t partial_vs, uint32_t switch_w) {
+
+/* ---- Fixed-size state emitters (return ORBIS_OK=0 on success) ---- */
+static PS4_ABI int32_t gnm_set_vgt_control(uint32_t *cmd, uint32_t num_dw,
+                                           uint32_t prim_group_sz, uint32_t partial_vs, uint32_t switch_w) {
     (void)partial_vs; (void)switch_w;
-    return emit_set_ctx_reg(cmd, num_dw, 0x02AAu, prim_group_sz);
+    uint32_t body[2] = { 0x02AAu, prim_group_sz };
+    return emit_type3_status(cmd, num_dw, PM4_IT_SET_CONTEXT_REG, body, 2);
 }
-static PS4_ABI uint32_t gnm_reset_vgt_control(uint32_t *cmd, uint32_t num_dw) {
-    return emit_set_ctx_reg(cmd, num_dw, 0x02AAu, 128u);
+static PS4_ABI int32_t gnm_reset_vgt_control(uint32_t *cmd, uint32_t num_dw) {
+    uint32_t body[2] = { 0x02AAu, 128u };
+    return emit_type3_status(cmd, num_dw, PM4_IT_SET_CONTEXT_REG, body, 2);
 }
-static PS4_ABI uint32_t gnm_set_gs_ring_sizes(uint32_t *cmd, uint32_t num_dw, uint32_t esgs, uint32_t gsvs) {
+static PS4_ABI int32_t gnm_set_gs_ring_sizes(uint32_t *cmd, uint32_t num_dw, uint32_t esgs, uint32_t gsvs) {
     uint32_t body[3] = { 0x02A0u, esgs, gsvs };
-    return emit_type3(cmd, num_dw, PM4_IT_SET_CONTEXT_REG, body, 3);
+    return emit_type3_status(cmd, num_dw, PM4_IT_SET_CONTEXT_REG, body, 3);
 }
-static PS4_ABI uint32_t gnm_set_wave_limits(uint32_t *cmd, uint32_t num_dw,
-                                            uint32_t g, uint32_t c, uint32_t v, uint32_t p) {
-    (void)c; (void)v; (void)p;
-    return emit_set_sh_reg(cmd, num_dw, 0x0210u, g);
-}
-
-/* ---- Shader Binding Emitters ---- */
-static uint32_t emit_shader_ptr(uint32_t *cmd, uint32_t num_dw, uint32_t reg_base, const void *shader) {
-    uint64_t addr = (uint64_t)(uintptr_t)shader;
-    uint32_t body[3] = { reg_base, (uint32_t)(addr >> 8), (uint32_t)(addr >> 40) };
-    return emit_type3(cmd, num_dw, PM4_IT_SET_SH_REG, body, 3);
+static PS4_ABI int32_t gnm_set_wave_limits(uint32_t pipe_id, const void *multipliers) {
+    /* eboot.bin passes (pipe_id, &multipliers), NOT a command buffer pointer. */
+    (void)pipe_id; (void)multipliers;
+    return ORBIS_OK;
 }
 
-static PS4_ABI uint32_t gnm_set_vs(uint32_t *c, uint32_t n, const void *sh, uint32_t mod) { (void)mod; return emit_shader_ptr(c, n, 0x0048u, sh); }
-static PS4_ABI uint32_t gnm_update_vs(uint32_t *c, uint32_t n, const void *sh, uint32_t mod) { (void)mod; return emit_shader_ptr(c, n, 0x0048u, sh); }
-static PS4_ABI uint32_t gnm_set_ps_350(uint32_t *c, uint32_t n, const void *sh) { return emit_shader_ptr(c, n, 0x0008u, sh); }
-static PS4_ABI uint32_t gnm_update_ps_350(uint32_t *c, uint32_t n, const void *sh) { return emit_shader_ptr(c, n, 0x0008u, sh); }
-static PS4_ABI uint32_t gnm_set_cs_mod(uint32_t *c, uint32_t n, const void *sh, uint32_t mod) { (void)mod; return emit_shader_ptr(c, n, 0x020Cu, sh); }
-static PS4_ABI uint32_t gnm_set_es(uint32_t *c, uint32_t n, const void *sh, uint32_t mod) { (void)mod; return emit_shader_ptr(c, n, 0x00C8u, sh); }
-static PS4_ABI uint32_t gnm_set_gs(uint32_t *c, uint32_t n, const void *sh) { return emit_shader_ptr(c, n, 0x0088u, sh); }
-static PS4_ABI uint32_t gnm_update_gs(uint32_t *c, uint32_t n, const void *sh) { return emit_shader_ptr(c, n, 0x0088u, sh); }
-static PS4_ABI uint32_t gnm_set_hs(uint32_t *c, uint32_t n, const void *sh, const void *t) { (void)t; return emit_shader_ptr(c, n, 0x0108u, sh); }
-static PS4_ABI uint32_t gnm_update_hs(uint32_t *c, uint32_t n, const void *sh, const void *t) { (void)t; return emit_shader_ptr(c, n, 0x0108u, sh); }
-static PS4_ABI uint32_t gnm_set_ls(uint32_t *c, uint32_t n, const void *sh, uint32_t mod) { (void)mod; return emit_shader_ptr(c, n, 0x0148u, sh); }
-static PS4_ABI uint32_t gnm_set_emb_vs(uint32_t *c, uint32_t n, uint32_t id, uint32_t mod) { (void)mod; return emit_set_sh_reg(c, n, 0x0048u, id); }
-static PS4_ABI uint32_t gnm_set_emb_ps(uint32_t *c, uint32_t n, uint32_t id) { return emit_set_sh_reg(c, n, 0x0008u, id); }
+/* ---- Shader Binding Emitters (PS4 StageRegisters ABI, return ORBIS_OK=0) ---- */
+static int32_t emit_stage_ptr_2(uint32_t *cmd, uint32_t num_dw, uint32_t reg_base, const void *sh_regs) {
+    if (!cmd || num_dw < 4u) return ORBIS_KERNEL_ERROR_EINVAL;
+    uint32_t vals[2] = { 0u, 0u };
+    if (sh_regs) {
+        const uint32_t *r = (const uint32_t *)sh_regs;
+        vals[0] = r[0];
+        vals[1] = r[1];
+    }
+    uint32_t w = emit_set_sh_reg_n_nopad(cmd, num_dw, reg_base, vals, 2u);
+    if (w == 0u) return ORBIS_KERNEL_ERROR_EINVAL;
+    pad_type2_nops(cmd, w, num_dw);
+    return ORBIS_OK;
+}
 
-/* ---- Draw & Dispatch Emitters ---- */
-static PS4_ABI uint32_t gnm_draw_index(uint32_t *c, uint32_t n, uint32_t count, const void *idx_addr,
-                                       uint32_t flags, uint32_t type) {
-    (void)flags; (void)type;
+static PS4_ABI int32_t gnm_set_vs(uint32_t *c, uint32_t n, const void *sh, uint32_t mod) {
+    if (!c) return ORBIS_KERNEL_ERROR_EINVAL;
+    if (!sh) {
+        uint32_t vals[2] = { 0u, 0u };
+        uint32_t w = emit_set_sh_reg_n_nopad(c, n, 0x0048u, vals, 2u);
+        if (w == 0u) return ORBIS_KERNEL_ERROR_EINVAL;
+        pad_type2_nops(c, w, n);
+        return ORBIS_OK;
+    }
+    if (n < 15u) return ORBIS_KERNEL_ERROR_EINVAL;
+    const uint32_t *r = (const uint32_t *)sh;
+    uint32_t pos = 0u;
+    uint32_t sh_vals[4] = { r[0], r[1], r[2] | mod, r[3] };
+    uint32_t w;
+    w = emit_set_sh_reg_n_nopad(c + pos, n - pos, 0x0048u, sh_vals, 4u);
+    if (w == 0u) return ORBIS_KERNEL_ERROR_EINVAL;
+    pos += w;
+    w = emit_set_ctx_reg_nopad(c + pos, n - pos, 0x01B1u, r[4]); /* SPI_VS_OUT_CONFIG */
+    if (w == 0u) return ORBIS_KERNEL_ERROR_EINVAL;
+    pos += w;
+    w = emit_set_ctx_reg_nopad(c + pos, n - pos, 0x01C3u, r[5]); /* SPI_SHADER_POS_FORMAT */
+    if (w == 0u) return ORBIS_KERNEL_ERROR_EINVAL;
+    pos += w;
+    w = emit_set_ctx_reg_nopad(c + pos, n - pos, 0x0207u, r[6]); /* PA_CL_VS_OUT_CNTL */
+    if (w == 0u) return ORBIS_KERNEL_ERROR_EINVAL;
+    pos += w;
+    pad_type2_nops(c, pos, n);
+    return ORBIS_OK;
+}
+static PS4_ABI int32_t gnm_update_vs(uint32_t *c, uint32_t n, const void *sh, uint32_t mod) {
+    return gnm_set_vs(c, n, sh, mod);
+}
+
+static PS4_ABI int32_t gnm_set_ps_350(uint32_t *c, uint32_t n, const void *sh) {
+    if (!c) return ORBIS_KERNEL_ERROR_EINVAL;
+    if (!sh) {
+        if (n < 7u) return ORBIS_KERNEL_ERROR_EINVAL;
+        uint32_t pos = 0u;
+        uint32_t vals[2] = { 0u, 0u };
+        uint32_t w = emit_set_sh_reg_n_nopad(c + pos, n - pos, 0x0008u, vals, 2u);
+        if (w == 0u) return ORBIS_KERNEL_ERROR_EINVAL;
+        pos += w;
+        w = emit_set_ctx_reg_nopad(c + pos, n - pos, 0x01C5u, 0u);
+        if (w == 0u) return ORBIS_KERNEL_ERROR_EINVAL;
+        pos += w;
+        pad_type2_nops(c, pos, n);
+        return ORBIS_OK;
+    }
+    if (n < 26u) return ORBIS_KERNEL_ERROR_EINVAL;
+    const uint32_t *r = (const uint32_t *)sh;
+    uint32_t pos = 0u;
+    uint32_t w;
+    w = emit_set_sh_reg_n_nopad(c + pos, n - pos, 0x0008u, &r[0], 4u); /* PGM_LO/HI/RSRC1/RSRC2_PS */
+    if (w == 0u) return ORBIS_KERNEL_ERROR_EINVAL;
+    pos += w;
+    w = emit_set_ctx_reg_n_nopad(c + pos, n - pos, 0x01C4u, &r[4], 2u); /* Z_FORMAT, COL_FORMAT */
+    if (w == 0u) return ORBIS_KERNEL_ERROR_EINVAL;
+    pos += w;
+    w = emit_set_ctx_reg_n_nopad(c + pos, n - pos, 0x01B3u, &r[6], 2u); /* PS_INPUT_ENA, PS_INPUT_ADDR */
+    if (w == 0u) return ORBIS_KERNEL_ERROR_EINVAL;
+    pos += w;
+    w = emit_set_ctx_reg_nopad(c + pos, n - pos, 0x01B6u, r[8]);        /* SPI_PS_IN_CONTROL */
+    if (w == 0u) return ORBIS_KERNEL_ERROR_EINVAL;
+    pos += w;
+    w = emit_set_ctx_reg_nopad(c + pos, n - pos, 0x01B8u, r[9]);        /* SPI_BARYC_CNTL */
+    if (w == 0u) return ORBIS_KERNEL_ERROR_EINVAL;
+    pos += w;
+    w = emit_set_ctx_reg_nopad(c + pos, n - pos, 0x0203u, r[10]);       /* DB_SHADER_CONTROL */
+    if (w == 0u) return ORBIS_KERNEL_ERROR_EINVAL;
+    pos += w;
+    w = emit_set_ctx_reg_nopad(c + pos, n - pos, 0x008Fu, r[11]);       /* CB_SHADER_MASK */
+    if (w == 0u) return ORBIS_KERNEL_ERROR_EINVAL;
+    pos += w;
+    pad_type2_nops(c, pos, n);
+    return ORBIS_OK;
+}
+static PS4_ABI int32_t gnm_update_ps_350(uint32_t *c, uint32_t n, const void *sh) {
+    return gnm_set_ps_350(c, n, sh);
+}
+
+static PS4_ABI int32_t gnm_set_cs_mod(uint32_t *c, uint32_t n, const void *sh, uint32_t mod) {
+    if (!c) return ORBIS_KERNEL_ERROR_EINVAL;
+    if (!sh) {
+        uint32_t vals[2] = { 0u, 0u };
+        uint32_t w = emit_set_sh_reg_n_nopad(c, n, 0x020Cu, vals, 2u);
+        if (w == 0u) return ORBIS_KERNEL_ERROR_EINVAL;
+        pad_type2_nops(c, w, n);
+        return ORBIS_OK;
+    }
+    if (n < 13u) return ORBIS_KERNEL_ERROR_EINVAL;
+    const uint32_t *r = (const uint32_t *)sh;
+    uint32_t pos = 0u;
+    uint32_t w;
+    w = emit_set_sh_reg_n_nopad(c + pos, n - pos, 0x020Cu, &r[0], 2u); /* COMPUTE_PGM_LO/HI */
+    if (w == 0u) return ORBIS_KERNEL_ERROR_EINVAL;
+    pos += w;
+    uint32_t rsrc[2] = { r[2] | mod, r[3] };
+    w = emit_set_sh_reg_n_nopad(c + pos, n - pos, 0x0212u, rsrc, 2u);  /* COMPUTE_PGM_RSRC1/2 */
+    if (w == 0u) return ORBIS_KERNEL_ERROR_EINVAL;
+    pos += w;
+    w = emit_set_sh_reg_n_nopad(c + pos, n - pos, 0x0207u, &r[4], 3u); /* COMPUTE_NUM_THREAD_X/Y/Z */
+    if (w == 0u) return ORBIS_KERNEL_ERROR_EINVAL;
+    pos += w;
+    pad_type2_nops(c, pos, n);
+    return ORBIS_OK;
+}
+
+static PS4_ABI int32_t gnm_set_es(uint32_t *c, uint32_t n, const void *sh, uint32_t mod) { (void)mod; return emit_stage_ptr_2(c, n, 0x00C8u, sh); }
+static PS4_ABI int32_t gnm_set_gs(uint32_t *c, uint32_t n, const void *sh) { return emit_stage_ptr_2(c, n, 0x0088u, sh); }
+static PS4_ABI int32_t gnm_update_gs(uint32_t *c, uint32_t n, const void *sh) { return emit_stage_ptr_2(c, n, 0x0088u, sh); }
+static PS4_ABI int32_t gnm_set_hs(uint32_t *c, uint32_t n, const void *sh, const void *t) { (void)t; return emit_stage_ptr_2(c, n, 0x0108u, sh); }
+static PS4_ABI int32_t gnm_update_hs(uint32_t *c, uint32_t n, const void *sh, const void *t) { (void)t; return emit_stage_ptr_2(c, n, 0x0108u, sh); }
+static PS4_ABI int32_t gnm_set_ls(uint32_t *c, uint32_t n, const void *sh, uint32_t mod) { (void)mod; return emit_stage_ptr_2(c, n, 0x0148u, sh); }
+
+static PS4_ABI int32_t gnm_set_emb_vs(uint32_t *c, uint32_t n, uint32_t id, uint32_t mod) {
+    if (!c || n < 9u) return ORBIS_KERNEL_ERROR_EINVAL;
+    uint32_t vals[4] = { 0xFFFFFF00u | (id & 0xFFu), 0xFFu, mod, 0u };
+    uint32_t pos = 0u;
+    uint32_t w = emit_set_sh_reg_n_nopad(c + pos, n - pos, 0x0048u, vals, 4u);
+    if (w == 0u) return ORBIS_KERNEL_ERROR_EINVAL;
+    pos += w;
+    w = emit_set_ctx_reg_nopad(c + pos, n - pos, 0x01C3u, 4u); /* SPI_SHADER_POS_FORMAT */
+    if (w == 0u) return ORBIS_KERNEL_ERROR_EINVAL;
+    pos += w;
+    pad_type2_nops(c, pos, n);
+    return ORBIS_OK;
+}
+static PS4_ABI int32_t gnm_set_emb_ps(uint32_t *c, uint32_t n, uint32_t id) {
+    if (!c || n < 12u) return ORBIS_KERNEL_ERROR_EINVAL;
+    uint32_t vals[4] = { 0xFFFFFF00u | (id & 0xFFu), 0xFFu, 0u, 0u };
+    uint32_t pos = 0u;
+    uint32_t w = emit_set_sh_reg_n_nopad(c + pos, n - pos, 0x0008u, vals, 4u);
+    if (w == 0u) return ORBIS_KERNEL_ERROR_EINVAL;
+    pos += w;
+    w = emit_set_ctx_reg_nopad(c + pos, n - pos, 0x01C5u, 4u); /* SPI_SHADER_COL_FORMAT */
+    if (w == 0u) return ORBIS_KERNEL_ERROR_EINVAL;
+    pos += w;
+    w = emit_set_ctx_reg_nopad(c + pos, n - pos, 0x008Fu, 0xFu); /* CB_SHADER_MASK */
+    if (w == 0u) return ORBIS_KERNEL_ERROR_EINVAL;
+    pos += w;
+    pad_type2_nops(c, pos, n);
+    return ORBIS_OK;
+}
+
+/* ---- Draw & Dispatch Emitters (return ORBIS_OK=0 on success) ---- */
+static PS4_ABI int32_t gnm_draw_index(uint32_t *c, uint32_t n, uint32_t count, const void *idx_addr,
+                                      uint32_t flags, uint32_t type) {
+    (void)type;
     uint64_t a = (uint64_t)(uintptr_t)idx_addr;
-    uint32_t body[5] = { count, (uint32_t)a, (uint32_t)(a >> 32), count, 0u };
-    return emit_type3(c, n, PM4_IT_DRAW_INDEX_2, body, 5);
+    uint32_t body[5] = { count, (uint32_t)a, (uint32_t)(a >> 32), count, flags };
+    return emit_type3_status(c, n, PM4_IT_DRAW_INDEX_2, body, 5);
 }
-static PS4_ABI uint32_t gnm_draw_index_auto(uint32_t *c, uint32_t n, uint32_t count, uint32_t flags) {
+static PS4_ABI int32_t gnm_draw_index_auto(uint32_t *c, uint32_t n, uint32_t count, uint32_t flags) {
     uint32_t body[2] = { count, flags };
-    return emit_type3(c, n, PM4_IT_DRAW_INDEX_AUTO, body, 2);
+    return emit_type3_status(c, n, PM4_IT_DRAW_INDEX_AUTO, body, 2);
 }
-static PS4_ABI uint32_t gnm_draw_index_offset(uint32_t *c, uint32_t n, uint32_t off, uint32_t count, uint32_t flags) {
+static PS4_ABI int32_t gnm_draw_index_offset(uint32_t *c, uint32_t n, uint32_t off, uint32_t count, uint32_t flags) {
     (void)off;
     uint32_t body[2] = { count, flags };
-    return emit_type3(c, n, PM4_IT_DRAW_INDEX_AUTO, body, 2);
+    return emit_type3_status(c, n, PM4_IT_DRAW_INDEX_AUTO, body, 2);
 }
-static PS4_ABI uint32_t gnm_draw_index_multi_inst(uint32_t *c, uint32_t n, uint32_t count,
-                                                  uint32_t inst, const void *idx_addr) {
+static PS4_ABI int32_t gnm_draw_index_multi_inst(uint32_t *c, uint32_t n, uint32_t count,
+                                                 uint32_t inst, const void *idx_addr) {
     uint64_t a = (uint64_t)(uintptr_t)idx_addr;
     uint32_t body[5] = { count, (uint32_t)a, (uint32_t)(a >> 32), count, inst };
-    return emit_type3(c, n, PM4_IT_DRAW_INDEX_2, body, 5);
+    return emit_type3_status(c, n, PM4_IT_DRAW_INDEX_2, body, 5);
 }
-static PS4_ABI uint32_t gnm_draw_indirect(uint32_t *c, uint32_t n, uint32_t off, uint32_t stage) {
+static PS4_ABI int32_t gnm_draw_indirect(uint32_t *c, uint32_t n, uint32_t off, uint32_t stage) {
     uint32_t body[3] = { off, stage, 0u };
-    return emit_type3(c, n, PM4_IT_DRAW_INDEX_INDIRECT, body, 3);
+    return emit_type3_status(c, n, PM4_IT_DRAW_INDEX_INDIRECT, body, 3);
 }
-static PS4_ABI uint32_t gnm_draw_index_indirect(uint32_t *c, uint32_t n, uint32_t off, uint32_t stage) {
+static PS4_ABI int32_t gnm_draw_index_indirect(uint32_t *c, uint32_t n, uint32_t off, uint32_t stage) {
     uint32_t body[3] = { off, stage, 0u };
-    return emit_type3(c, n, PM4_IT_DRAW_INDEX_INDIRECT, body, 3);
+    return emit_type3_status(c, n, PM4_IT_DRAW_INDEX_INDIRECT, body, 3);
 }
-static PS4_ABI uint32_t gnm_draw_indirect_multi(uint32_t *c, uint32_t n, uint32_t off, uint32_t max_cnt) {
+static PS4_ABI int32_t gnm_draw_indirect_multi(uint32_t *c, uint32_t n, uint32_t off, uint32_t max_cnt) {
     uint32_t body[3] = { off, max_cnt, 0u };
-    return emit_type3(c, n, PM4_IT_DRAW_INDEX_INDIRECT, body, 3);
+    return emit_type3_status(c, n, PM4_IT_DRAW_INDEX_INDIRECT, body, 3);
 }
-static PS4_ABI uint32_t gnm_draw_index_indirect_multi(uint32_t *c, uint32_t n, uint32_t off, uint32_t max_cnt) {
+static PS4_ABI int32_t gnm_draw_index_indirect_multi(uint32_t *c, uint32_t n, uint32_t off, uint32_t max_cnt) {
     uint32_t body[3] = { off, max_cnt, 0u };
-    return emit_type3(c, n, PM4_IT_DRAW_INDEX_INDIRECT, body, 3);
+    return emit_type3_status(c, n, PM4_IT_DRAW_INDEX_INDIRECT, body, 3);
 }
-static PS4_ABI uint32_t gnm_draw_indirect_count_multi(uint32_t *c, uint32_t n, uint32_t off, uint32_t max_cnt) {
+static PS4_ABI int32_t gnm_draw_indirect_count_multi(uint32_t *c, uint32_t n, uint32_t off, uint32_t max_cnt) {
     uint32_t body[3] = { off, max_cnt, 1u };
-    return emit_type3(c, n, PM4_IT_DRAW_INDEX_INDIRECT, body, 3);
+    return emit_type3_status(c, n, PM4_IT_DRAW_INDEX_INDIRECT, body, 3);
 }
-static PS4_ABI uint32_t gnm_draw_index_indirect_count_multi(uint32_t *c, uint32_t n, uint32_t off, uint32_t max_cnt) {
+static PS4_ABI int32_t gnm_draw_index_indirect_count_multi(uint32_t *c, uint32_t n, uint32_t off, uint32_t max_cnt) {
     uint32_t body[3] = { off, max_cnt, 1u };
-    return emit_type3(c, n, PM4_IT_DRAW_INDEX_INDIRECT, body, 3);
+    return emit_type3_status(c, n, PM4_IT_DRAW_INDEX_INDIRECT, body, 3);
 }
-static PS4_ABI uint32_t gnm_draw_opaque_auto(uint32_t *c, uint32_t n, uint32_t flags) {
+static PS4_ABI int32_t gnm_draw_opaque_auto(uint32_t *c, uint32_t n, uint32_t flags) {
     uint32_t body[2] = { 0u, flags };
-    return emit_type3(c, n, PM4_IT_DRAW_INDEX_AUTO, body, 2);
+    return emit_type3_status(c, n, PM4_IT_DRAW_INDEX_AUTO, body, 2);
 }
-static PS4_ABI uint32_t gnm_dispatch_direct(uint32_t *c, uint32_t n, uint32_t gx, uint32_t gy, uint32_t gz, uint32_t flags) {
+static PS4_ABI int32_t gnm_dispatch_direct(uint32_t *c, uint32_t n, uint32_t gx, uint32_t gy, uint32_t gz, uint32_t flags) {
     uint32_t body[4] = { gx, gy, gz, flags };
-    return emit_type3(c, n, PM4_IT_DISPATCH_DIRECT, body, 4);
+    return emit_type3_status(c, n, PM4_IT_DISPATCH_DIRECT, body, 4);
 }
-static PS4_ABI uint32_t gnm_dispatch_indirect(uint32_t *c, uint32_t n, uint32_t off, uint32_t flags) {
+static PS4_ABI int32_t gnm_dispatch_indirect(uint32_t *c, uint32_t n, uint32_t off, uint32_t flags) {
     uint32_t body[2] = { off, flags };
-    return emit_type3(c, n, PM4_IT_DISPATCH_INDIRECT, body, 2);
+    return emit_type3_status(c, n, PM4_IT_DISPATCH_INDIRECT, body, 2);
 }
-static PS4_ABI uint32_t gnm_dispatch_indirect_mec(uint32_t *c, uint32_t n, const void *addr, uint32_t flags) {
+static PS4_ABI int32_t gnm_dispatch_indirect_mec(uint32_t *c, uint32_t n, const void *addr, uint32_t flags) {
     uint64_t a = (uint64_t)(uintptr_t)addr;
     uint32_t body[3] = { (uint32_t)a, (uint32_t)(a >> 32), flags };
-    return emit_type3(c, n, PM4_IT_DISPATCH_INDIRECT, body, 3);
+    return emit_type3_status(c, n, PM4_IT_DISPATCH_INDIRECT, body, 3);
 }
 
-/* ---- Markers, Wait & Mip Stats ---- */
-static PS4_ABI uint32_t gnm_nop_marker(uint32_t *c, uint32_t n, const char *s) {
+/* ---- Markers, Wait & Mip Stats (return ORBIS_OK=0 on success) ---- */
+static PS4_ABI int32_t gnm_nop_marker(uint32_t *c, uint32_t n, const char *s) {
     (void)s;
     uint32_t body[1] = { 0x68750001u };
-    return emit_type3(c, n, PM4_IT_NOP, body, 1);
+    return emit_type3_status(c, n, PM4_IT_NOP, body, 1);
 }
-static PS4_ABI uint32_t gnm_pop_marker(uint32_t *c, uint32_t n) {
+static PS4_ABI int32_t gnm_pop_marker(uint32_t *c, uint32_t n) {
     uint32_t body[1] = { 0x68750002u };
-    return emit_type3(c, n, PM4_IT_NOP, body, 1);
+    return emit_type3_status(c, n, PM4_IT_NOP, body, 1);
 }
-static PS4_ABI uint32_t gnm_color_marker(uint32_t *c, uint32_t n, const char *s, uint32_t argb) {
+static PS4_ABI int32_t gnm_color_marker(uint32_t *c, uint32_t n, const char *s, uint32_t argb) {
     (void)s;
     uint32_t body[1] = { argb };
-    return emit_type3(c, n, PM4_IT_NOP, body, 1);
+    return emit_type3_status(c, n, PM4_IT_NOP, body, 1);
 }
-static PS4_ABI uint32_t gnm_dingdong_marker(uint32_t *c, uint32_t n, const char *s) {
+static PS4_ABI int32_t gnm_dingdong_marker(uint32_t *c, uint32_t n, const char *s) {
     return gnm_nop_marker(c, n, s);
 }
-static PS4_ABI uint32_t gnm_thread_trace_marker(uint32_t *c, uint32_t n, uint32_t val) {
+static PS4_ABI int32_t gnm_thread_trace_marker(uint32_t *c, uint32_t n, uint32_t val) {
     uint32_t body[1] = { val };
-    return emit_type3(c, n, PM4_IT_NOP, body, 1);
+    return emit_type3_status(c, n, PM4_IT_NOP, body, 1);
 }
-static PS4_ABI uint32_t gnm_wait_flip_done(uint32_t *c, uint32_t n, int32_t vo_handle, int32_t disp_idx) {
+static PS4_ABI int32_t gnm_wait_flip_done(uint32_t *c, uint32_t n, int32_t vo_handle, int32_t disp_idx) {
     uint32_t body[2] = { (uint32_t)vo_handle, (uint32_t)disp_idx };
-    return emit_type3(c, n, PM4_IT_WAIT_REG_MEM, body, 2);
+    return emit_type3_status(c, n, PM4_IT_WAIT_REG_MEM, body, 2);
 }
 static PS4_ABI int32_t gnm_setup_mip_stats(uint32_t *c, uint32_t n, void *dst, uint32_t flags) {
     (void)flags;
     uint64_t a = (uint64_t)(uintptr_t)dst;
     uint32_t body[3] = { (uint32_t)a, (uint32_t)(a >> 32), 1u };
-    return (int32_t)emit_type3(c, n, PM4_IT_GET_LOD_STATS, body, 3);
+    return emit_type3_status(c, n, PM4_IT_GET_LOD_STATS, body, 3);
 }
 static PS4_ABI int32_t gnm_disable_mip_stats(uint32_t *c, uint32_t n) {
-    return (int32_t)gnm_pop_marker(c, n);
+    return gnm_pop_marker(c, n);
 }
 static PS4_ABI int32_t gnm_request_mip_stats(uint32_t *c, uint32_t n, void *dst, uint32_t flags) {
     if (g_gnm) g_gnm->mip_stats_reports++;

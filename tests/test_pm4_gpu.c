@@ -9,29 +9,79 @@
 #include <stdlib.h>
 #include <string.h>
 
+typedef struct DrawCapture {
+    int count;
+    Pm4DrawInfo last;
+} DrawCapture;
+
+static void capture_draw_cb(void *udata, const Pm4DrawInfo *draw) {
+    DrawCapture *dc = (DrawCapture *)udata;
+    dc->count++;
+    dc->last = *draw;
+}
+
 static void test_pm4_decoder(void) {
     prof_reset();
     Pm4Processor proc;
     pm4_init(&proc);
+    DrawCapture dc;
+    memset(&dc, 0, sizeof(dc));
+    Pm4Callbacks cbs = { capture_draw_cb, NULL, &dc };
+    pm4_set_callbacks(&proc, &cbs);
+
+    float vport[6] = { 640.0f, 640.0f, -360.0f, 360.0f, 1.0f, 0.0f };
+    uint32_t vport_u[6];
+    memcpy(vport_u, vport, sizeof(vport_u));
 
     const uint32_t stream[] = {
         pm4_make_type2_nop(),
         pm4_make_type3_header(PM4_IT_NOP, 1), 0x12345678u,
         pm4_make_type3_header(PM4_IT_SET_CONTEXT_REG, 3), 0x0004u, 0xAAAAu, 0xBBBBu,
-        pm4_make_type3_header(PM4_IT_SET_SH_REG, 2), 0x0008u, 0xCCCCu,
-        pm4_make_type3_header(PM4_IT_DRAW_INDEX_AUTO, 2), 36u, 2u,
+        /* Scissor 0..1280 x 0..720 */
+        pm4_make_type3_header(PM4_IT_SET_CONTEXT_REG, 3), PM4_CTX_PA_SC_SCREEN_SCISSOR_TL, 0u, (720u << 16) | 1280u,
+        /* Viewport */
+        pm4_make_type3_header(PM4_IT_SET_CONTEXT_REG, 7), PM4_CTX_PA_CL_VPORT_XSCALE,
+            vport_u[0], vport_u[1], vport_u[2], vport_u[3], vport_u[4], vport_u[5],
+        /* CB_COLOR0 = 0x11139f8000, pitch=1280, fmt=10, num=6, swap=1, tile=10 */
+        pm4_make_type3_header(PM4_IT_SET_CONTEXT_REG, 7), PM4_CTX_CB_COLOR0_BASE,
+            0x11139F80u, 0x9Fu, 15359u, 0u, (1u << 11) | (6u << 8) | (10u << 2), 10u,
+        /* VS & PS shaders + SH user data 0x0c, 0x14, 0x4c */
+        pm4_make_type3_header(PM4_IT_SET_SH_REG, 5), PM4_SH_SPI_SHADER_PGM_LO_VS, 0x11223300u, 0x11u, 1u, 2u,
+        pm4_make_type3_header(PM4_IT_SET_SH_REG, 5), PM4_SH_SPI_SHADER_PGM_LO_PS, 0x44556600u, 0x11u, 3u, 4u,
+        pm4_make_type3_header(PM4_IT_SET_SH_REG, 9), PM4_SH_SPI_SHADER_USER_DATA_PS_0,
+            0x11159E00u, 0x0Cu, 1279u | (719u << 14), 0u, 0u, 0u, 0u, 0u,
+        pm4_make_type3_header(PM4_IT_SET_SH_REG, 5), PM4_SH_SPI_SHADER_USER_DATA_PS_8,
+            1u, 2u, 3u, 4u,
+        pm4_make_type3_header(PM4_IT_SET_SH_REG, 5), PM4_SH_SPI_SHADER_USER_DATA_VS_0,
+            0x2B529A60u, 0x11u | (16u << 16), 5u, 0u,
+        /* DMA_DATA shader prefetch to dst=0x3022c */
+        pm4_make_type3_header(PM4_IT_DMA_DATA, 6),
+            0x60000000u, 0x1DDB7D00u, 0x11u, 0x0003022Cu, 0u, 0x282000A4u,
+        /* VGT_PRIMITIVE_TYPE = 0x11 (RECTLIST), INDEX_TYPE = 0, NUM_INSTANCES = 2 */
+        pm4_make_type3_header(PM4_IT_SET_UCONFIG_REG, 2), PM4_UCFG_VGT_PRIMITIVE_TYPE, 0x11u,
+        pm4_make_type3_header(PM4_IT_INDEX_TYPE, 1), 0u,
+        pm4_make_type3_header(PM4_IT_NUM_INSTANCES, 1), 2u,
+        pm4_make_type3_header(PM4_IT_DRAW_INDEX_AUTO, 2), 36u, 0u,
         pm4_make_type3_header(PM4_IT_DISPATCH_DIRECT, 4), 4u, 2u, 1u, 0u,
         pm4_make_type3_header(PM4_IT_GET_LOD_STATS, 3), 0u, 0u, 0u,
         pm4_make_type3_header(PM4_IT_EVENT_WRITE_EOP, 5), 0x14u, 0xDEAD0000u, 0x0001u, 0x42u, 0x0u
     };
 
     TEST_CHECK(pm4_process_stream(&proc, stream, sizeof(stream) / sizeof(stream[0])) == PM4_OK);
-    TEST_CHECK(proc.stats.packets == 8);
+    TEST_CHECK(proc.stats.packets == 19);
     TEST_CHECK(proc.stats.nops == 2);
-    TEST_CHECK(proc.stats.reg_writes == 3);
     TEST_CHECK(proc.context_regs[4] == 0xAAAAu && proc.context_regs[5] == 0xBBBBu);
-    TEST_CHECK(proc.sh_regs[8] == 0xCCCCu);
+    TEST_CHECK(proc.stats.index_type_ops == 1 && proc.stats.num_instances_ops == 1);
+    TEST_CHECK(proc.stats.sh_ps_0c_writes == 1 && proc.stats.sh_ps_14_writes == 1 && proc.stats.sh_vs_4c_writes == 1);
+    TEST_CHECK(proc.stats.vs_binds == 1 && proc.stats.ps_binds == 1);
+    TEST_CHECK(proc.stats.dma_shader_prefetches == 1);
+    TEST_CHECK(pm4_lookup_shader_prefetch(&proc, 0x111DDB7D00ULL) == 0xA4u);
     TEST_CHECK(proc.stats.draw_calls == 1 && proc.last_draw_verts == 36 && proc.last_draw_instances == 2);
+    TEST_CHECK(dc.count == 1 && dc.last.prim_type == 0x11u && dc.last.instance_count == 2u);
+    TEST_CHECK(dc.last.cb[0].enabled && dc.last.cb[0].base_addr == 0x11139F8000ULL && dc.last.cb[0].pitch_px == 1280u);
+    TEST_CHECK(dc.last.scissor.br_x == 1280 && dc.last.scissor.br_y == 720);
+    TEST_CHECK(dc.last.viewport.valid && dc.last.viewport.xscale == 640.0f && dc.last.viewport.yscale == -360.0f);
+    TEST_CHECK(dc.last.vs.code_addr == 0x111122330000ULL && dc.last.ps.code_addr == 0x114455660000ULL);
     TEST_CHECK(proc.stats.compute_dispatches == 1 && proc.last_dispatch_x == 4);
     TEST_CHECK(proc.stats.lod_stats_queries == 1);
     TEST_CHECK(proc.stats.eop_events == 1);
