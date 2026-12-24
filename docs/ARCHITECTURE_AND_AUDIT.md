@@ -359,3 +359,30 @@ Controlled via CMake option `MLB17_ENABLE_DIAGNOSTICS` (`ON` in `windows-diag`, 
   - `VEH`: `unhandled=0`, `PM4`: `unknown=0`.
 - **4.5 s live windowed run (`--stage eboot --window --timeout-ms 4500`)**:
   - Exit code `0`, **`pres_rt=156 pres_fb=0`** (100% of swapchain presents blitted from live GPU render targets), `draws=596 skipped=0 resolves=155 sh_fb=0`.
+
+---
+
+## 12. Phase 4.5 — Bink FMV Video Bring-Up (`BinkOpaque`/`BinkAlpha`, Multi-SSBO Fetch Shaders & Indirect `V#` Unpacking) **[VERIFIED]**
+
+### Root Causes Diagnosed & Fixed
+
+| Symptom | Verified Root Cause | Fix |
+|---|---|---|
+| Bink FMV intro draws (`Submit 307+`, `VS 0x111dd74100`, `PS 0x111dd73f00`) output `nonblack=0` | `BinkOpaque VS` (`SPRITE.FXBPS4` `OrbShdr[130]`) invokes fetch shader `0x1112a00740` (`s_swappc_b64`) reading indirect `V#`s from `s[2:3]` and loads a 4×4 matrix via `s_buffer_load_dwordx16` from `C#` (`s[4:7]`). With `GCN_STAGE_MAX_SSBOS == 2`, slot 2+ collided onto `ssbo_vars[0]` (the `V#` table), collapsing vertex transforms off-screen | Expanded bindings to `GCN_STAGE_MAX_SSBOS = 8`, `GCN_VS_SSBO_BASE = 0`, `GCN_PS_SSBO_BASE = 8`, `GCN_MAX_SSBO_BINDINGS = 16`, `GCN_MAX_TEX_BINDINGS = 8` in `src/gpu/gcn_recompiler.h` and replaced hardcoded texture binding base `4u` with `GCN_MAX_SSBO_BINDINGS` in `src/gpu/gcn_recompiler.cpp` |
+| Indirect `V#` vertex attributes misread (wrong stride & packed formats) | `MUBUF`/`MTBUF` read `stride_bytes` only from `user_data[srsrc + 1]` (zero for indirect `V#`s loaded via `s_load_dwordx4`) and read raw dwords instead of unpacking packed PS4 formats (`8_8_8_8_UNORM`, `16_16_FLOAT`, `32_32_32_FLOAT`, etc.) and `dst_sel` | Added shared `read_vsharp_from_input` helper (used by both `gcn_hash_graphics_shader` and `GcnGfxCtx`), safe `src_sbase` capture before `SMRD` origin overwrites, unaligned byte-offset loading, and full `dfmt`/`nfmt`/`dst_sel` unpacking for `MUBUF`/`MTBUF` (`dfmt` 1/2/3/4/5/10/11/12/13/14, `nfmt` 0..7) in `src/gpu/gcn_recompiler.cpp` |
+| Potential SPIR-V UB/NaN in Bink gamma 2.2 curve | `BinkFragmentMainOpaque` (`OrbShdr[131]`) computes `v_max_f32(0, c)` → `v_log_f32` → `* 2.2` → `v_exp_f32`; `OpLog2(0.0)` is undefined in SPIR-V `GLSL.std.450` | Clamped `v_log_f32` (`VOP1 0x27`) input to `max(x, 1.17549435e-38f)` in `src/gpu/gcn_recompiler.cpp` |
+| Missed live texture updates, small SSBO alignment & `BGRA_SRGB` readback swap | `hash_guest_tex_sample` only checked 3 windows across a 2 MB 1920×1088 Y-plane; `vc_readback_render_target_rgba8` swapped R↔B for `B8G8R8A8_UNORM` only (missing `B8G8R8A8_SRGB`); `buf_is_ptr` upload capped at 256 B | Sampled 8 evenly-spaced 64 B windows, padded SSBO uploads to 16 B, expanded `buf_is_ptr` upload to 4096 B when mapped (fallback 256 B), fixed `stride`/`num_rec` sizing, and added `VK_FORMAT_B8G8R8A8_SRGB` R↔B swap in `src/gpu/video_core.cpp` |
+
+### Verified Tests & Live Metrics
+
+- **Build & CTest**: `windows-diag` **16/16 (100%)** and `windows-prod` **16/16 (100%)**, 0 warnings.
+- **Shader & GPU unit tests (`test_video_core_sirit_vma`)**:
+  - `BANK_STANDARD/SPRITE.FXBPS4`: **35/35** shaders compiled + `spirv-val --target-env vulkan1.3` validated (explicitly including `OrbShdr[81]` `BinkAlpha PS`, `[130]` `BinkOpaque VS`, and `[131]` `BinkOpaque PS`).
+  - Synthetic Bink multi-SSBO fetch-shader (`s_swappc_b64`, 3 indirect `V#`s incl. `8_8_8_8_UNORM`, 4th SSBO `C#` matrix) + 3-plane YUV PS (direct `Y` + indirect `Cr`/`Cb` `R8_UNORM`, `log2(max(0,c))*2.2`, `exp2`, `B8G8R8A8_SRGB` readback): **PASSED (`center RGBA=255,92,0,255, ind_tex=2`)**.
+- **Non-regression (`SCE_PRESENTS_HD`, flip 40)**: `phase45_presents.png` (`1280×720`) visually verified crisp **"Sony Interactive Entertainment presents"** logo (`nonblack=20121`, `unique_colors=411`, `sh_ok=2`, `sh_fb=0`, `skipped=0`).
+- **Live Bink FMV intro video (visually inspected with `read_file`)**:
+  - **Flip 380 (`14 s`, `phase45_bink.png`)**: 3D **San Diego Studio** ribbon logo cleanly rendered (`nonblack=51625`, `unique_colors=2142`, `maxRGB=(0, 42, 109)`, `draws=1602`, `skipped=0`, `resolves=465`, `sh_ok=5`, `sh_fb=0`, `ind_tex=458`).
+  - **Flip 440 (`16 s`, `phase45_bink_440.png`)**: Smooth live animation (`nonblack=72857`, `unique_colors=2132`, `maxRGB=(0, 38, 110)`, `draws=1908`, `skipped=0`, `ind_tex=662`).
+  - **Flip 550 (`22 s`, `phase45_bink_550.png`)**: Continued animation (`nonblack=82392`, `unique_colors=2222`, `maxRGB=(0, 41, 110)`, `flips=1075`, `draws=3490`, `skipped=0`, `ind_tex=1566`).
+  - **Flip 930 / watchdog (`23 s`, `phase45_bink_950.png`)**: Light flare sweeping diagonally across the 3D San Diego Studio ribbon logo (`nonblack=97508`, `unique_colors=14566`, `maxRGB=(137, 194, 254)`, `draws=3026`, `skipped=0`, `resolves=929`, `ind_tex=1322`, `sh_ok=5`, `sh_fb=0`).
+
