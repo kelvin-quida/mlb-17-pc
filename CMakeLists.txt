@@ -170,6 +170,9 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/hle/vmem.c")
         src/hle/json2.c
         src/hle/video_out.c
         src/hle/gnm_driver.c
+        src/hle/sys_services.c
+        src/hle/pad_input.c
+        src/hle/imagedec.c
     )
     target_include_directories(mlb17_hle PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_link_libraries(mlb17_hle PUBLIC mlb17_core mlb17_loader mlb17_pm4)
@@ -250,6 +253,12 @@ if(MLB17_BUILD_TESTS)
         add_executable(test_hle_video_gnm tests/test_hle_video_gnm.c)
         target_link_libraries(test_hle_video_gnm PRIVATE mlb17_hle mlb17_pm4 mlb17_loader mlb17_core)
         add_test(NAME hle_video_gnm COMMAND test_hle_video_gnm)
+    endif()
+
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_hle_sys_pad_img.c")
+        add_executable(test_hle_sys_pad_img tests/test_hle_sys_pad_img.c)
+        target_link_libraries(test_hle_sys_pad_img PRIVATE mlb17_hle mlb17_loader mlb17_core)
+        add_test(NAME hle_sys_pad_img COMMAND test_hle_sys_pad_img)
     endif()
 
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_cpu_patch_zydis.c" AND TARGET mlb17_cpu)
