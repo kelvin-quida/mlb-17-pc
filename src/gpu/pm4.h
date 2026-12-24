@@ -67,6 +67,8 @@ typedef struct Pm4Stats {
     uint64_t unknown_opcodes;
 } Pm4Stats;
 
+typedef void (*Pm4CaptureFn)(void *udata, const uint32_t *dwords, size_t dword_count);
+
 typedef struct Pm4Processor {
     uint32_t context_regs[1024];
     uint32_t sh_regs[512];
@@ -81,6 +83,8 @@ typedef struct Pm4Processor {
     uint32_t last_draw_instances;
     uint32_t index_type;
     bool execute_memory_ops;
+    Pm4CaptureFn capture_fn;
+    void *capture_udata;
 } Pm4Processor;
 
 typedef enum Pm4Result {
@@ -91,6 +95,7 @@ typedef enum Pm4Result {
 } Pm4Result;
 
 void pm4_init(Pm4Processor *proc);
+void pm4_set_capture_callback(Pm4Processor *proc, Pm4CaptureFn fn, void *udata);
 Pm4Result pm4_process_stream(Pm4Processor *proc, const uint32_t *dwords, size_t dword_count);
 const char *pm4_opcode_name(uint32_t opcode);
 

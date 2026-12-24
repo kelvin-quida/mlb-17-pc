@@ -15,10 +15,19 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+#define RT_MAX_TRACKED_THREADS 64u
+
+typedef struct RuntimeThreadSlot {
+    uint64_t tid;
+    void *os_handle;
+    bool active;
+} RuntimeThreadSlot;
 
 typedef enum RuntimeBootStage {
     RUNTIME_STAGE_LINK_ONLY = 0,
@@ -30,8 +39,10 @@ typedef enum RuntimeBootStage {
 typedef struct RuntimeConfig {
     const char *game_dir;
     const char *user_data_dir;
+    const char *pm4_dump_path;
     size_t vmem_arena_bytes;
     uint64_t vmem_direct_bytes;
+    uint32_t timeout_ms;
     bool patch_fs_to_gs;
     bool patch_sse4a;
     bool enable_veh;
@@ -80,6 +91,14 @@ typedef struct RuntimeContext {
     bool tls_slots_valid;
     void *veh_handle;
 
+    PlatMutex threads_lock;
+    RuntimeThreadSlot threads[RT_MAX_TRACKED_THREADS];
+    bool threads_lock_init;
+
+    FILE *pm4_dump_fp;
+    PlatMutex pm4_dump_lock;
+    bool pm4_dump_lock_init;
+
     bool modules_prepared;
     bool initialized;
 } RuntimeContext;
@@ -97,6 +116,7 @@ void *runtime_current_tcb(void);
 uint64_t runtime_current_canary(void);
 
 void runtime_format_addr(const RuntimeContext *ctx, uint64_t addr, char *out, size_t cap);
+void runtime_dump_live_threads(RuntimeContext *ctx, FILE *fp);
 PS4_ABI void runtime_unresolved_import_trap(void);
 
 #ifdef __cplusplus

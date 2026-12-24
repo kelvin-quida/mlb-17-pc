@@ -37,6 +37,7 @@
 
 static RuntimeContext *g_active_rt = NULL;
 static _Atomic bool g_in_fault_dump = false;
+static _Atomic bool g_watchdog_cancel = false;
 static jmp_buf g_guest_exit_jmp;
 static volatile bool g_guest_exit_armed = false;
 static volatile int g_guest_exit_code = 0;
@@ -44,6 +45,76 @@ static volatile int g_guest_exit_code = 0;
 static _Thread_local uint8_t *tl_tcb_raw = NULL;
 static _Thread_local uint8_t *tl_tcb_ptr = NULL;
 static _Thread_local uint64_t tl_tcb_static_size = 0;
+
+static void track_current_thread(RuntimeContext *rt) {
+#ifdef _WIN32
+    if (!rt || !rt->threads_lock_init) return;
+    uint64_t tid = plat_thread_current_id();
+    HANDLE dup = NULL;
+    if (!DuplicateHandle(GetCurrentProcess(), GetCurrentThread(),
+                         GetCurrentProcess(), &dup,
+                         THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION,
+                         FALSE, 0)) {
+        return;
+    }
+    plat_mutex_lock(&rt->threads_lock);
+    for (size_t i = 0; i < RT_MAX_TRACKED_THREADS; ++i) {
+        if (rt->threads[i].active && rt->threads[i].tid == tid) {
+            plat_mutex_unlock(&rt->threads_lock);
+            CloseHandle(dup);
+            return;
+        }
+    }
+    for (size_t i = 0; i < RT_MAX_TRACKED_THREADS; ++i) {
+        if (!rt->threads[i].active) {
+            rt->threads[i].tid = tid;
+            rt->threads[i].os_handle = dup;
+            rt->threads[i].active = true;
+            plat_mutex_unlock(&rt->threads_lock);
+            return;
+        }
+    }
+    plat_mutex_unlock(&rt->threads_lock);
+    CloseHandle(dup);
+#else
+    (void)rt;
+#endif
+}
+
+static void untrack_current_thread(RuntimeContext *rt) {
+#ifdef _WIN32
+    if (!rt || !rt->threads_lock_init) return;
+    uint64_t tid = plat_thread_current_id();
+    HANDLE to_close = NULL;
+    plat_mutex_lock(&rt->threads_lock);
+    for (size_t i = 0; i < RT_MAX_TRACKED_THREADS; ++i) {
+        if (rt->threads[i].active && rt->threads[i].tid == tid) {
+            to_close = (HANDLE)rt->threads[i].os_handle;
+            rt->threads[i].active = false;
+            rt->threads[i].tid = 0;
+            rt->threads[i].os_handle = NULL;
+            break;
+        }
+    }
+    plat_mutex_unlock(&rt->threads_lock);
+    if (to_close) CloseHandle(to_close);
+#else
+    (void)rt;
+#endif
+}
+
+static void pm4_capture_writer(void *udata, const uint32_t *dwords, size_t dword_count) {
+    RuntimeContext *rt = (RuntimeContext *)udata;
+    if (!rt || !rt->pm4_dump_lock_init || !rt->pm4_dump_fp || !dwords || dword_count == 0) return;
+    uint32_t hdr[2] = { 0x344D504Du /* 'MPM4' */, (uint32_t)dword_count };
+    plat_mutex_lock(&rt->pm4_dump_lock);
+    if (rt->pm4_dump_fp) {
+        (void)fwrite(hdr, sizeof(hdr), 1, rt->pm4_dump_fp);
+        (void)fwrite(dwords, sizeof(uint32_t), dword_count, rt->pm4_dump_fp);
+        fflush(rt->pm4_dump_fp);
+    }
+    plat_mutex_unlock(&rt->pm4_dump_lock);
+}
 
 void runtime_config_default(RuntimeConfig *cfg) {
     if (!cfg) return;
@@ -166,11 +237,13 @@ void runtime_init_current_thread_tcb(void) {
         TlsSetValue(rt->tls_canary_slot, (LPVOID)(uintptr_t)RT_DEFAULT_CANARY);
     }
 #endif
+    track_current_thread(rt);
 }
 
 void runtime_teardown_current_thread_tcb(void) {
-#ifdef _WIN32
     RuntimeContext *rt = g_active_rt;
+    untrack_current_thread(rt);
+#ifdef _WIN32
     if (rt && rt->tls_slots_valid) {
         TlsSetValue(rt->tls_tcb_slot, NULL);
         TlsSetValue(rt->tls_canary_slot, NULL);
@@ -339,6 +412,101 @@ static void dump_fatal_exception(RuntimeContext *rt, EXCEPTION_POINTERS *ep) {
     fprintf(stderr, "=====================================================\n");
     fflush(stderr);
     atomic_store_explicit(&g_in_fault_dump, false, memory_order_release);
+}
+
+void runtime_dump_live_threads(RuntimeContext *ctx, FILE *fp) {
+    if (!ctx || !fp) return;
+    fprintf(fp, "\n================ MLB17 LIVE THREAD SNAPSHOT ================\n");
+    fprintf(fp, "PM4 Stats  : pkts=%llu draws=%llu dispatches=%llu eop=%llu eos=%llu "
+                "wdata=%llu ib=%llu acquire=%llu unknown=%llu\n",
+            (unsigned long long)ctx->pm4.stats.packets,
+            (unsigned long long)ctx->pm4.stats.draw_calls,
+            (unsigned long long)ctx->pm4.stats.compute_dispatches,
+            (unsigned long long)ctx->pm4.stats.eop_events,
+            (unsigned long long)ctx->pm4.stats.eos_events,
+            (unsigned long long)ctx->pm4.stats.write_data_ops,
+            (unsigned long long)ctx->pm4.stats.indirect_buffers,
+            (unsigned long long)ctx->pm4.stats.acquire_mem_ops,
+            (unsigned long long)ctx->pm4.stats.unknown_opcodes);
+    fprintf(fp, "VideoOut   : flips=%llu cur_buf=%d last_arg=%lld\n",
+            (unsigned long long)ctx->video_out.ports[0].flip_count,
+            ctx->video_out.ports[0].current_buffer,
+            (long long)ctx->video_out.ports[0].last_flip_arg);
+    fprintf(fp, "VEH Stats  : fs=%llu sse4a=%llu vmem=%llu bss=%llu unhandled=%llu\n",
+            (unsigned long long)atomic_load(&ctx->stats.veh_fs_emulated),
+            (unsigned long long)atomic_load(&ctx->stats.veh_sse4a_emulated),
+            (unsigned long long)atomic_load(&ctx->stats.veh_vmem_faults),
+            (unsigned long long)atomic_load(&ctx->stats.veh_bss_faults),
+            (unsigned long long)atomic_load(&ctx->stats.veh_unhandled_faults));
+
+#ifdef _WIN32
+    RuntimeThreadSlot snap[RT_MAX_TRACKED_THREADS];
+    size_t count = 0;
+    uint64_t self_tid = plat_thread_current_id();
+
+    if (ctx->threads_lock_init) {
+        plat_mutex_lock(&ctx->threads_lock);
+        for (size_t i = 0; i < RT_MAX_TRACKED_THREADS; ++i) {
+            if (ctx->threads[i].active && ctx->threads[i].os_handle &&
+                ctx->threads[i].tid != self_tid) {
+                snap[count++] = ctx->threads[i];
+            }
+        }
+        plat_mutex_unlock(&ctx->threads_lock);
+    }
+
+    fprintf(fp, "Tracked threads (excluding sampler): %zu\n", count);
+    for (size_t i = 0; i < count; ++i) {
+        HANDLE th = (HANDLE)snap[i].os_handle;
+        char report[1024];
+        int pos = 0;
+
+        if (SuspendThread(th) == (DWORD)-1) {
+            fprintf(fp, "  [T%llu] SuspendThread failed\n", (unsigned long long)snap[i].tid);
+            continue;
+        }
+        CONTEXT c;
+        memset(&c, 0, sizeof(c));
+        c.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
+        BOOL got_ctx = GetThreadContext(th, &c);
+        if (got_ctx) {
+            uint64_t rip = (uint64_t)c.Rip;
+            char rip_sym[128];
+            runtime_format_addr(ctx, rip, rip_sym, sizeof(rip_sym));
+            char dis[128] = "<unreadable>";
+            uint8_t ilen = 0;
+            if (is_readable_range(rip, 15)) {
+                (void)cpu_format_instruction((const uint8_t *)(uintptr_t)rip, 15, rip,
+                                             dis, sizeof(dis), &ilen);
+            }
+            pos += snprintf(report + pos, sizeof(report) - (size_t)pos,
+                            "  [T%llu] RIP=%s (0x%016llx) | %s\n"
+                            "          RAX=%016llx RDI=%016llx RSI=%016llx RSP=%016llx\n",
+                            (unsigned long long)snap[i].tid, rip_sym, (unsigned long long)rip, dis,
+                            (unsigned long long)c.Rax, (unsigned long long)c.Rdi,
+                            (unsigned long long)c.Rsi, (unsigned long long)c.Rsp);
+            for (int k = 0; k < 4 && pos < (int)sizeof(report) - 96; ++k) {
+                uint64_t sp = (uint64_t)c.Rsp + (uint64_t)k * 8u;
+                if (!is_readable_range(sp, 8)) break;
+                uint64_t val = *(const uint64_t *)(uintptr_t)sp;
+                char vsym[128];
+                runtime_format_addr(ctx, val, vsym, sizeof(vsym));
+                pos += snprintf(report + pos, sizeof(report) - (size_t)pos,
+                                "          [RSP+0x%02x] 0x%016llx (%s)\n",
+                                k * 8, (unsigned long long)val, vsym);
+            }
+        }
+        ResumeThread(th);
+
+        if (got_ctx && pos > 0) {
+            fputs(report, fp);
+        } else {
+            fprintf(fp, "  [T%llu] GetThreadContext failed\n", (unsigned long long)snap[i].tid);
+        }
+    }
+#endif
+    fprintf(fp, "============================================================\n");
+    fflush(fp);
 }
 
 static LONG CALLBACK runtime_veh_handler(EXCEPTION_POINTERS *ep) {
@@ -544,6 +712,22 @@ bool runtime_init(RuntimeContext *ctx, const RuntimeConfig *cfg) {
     ctx->pm4.execute_memory_ops = true;
     hle_gnm_init(&ctx->gnm, &ctx->pm4);
 
+    if (plat_mutex_init(&ctx->threads_lock)) {
+        ctx->threads_lock_init = true;
+    }
+    if (ctx->config.pm4_dump_path && *ctx->config.pm4_dump_path) {
+        if (plat_mutex_init(&ctx->pm4_dump_lock)) {
+            ctx->pm4_dump_lock_init = true;
+            ctx->pm4_dump_fp = fopen(ctx->config.pm4_dump_path, "wb");
+            if (ctx->pm4_dump_fp) {
+                pm4_set_capture_callback(&ctx->pm4, pm4_capture_writer, ctx);
+                LOG_INFO_MSG(LOG_CAT_PM4, "Capturing PM4 stream to %s", ctx->config.pm4_dump_path);
+            } else {
+                LOG_WARN_MSG(LOG_CAT_PM4, "Failed to open PM4 dump file: %s", ctx->config.pm4_dump_path);
+            }
+        }
+    }
+
     if (!nid_registry_init(&ctx->registry, 2048)) {
         LOG_ERROR_MSG(LOG_CAT_LOADER, "Failed to initialize NidRegistry");
         runtime_destroy(ctx);
@@ -679,15 +863,56 @@ typedef PS4_ABI void (*GuestPreinitFn)(void);
 typedef PS4_ABI int32_t (*GuestModuleInitFn)(size_t args, const void *argp, void *unused);
 typedef PS4_ABI void (*GuestStartFn)(const uint64_t *entry_params, void (PS4_ABI *exit_fn)(void));
 
+typedef struct WatchdogArgs {
+    RuntimeContext *ctx;
+    uint32_t timeout_ms;
+} WatchdogArgs;
+
+static void *watchdog_thread_fn(void *arg) {
+    WatchdogArgs *wa = (WatchdogArgs *)arg;
+    uint64_t deadline = plat_time_ns() + (uint64_t)wa->timeout_ms * 1000000ULL;
+    while (plat_time_ns() < deadline) {
+        if (atomic_load_explicit(&g_watchdog_cancel, memory_order_acquire)) {
+            return NULL;
+        }
+        plat_sleep_ns(50000000ULL);
+    }
+    if (atomic_load_explicit(&g_watchdog_cancel, memory_order_acquire)) {
+        return NULL;
+    }
+    runtime_dump_live_threads(wa->ctx, stderr);
+    if (wa->ctx->pm4_dump_fp && wa->ctx->pm4_dump_lock_init) {
+        plat_mutex_lock(&wa->ctx->pm4_dump_lock);
+        if (wa->ctx->pm4_dump_fp) {
+            fflush(wa->ctx->pm4_dump_fp);
+            fclose(wa->ctx->pm4_dump_fp);
+            wa->ctx->pm4_dump_fp = NULL;
+        }
+        plat_mutex_unlock(&wa->ctx->pm4_dump_lock);
+    }
+    _Exit(0);
+}
+
 int runtime_execute_stages(RuntimeContext *ctx, RuntimeBootStage max_stage) {
     if (!ctx || !ctx->initialized || !ctx->modules_prepared) return -1;
     if (max_stage == RUNTIME_STAGE_LINK_ONLY) return 0;
+
+    PlatThread wd_thread;
+    WatchdogArgs wd_args = { ctx, ctx->config.timeout_ms };
+    bool wd_started = false;
+    if (ctx->config.timeout_ms > 0) {
+        atomic_store_explicit(&g_watchdog_cancel, false, memory_order_release);
+        wd_started = plat_thread_create(&wd_thread, watchdog_thread_fn, &wd_args);
+    }
 
     plat_init_guest_fpu();
 
     /* Stage 1: libc.prx DT_PREINIT_ARRAY + DT_INIT */
     const LoadedModule *mlibc = modmgr_find(&ctx->modmgr, "libc");
-    if (!mlibc) return -1;
+    if (!mlibc) {
+        if (wd_started) { atomic_store_explicit(&g_watchdog_cancel, true, memory_order_release); (void)plat_thread_join(&wd_thread, NULL); }
+        return -1;
+    }
     if (!ctx->stats.libc_initialized) {
         if (mlibc->preinit_array_addr != 0 && mlibc->preinit_array_count > 0) {
             const uint64_t *arr = (const uint64_t *)(uintptr_t)mlibc->preinit_array_addr;
@@ -708,7 +933,10 @@ int runtime_execute_stages(RuntimeContext *ctx, RuntimeBootStage max_stage) {
         }
         ctx->stats.libc_initialized = true;
     }
-    if (max_stage <= RUNTIME_STAGE_INIT_LIBC) return 0;
+    if (max_stage <= RUNTIME_STAGE_INIT_LIBC) {
+        if (wd_started) { atomic_store_explicit(&g_watchdog_cancel, true, memory_order_release); (void)plat_thread_join(&wd_thread, NULL); }
+        return 0;
+    }
 
     /* Stage 2: libSceFios2.prx + ffmpeg.prx DT_INIT */
     const LoadedModule *mfios = modmgr_find(&ctx->modmgr, "libSceFios2");
@@ -729,11 +957,17 @@ int runtime_execute_stages(RuntimeContext *ctx, RuntimeBootStage max_stage) {
         LOG_INFO_MSG(LOG_CAT_LOADER, "ffmpeg DT_INIT returned %d (0x%x)", rc, (unsigned)rc);
         ctx->stats.ffmpeg_initialized = true;
     }
-    if (max_stage <= RUNTIME_STAGE_INIT_PRXS) return 0;
+    if (max_stage <= RUNTIME_STAGE_INIT_PRXS) {
+        if (wd_started) { atomic_store_explicit(&g_watchdog_cancel, true, memory_order_release); (void)plat_thread_join(&wd_thread, NULL); }
+        return 0;
+    }
 
     /* Stage 3: eboot.bin _start(entry_params, guest_exit_callback) */
     const LoadedModule *meboot = modmgr_find(&ctx->modmgr, "eboot");
-    if (!meboot || meboot->entry_addr == 0) return -1;
+    if (!meboot || meboot->entry_addr == 0) {
+        if (wd_started) { atomic_store_explicit(&g_watchdog_cancel, true, memory_order_release); (void)plat_thread_join(&wd_thread, NULL); }
+        return -1;
+    }
 
     uint64_t entry_params[4] = {
         1ULL,
@@ -753,6 +987,10 @@ int runtime_execute_stages(RuntimeContext *ctx, RuntimeBootStage max_stage) {
     } else {
         g_guest_exit_armed = false;
     }
+    if (wd_started) {
+        atomic_store_explicit(&g_watchdog_cancel, true, memory_order_release);
+        (void)plat_thread_join(&wd_thread, NULL);
+    }
     return g_guest_exit_code;
 }
 
@@ -768,6 +1006,35 @@ void runtime_destroy(RuntimeContext *ctx) {
 
     hle_thread_set_lifecycle_hooks(NULL, NULL);
     runtime_teardown_current_thread_tcb();
+
+    if (ctx->pm4_dump_lock_init) {
+        pm4_set_capture_callback(&ctx->pm4, NULL, NULL);
+        plat_mutex_lock(&ctx->pm4_dump_lock);
+        if (ctx->pm4_dump_fp) {
+            fflush(ctx->pm4_dump_fp);
+            fclose(ctx->pm4_dump_fp);
+            ctx->pm4_dump_fp = NULL;
+        }
+        plat_mutex_unlock(&ctx->pm4_dump_lock);
+        plat_mutex_destroy(&ctx->pm4_dump_lock);
+        ctx->pm4_dump_lock_init = false;
+    }
+
+    if (ctx->threads_lock_init) {
+#ifdef _WIN32
+        plat_mutex_lock(&ctx->threads_lock);
+        for (size_t i = 0; i < RT_MAX_TRACKED_THREADS; ++i) {
+            if (ctx->threads[i].active && ctx->threads[i].os_handle) {
+                CloseHandle((HANDLE)ctx->threads[i].os_handle);
+                ctx->threads[i].active = false;
+                ctx->threads[i].os_handle = NULL;
+            }
+        }
+        plat_mutex_unlock(&ctx->threads_lock);
+#endif
+        plat_mutex_destroy(&ctx->threads_lock);
+        ctx->threads_lock_init = false;
+    }
 
     for (size_t i = 0; i < MLB17_MAX_MODULES; ++i) {
         cpu_patch_stats_destroy(&ctx->sse4a_patches[i]);

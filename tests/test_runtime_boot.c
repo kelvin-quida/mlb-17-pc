@@ -268,11 +268,65 @@ static void test_runtime_demand_paging(void) {
     runtime_destroy(&rt);
 }
 
+typedef struct CaptureTestState {
+    uint32_t dwords[16];
+    size_t count;
+    uint32_t calls;
+} CaptureTestState;
+
+static void test_pm4_capture_cb(void *udata, const uint32_t *dwords, size_t count) {
+    CaptureTestState *st = (CaptureTestState *)udata;
+    st->calls++;
+    size_t copy = (count < 16) ? count : 16;
+    memcpy(st->dwords, dwords, copy * sizeof(uint32_t));
+    st->count = copy;
+}
+
+static PS4_ABI void *snapshot_worker_entry(void *arg) {
+    (void)arg;
+    plat_sleep_ns(120000000ULL);
+    return NULL;
+}
+
+static void test_runtime_capture_and_snapshot(void) {
+    Pm4Processor proc;
+    pm4_init(&proc);
+    CaptureTestState cst;
+    memset(&cst, 0, sizeof(cst));
+    pm4_set_capture_callback(&proc, test_pm4_capture_cb, &cst);
+
+    const uint32_t pkt[] = { pm4_make_type3_header(PM4_IT_NOP, 1), 0x55AA1234u };
+    TEST_CHECK(pm4_process_stream(&proc, pkt, 2) == PM4_OK);
+    TEST_CHECK(cst.calls == 1u && cst.count == 2u && cst.dwords[1] == 0x55AA1234u);
+
+    RuntimeConfig cfg;
+    runtime_config_default(&cfg);
+    cfg.vmem_arena_bytes = 64ULL * 1024ULL * 1024ULL;
+    cfg.vmem_direct_bytes = 64ULL * 1024ULL * 1024ULL;
+
+    RuntimeContext rt;
+    TEST_CHECK(runtime_init(&rt, &cfg));
+    HleThreadHandle *th = NULL;
+    TEST_CHECK(hle_thread_create(&th, snapshot_worker_entry, NULL, "snap_worker") == ORBIS_OK);
+    plat_sleep_ns(20000000ULL);
+
+    FILE *tf = tmpfile();
+    TEST_CHECK(tf != NULL);
+    runtime_dump_live_threads(&rt, tf);
+    fseek(tf, 0, SEEK_END);
+    TEST_CHECK(ftell(tf) > 100);
+    fclose(tf);
+
+    TEST_CHECK(hle_thread_join(th, NULL) == ORBIS_OK);
+    runtime_destroy(&rt);
+}
+
 int main(void) {
     log_init(LOG_INFO, false);
     test_cpu_fs_helpers();
     test_runtime_gs_veh_and_vfs();
     test_runtime_demand_paging();
+    test_runtime_capture_and_snapshot();
     test_optional_live_mlb17_prepare();
     LOG_INFO_MSG(LOG_CAT_LOADER, "test_runtime_boot PASSED");
     return 0;

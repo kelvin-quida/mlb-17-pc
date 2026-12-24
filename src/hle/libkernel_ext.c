@@ -96,6 +96,8 @@ static PS4_ABI int32_t k_load_start_module(const char *path, uint64_t argc, cons
     if (!path || !*path) return ORBIS_KERNEL_ERROR_EINVAL;
     for (size_t i = 0; i < sizeof(k_linked_prx_paths) / sizeof(k_linked_prx_paths[0]); ++i) {
         if (strcmp(path, k_linked_prx_paths[i]) == 0) {
+            LOG_DEBUG_MSG(LOG_CAT_LOADER, "sceKernelLoadStartModule(%s) -> 0x%x",
+                          path, (unsigned)(0x10 + i));
             return (int32_t)(0x10 + i);
         }
     }
@@ -524,7 +526,10 @@ static PS4_ABI int32_t k_msync(void *addr, uint64_t len, int32_t flags) {
 
 /* ---- VFS wrappers ---- */
 static PS4_ABI int32_t k_open(const char *path, int32_t flags, int32_t mode) {
-    return g_vfs ? hle_vfs_open(g_vfs, path, flags, mode) : ORBIS_KERNEL_ERROR_ENOSYS;
+    int32_t rc = g_vfs ? hle_vfs_open(g_vfs, path, flags, mode) : ORBIS_KERNEL_ERROR_ENOSYS;
+    LOG_DEBUG_MSG(LOG_CAT_VFS, "sceKernelOpen(%s, flags=0x%x) -> %d",
+                  path ? path : "(null)", (unsigned)flags, rc);
+    return rc;
 }
 static PS4_ABI int32_t k_close(int32_t fd) {
     return g_vfs ? hle_vfs_close(g_vfs, fd) : ORBIS_KERNEL_ERROR_ENOSYS;
@@ -564,6 +569,8 @@ static PS4_ABI int32_t k_stat(const char *p, void *out) {
     if (!g_vfs || !out) return ORBIS_KERNEL_ERROR_EINVAL;
     VfsStat st;
     int32_t rc = hle_vfs_stat(g_vfs, p, &st);
+    LOG_DEBUG_MSG(LOG_CAT_VFS, "sceKernelStat(%s) -> 0x%x (size=%llu)",
+                  p ? p : "(null)", (unsigned)rc, (unsigned long long)(rc == ORBIS_OK ? st.size : 0));
     if (rc != ORBIS_OK) return rc;
     memset(out, 0, 120);
     ((uint64_t *)out)[9] = st.size; /* FreeBSD st_size offset=72 */
@@ -736,6 +743,8 @@ static PS4_ABI int32_t k_sema_create(HleSema **out, const char *name, uint32_t a
             int32_t rc = hle_sema_create(&g_semas[i], name, init, max);
             if (rc == ORBIS_OK) *out = &g_semas[i];
             hunlock();
+            LOG_DEBUG_MSG(LOG_CAT_HLE, "sceKernelCreateSema(%s, init=%d, max=%d) -> 0x%x",
+                          name ? name : "", init, max, (unsigned)rc);
             return rc;
         }
     }
@@ -757,6 +766,8 @@ static PS4_ABI int32_t k_eq_create(HleEqueue **out, const char *name) {
             int32_t rc = hle_equeue_create(&g_equeues[i], name);
             if (rc == ORBIS_OK) *out = &g_equeues[i];
             hunlock();
+            LOG_DEBUG_MSG(LOG_CAT_HLE, "sceKernelCreateEqueue(%s) -> 0x%x",
+                          name ? name : "", (unsigned)rc);
             return rc;
         }
     }
@@ -803,7 +814,10 @@ static PS4_ABI int32_t k_attr_get_param(void *thr, void **a) {
 static PS4_ABI int32_t k_thread_create(HleThreadHandle **out, void **attr,
                                        HleGuestThreadEntry entry, void *arg, const char *name) {
     (void)attr;
-    return hle_thread_create(out, entry, arg, name);
+    int32_t rc = hle_thread_create(out, entry, arg, name);
+    LOG_DEBUG_MSG(LOG_CAT_HLE, "scePthreadCreate(%s, entry=%p) -> 0x%x",
+                  name ? name : "", (void *)(uintptr_t)entry, (unsigned)rc);
+    return rc;
 }
 static PS4_ABI int32_t k_thread_join(HleThreadHandle *t, void **ret) {
     return hle_thread_join(t, ret);

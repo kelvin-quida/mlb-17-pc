@@ -10,6 +10,12 @@ void pm4_init(Pm4Processor *proc) {
     memset(proc, 0, sizeof(*proc));
 }
 
+void pm4_set_capture_callback(Pm4Processor *proc, Pm4CaptureFn fn, void *udata) {
+    if (!proc) return;
+    proc->capture_fn = fn;
+    proc->capture_udata = udata;
+}
+
 const char *pm4_opcode_name(uint32_t opcode) {
     switch (opcode) {
     case PM4_IT_NOP:                 return "IT_NOP";
@@ -53,6 +59,9 @@ static Pm4Result pm4_process_stream_depth(Pm4Processor *proc,
                                           int depth) {
     if (!proc || (!dwords && dword_count > 0)) return PM4_ERR_INVALID_ARG;
     if (depth > 8) return PM4_ERR_INVALID_ARG;
+    if (depth == 0 && proc->capture_fn && dwords && dword_count > 0) {
+        proc->capture_fn(proc->capture_udata, dwords, dword_count);
+    }
     uint64_t t0 = PROF_TIME_NOW();
     uint64_t start_pkts = proc->stats.packets;
     (void)t0;
