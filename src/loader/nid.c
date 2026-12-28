@@ -265,6 +265,17 @@ bool nid_registry_register(NidRegistry *reg,
     return true;
 }
 
+bool nid_registry_register_override(NidRegistry *reg,
+                                    const char *module,
+                                    const char *library,
+                                    const char *nid,
+                                    const char *name,
+                                    void *address,
+                                    uint32_t flags) {
+    /* nid_registry_register updates matching (module, library, nid) slots in-place. */
+    return nid_registry_register(reg, module, library, nid, name, address, flags);
+}
+
 bool nid_registry_register_by_name(NidRegistry *reg,
                                    const char *module,
                                    const char *library,

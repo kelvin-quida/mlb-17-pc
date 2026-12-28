@@ -7,6 +7,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
 static uint32_t orbis_prot_to_plat(uint32_t p) {
     uint32_t out = PLAT_PROT_NONE;
     if (p & (ORBIS_PROT_CPU_READ | ORBIS_PROT_GPU_READ |
@@ -395,10 +399,13 @@ static int32_t map_region_internal(VmemManager *vm,
     }
 
     *addr = (void *)(uintptr_t)target;
+    VmemGpuRangeFn on_map = vm->gpu_on_map;
+    void *hook_udata = vm->gpu_hook_udata;
     PROF_ADD_MEM_ALLOC(len);
     if (kind == VMEM_KIND_FLEXIBLE) diag_mem_record_vmem(DIAG_VMEM_FLEX_MAP, len);
     else if (kind == VMEM_KIND_POOL) diag_mem_record_vmem(DIAG_VMEM_POOL_COMMIT, len);
     unlock_vm(vm);
+    if (on_map) on_map((uintptr_t)target, len, hook_udata);
     return ORBIS_OK;
 }
 
@@ -488,8 +495,13 @@ int32_t hle_munmap(VmemManager *vm, void *addr, uint64_t len) {
     if (any) {
         atomic_fetch_add_explicit(&vm->mapping_gen, 1, memory_order_release);
     }
+    VmemGpuRangeFn on_unmap = any ? vm->gpu_on_unmap : NULL;
+    void *hook_udata = vm->gpu_hook_udata;
     unlock_vm(vm);
-    if (any) diag_mem_record_vmem(DIAG_VMEM_UNMAP, len);
+    if (any) {
+        diag_mem_record_vmem(DIAG_VMEM_UNMAP, len);
+        if (on_unmap) on_unmap((uintptr_t)start, len, hook_udata);
+    }
     return any ? ORBIS_OK : ORBIS_KERNEL_ERROR_EINVAL;
 }
 
@@ -804,4 +816,195 @@ bool hle_vmem_ensure_committed(VmemManager *vm, const void *addr, uint64_t size,
     unlock_vm(vm);
     (void)any_overlap;
     return true;
+}
+
+typedef struct VmemRangePair {
+    uintptr_t start;
+    uint64_t size;
+} VmemRangePair;
+
+void hle_vmem_set_gpu_hooks(VmemManager *vm,
+                            VmemGpuRangeFn on_map,
+                            VmemGpuRangeFn on_unmap,
+                            VmemGpuRangeFn on_invalidate,
+                            void *udata) {
+    if (!vm || !vm->initialized) return;
+    VmemRangePair *replay = NULL;
+    size_t replay_count = 0;
+
+    lock_vm(vm);
+    vm->gpu_on_map = on_map;
+    vm->gpu_on_unmap = on_unmap;
+    vm->gpu_on_invalidate = on_invalidate;
+    vm->gpu_hook_udata = udata;
+    if (on_map && vm->mapping_count > 0) {
+        replay = (VmemRangePair *)malloc(vm->mapping_count * sizeof(VmemRangePair));
+        if (replay) {
+            replay_count = vm->mapping_count;
+            for (size_t i = 0; i < replay_count; ++i) {
+                replay[i].start = (uintptr_t)vm->mappings[i].start;
+                replay[i].size = vm->mappings[i].end - vm->mappings[i].start;
+            }
+        }
+    }
+    unlock_vm(vm);
+
+    if (on_map && replay) {
+        for (size_t i = 0; i < replay_count; ++i) {
+            on_map(replay[i].start, replay[i].size, udata);
+        }
+    }
+    free(replay);
+}
+
+void hle_vmem_gpu_protect(VmemManager *vm, uintptr_t addr, uint64_t size,
+                          bool allow_read, bool allow_write) {
+    if (!vm || !vm->initialized || size == 0) return;
+    uint64_t start = (uint64_t)addr;
+    uint64_t end = start + size;
+    if (end < start) end = UINT64_MAX;
+
+    lock_vm(vm);
+    size_t lo = 0, hi = vm->mapping_count;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2u;
+        if (vm->mappings[mid].end <= start) lo = mid + 1u;
+        else hi = mid;
+    }
+    for (size_t i = lo; i < vm->mapping_count; ++i) {
+        const VmemMapping *m = &vm->mappings[i];
+        if (m->start >= end) break;
+        if (m->end <= start) continue;
+
+        uint64_t a = (m->start > start) ? m->start : start;
+        uint64_t b = (m->end < end) ? m->end : end;
+        if (a >= b) continue;
+
+        uint32_t guest_plat = orbis_prot_to_plat(m->prot);
+        uint32_t want_plat = PLAT_PROT_NONE;
+        if (allow_read) want_plat |= PLAT_PROT_READ;
+        if (allow_write) want_plat |= (PLAT_PROT_READ | PLAT_PROT_WRITE);
+        if (guest_plat & PLAT_PROT_EXEC) want_plat |= PLAT_PROT_EXEC;
+        uint32_t eff_plat = guest_plat & want_plat;
+
+        if (!vm->demand_paging) {
+            (void)plat_vm_protect((void *)(uintptr_t)a, (size_t)(b - a), eff_plat);
+        } else {
+            uint64_t cur = a;
+            while (cur < b) {
+                PlatVmRegionInfo vi;
+                if (!plat_vm_query((const void *)(uintptr_t)cur, &vi) || vi.size == 0) break;
+                uint64_t reg_end = vi.base + vi.size;
+                if (reg_end > b) reg_end = b;
+                if (reg_end <= cur) break;
+                size_t chunk = (size_t)(reg_end - cur);
+                if (!vi.committed && vi.reserved) {
+                    if (!plat_vm_commit((void *)(uintptr_t)cur, chunk, guest_plat)) {
+                        cur = reg_end;
+                        continue;
+                    }
+                    atomic_fetch_add_explicit(&vm->demand_committed_bytes,
+                                              (uint64_t)chunk, memory_order_relaxed);
+                }
+                (void)plat_vm_protect((void *)(uintptr_t)cur, chunk, eff_plat);
+                cur = reg_end;
+            }
+        }
+    }
+    unlock_vm(vm);
+}
+
+bool hle_vmem_region(VmemManager *vm, uintptr_t addr,
+                     uintptr_t *out_start, uintptr_t *out_end, bool *out_mapped) {
+    if (!vm || !vm->initialized || !out_start || !out_end || !out_mapped) return false;
+    uint64_t q = (uint64_t)addr;
+
+    lock_vm(vm);
+    size_t lo = 0, hi = vm->mapping_count;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2u;
+        if (vm->mappings[mid].end <= q) lo = mid + 1u;
+        else hi = mid;
+    }
+    if (lo >= vm->mapping_count) {
+        unlock_vm(vm);
+        return false;
+    }
+    const VmemMapping *m = &vm->mappings[lo];
+    if (m->start <= q) {
+        *out_start = (uintptr_t)m->start;
+        *out_end = (uintptr_t)m->end;
+        *out_mapped = true;
+    } else {
+        *out_start = (lo > 0) ? (uintptr_t)vm->mappings[lo - 1u].end : 0u;
+        *out_end = (uintptr_t)m->start;
+        *out_mapped = false;
+    }
+    unlock_vm(vm);
+    return true;
+}
+
+uint64_t hle_vmem_clamp(VmemManager *vm, uintptr_t addr, uint64_t size) {
+    if (!vm || !vm->initialized || size == 0) return 0u;
+    uint64_t start = (uint64_t)addr;
+    uint64_t length = 0u;
+
+    lock_vm(vm);
+    size_t lo = 0, hi = vm->mapping_count;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2u;
+        if (vm->mappings[mid].end <= start) lo = mid + 1u;
+        else hi = mid;
+    }
+    for (size_t i = lo; i < vm->mapping_count && length < size; ++i) {
+        const VmemMapping *m = &vm->mappings[i];
+        if (m->start > start + length) break;
+        if (m->end <= start) continue;
+        length = m->end - start;
+    }
+    unlock_vm(vm);
+    return (length < size) ? length : size;
+}
+
+bool hle_vmem_write_backing(VmemManager *vm, uintptr_t addr, const void *data, uint64_t size) {
+    if (!vm || !vm->initialized || (!data && size > 0)) return false;
+    if (size == 0) return true;
+    uint64_t start = (uint64_t)addr;
+    uint64_t end = start + size;
+    if (end < start) return false;
+
+    if (!hle_vmem_is_mapped(vm, addr, size)) return false;
+    if (!hle_vmem_ensure_committed(vm, (const void *)addr, size, false)) return false;
+
+#ifdef _WIN32
+    uint64_t cur = start;
+    while (cur < end) {
+        MEMORY_BASIC_INFORMATION mbi;
+        if (VirtualQuery((LPCVOID)(uintptr_t)cur, &mbi, sizeof(mbi)) == 0 ||
+            mbi.RegionSize == 0 || mbi.State != MEM_COMMIT) {
+            return false;
+        }
+        uint64_t reg_end = (uint64_t)(uintptr_t)mbi.BaseAddress + (uint64_t)mbi.RegionSize;
+        if (reg_end > end) reg_end = end;
+        if (reg_end <= cur) return false;
+        size_t chunk = (size_t)(reg_end - cur);
+        DWORD old_prot = 0;
+        bool need_restore = ((mbi.Protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE)) == 0);
+        if (need_restore) {
+            if (!VirtualProtect((LPVOID)(uintptr_t)cur, chunk, PAGE_READWRITE, &old_prot)) {
+                return false;
+            }
+        }
+        memcpy((void *)(uintptr_t)cur, (const uint8_t *)data + (cur - start), chunk);
+        if (need_restore) {
+            DWORD tmp = 0;
+            (void)VirtualProtect((LPVOID)(uintptr_t)cur, chunk, old_prot, &tmp);
+        }
+        cur = reg_end;
+    }
+    return true;
+#else
+    memcpy((void *)addr, data, (size_t)size);
+    return true;
+#endif
 }

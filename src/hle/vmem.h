@@ -53,6 +53,8 @@ typedef struct VmemQueryResult {
     char name[32];
 } VmemQueryResult;
 
+typedef void (*VmemGpuRangeFn)(uintptr_t addr, uint64_t size, void *udata);
+
 typedef struct VmemManager {
     PlatMutex lock;
     uint8_t *arena_base;
@@ -74,6 +76,12 @@ typedef struct VmemManager {
     _Atomic uint64_t demand_faults;
     _Atomic uint64_t demand_committed_bytes;
     _Atomic uint64_t mapping_gen;
+
+    VmemGpuRangeFn gpu_on_map;
+    VmemGpuRangeFn gpu_on_unmap;
+    VmemGpuRangeFn gpu_on_invalidate;
+    void *gpu_hook_udata;
+
     bool initialized;
 } VmemManager;
 
@@ -120,6 +128,20 @@ int32_t hle_pool_commit(VmemManager *vm, void **addr, uint64_t len, uint32_t pro
 int32_t hle_pool_decommit(VmemManager *vm, void *addr, uint64_t len);
 
 bool hle_vmem_is_mapped(VmemManager *vm, uintptr_t addr, uint64_t size);
+
+/* GPU memory page-tracking hooks (used by bbgpu/shadPS4 backend).
+ * Callbacks are ALWAYS invoked outside vm->lock to avoid lock-order inversions. */
+void hle_vmem_set_gpu_hooks(VmemManager *vm,
+                            VmemGpuRangeFn on_map,
+                            VmemGpuRangeFn on_unmap,
+                            VmemGpuRangeFn on_invalidate,
+                            void *udata);
+void hle_vmem_gpu_protect(VmemManager *vm, uintptr_t addr, uint64_t size,
+                          bool allow_read, bool allow_write);
+bool hle_vmem_region(VmemManager *vm, uintptr_t addr,
+                     uintptr_t *out_start, uintptr_t *out_end, bool *out_mapped);
+uint64_t hle_vmem_clamp(VmemManager *vm, uintptr_t addr, uint64_t size);
+bool hle_vmem_write_backing(VmemManager *vm, uintptr_t addr, const void *data, uint64_t size);
 
 #ifdef __cplusplus
 }

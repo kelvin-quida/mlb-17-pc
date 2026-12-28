@@ -179,6 +179,7 @@ void runtime_config_default(RuntimeConfig *cfg) {
     cfg->vmem_direct_bytes = RT_DEFAULT_DIRECT_BYTES;
     cfg->patch_fs_to_gs = true;
     cfg->patch_sse4a = true;
+    cfg->patch_red_zone = true;
     cfg->enable_veh = true;
     cfg->max_stage = RUNTIME_STAGE_LINK_ONLY;
 }
@@ -327,6 +328,13 @@ void runtime_format_addr(const RuntimeContext *ctx, uint64_t addr, char *out, si
                          (unsigned long long)(addr - m->base_addr));
                 return;
             }
+        }
+        const char *rz_mod = NULL;
+        uint64_t rz_off = 0;
+        if (cpu_red_zone_lookup_thunk(&ctx->red_zone, addr, &rz_mod, &rz_off)) {
+            snprintf(out, cap, "%s+0x%llx [redzone]", rz_mod ? rz_mod : "?",
+                     (unsigned long long)rz_off);
+            return;
         }
     }
     snprintf(out, cap, "0x%016llx", (unsigned long long)addr);
@@ -577,12 +585,15 @@ void runtime_dump_live_threads(RuntimeContext *ctx, FILE *fp) {
             (unsigned long long)ctx->video_out.ports[0].flip_count,
             ctx->video_out.ports[0].current_buffer,
             (long long)ctx->video_out.ports[0].last_flip_arg);
-    fprintf(fp, "VEH Stats  : fs=%llu sse4a=%llu vmem=%llu bss=%llu unhandled=%llu\n",
+    fprintf(fp, "VEH Stats  : fs=%llu sse4a=%llu vmem=%llu gpu=%llu bss=%llu unhandled=%llu rz_kept=%llu rz_unprot=%llu\n",
             (unsigned long long)atomic_load(&ctx->stats.veh_fs_emulated),
             (unsigned long long)atomic_load(&ctx->stats.veh_sse4a_emulated),
             (unsigned long long)atomic_load(&ctx->stats.veh_vmem_faults),
+            (unsigned long long)atomic_load(&ctx->stats.veh_gpu_faults),
             (unsigned long long)atomic_load(&ctx->stats.veh_bss_faults),
-            (unsigned long long)atomic_load(&ctx->stats.veh_unhandled_faults));
+            (unsigned long long)atomic_load(&ctx->stats.veh_unhandled_faults),
+            (unsigned long long)atomic_load(&ctx->red_zone.faults_kept),
+            (unsigned long long)atomic_load(&ctx->red_zone.unprotected_faults));
     {
         uint32_t mapped_cq = 0;
         uint64_t total_dd = 0;
@@ -763,6 +774,11 @@ void runtime_set_watchdog_callback(RuntimeContext *ctx, RuntimeWatchdogCallback 
     ctx->watchdog_cb_udata = udata;
 }
 
+void runtime_attach_bbgpu(RuntimeContext *ctx, BbGpuBridge *br) {
+    if (!ctx) return;
+    ctx->bbgpu = br;
+}
+
 static LONG CALLBACK runtime_veh_handler(EXCEPTION_POINTERS *ep) {
     RuntimeContext *rt = g_active_rt;
     if (!rt || !ep || !ep->ExceptionRecord || !ep->ContextRecord) {
@@ -782,11 +798,18 @@ static LONG CALLBACK runtime_veh_handler(EXCEPTION_POINTERS *ep) {
             if (hle_vmem_handle_page_fault(&rt->vmem, fault_va, is_write)) {
                 atomic_fetch_add_explicit(&rt->stats.veh_vmem_faults, 1, memory_order_relaxed);
                 diag_mem_record_veh_event(DIAG_VEH_VMEM_FAULT);
+                cpu_red_zone_on_fault_handled(&rt->red_zone, rip);
                 return EXCEPTION_CONTINUE_EXECUTION;
             }
             if (modmgr_handle_page_fault(&rt->modmgr, fault_va, is_write)) {
                 atomic_fetch_add_explicit(&rt->stats.veh_bss_faults, 1, memory_order_relaxed);
                 diag_mem_record_veh_event(DIAG_VEH_BSS_FAULT);
+                cpu_red_zone_on_fault_handled(&rt->red_zone, rip);
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
+            if (rt->bbgpu && bbgpu_bridge_handle_fault(rt->bbgpu, ep, (void *)fault_va)) {
+                atomic_fetch_add_explicit(&rt->stats.veh_gpu_faults, 1, memory_order_relaxed);
+                cpu_red_zone_on_fault_handled(&rt->red_zone, rip);
                 return EXCEPTION_CONTINUE_EXECUTION;
             }
         }
@@ -938,9 +961,11 @@ bool runtime_init(RuntimeContext *ctx, const RuntimeConfig *cfg) {
     if (ctx->config.vmem_direct_bytes == 0) ctx->config.vmem_direct_bytes = RT_DEFAULT_DIRECT_BYTES;
 
     cpu_detect_features(&ctx->stats.cpu);
+    cpu_red_zone_init(&ctx->red_zone);
     atomic_init(&ctx->stats.veh_fs_emulated, 0);
     atomic_init(&ctx->stats.veh_sse4a_emulated, 0);
     atomic_init(&ctx->stats.veh_vmem_faults, 0);
+    atomic_init(&ctx->stats.veh_gpu_faults, 0);
     atomic_init(&ctx->stats.veh_bss_faults, 0);
     atomic_init(&ctx->stats.veh_unhandled_faults, 0);
 
@@ -948,6 +973,11 @@ bool runtime_init(RuntimeContext *ctx, const RuntimeConfig *cfg) {
     if (!init_win_gs_tls_slots(ctx)) {
         LOG_ERROR_MSG(LOG_CAT_HLE, "Failed to allocate Windows TLS slots");
         return false;
+    }
+    if (ctx->config.patch_red_zone) {
+        /* Reserve thunk space within rel32 reach of guest modules (0x200000000..0x240000000)
+         * before bbgpu/Vulkan allocates inside the same VA window. */
+        cpu_red_zone_reserve_hint(&ctx->red_zone, 0x0000000260000000ULL, 16u * 1024u * 1024u);
     }
 #endif
 
@@ -1046,6 +1076,10 @@ bool runtime_prepare_modules(RuntimeContext *ctx) {
     snprintf(p_ff, sizeof(p_ff), "%s/PS4/ffmpeg.prx", ctx->config.game_dir);
     snprintf(p_eboot, sizeof(p_eboot), "%s/eboot.bin", ctx->config.game_dir);
 
+    if (ctx->bbgpu) {
+        (void)bbgpu_bridge_register_symbols(ctx->bbgpu, &ctx->registry);
+    }
+
     LinkedModuleSpec specs[4] = {
         { "libc",        p_libc },
         { "libSceFios2", p_fios },
@@ -1098,6 +1132,38 @@ bool runtime_prepare_modules(RuntimeContext *ctx) {
                     LOG_ERROR_MSG(LOG_CAT_LOADER, "SSE4a patch failed for %s", mod->name);
                     return false;
                 }
+            }
+        }
+
+        if (ctx->config.patch_red_zone) {
+            CpuRedZoneSegment rz_segs[MLB17_MAX_SEGMENTS];
+            for (size_t s = 0; s < mod->segment_count; ++s) {
+                rz_segs[s].address = mod->segments[s].vaddr;
+                rz_segs[s].mem_size = mod->segments[s].memsz;
+                rz_segs[s].file_size = mod->segments[s].filesz;
+                rz_segs[s].elf_flags = mod->segments[s].elf_flags;
+            }
+            uint64_t eh_off = (mod->eh_frame_hdr_addr >= mod->base_addr)
+                            ? (mod->eh_frame_hdr_addr - mod->base_addr) : 0ULL;
+            CpuRedZoneStats rz_st;
+            if (!cpu_red_zone_patch_module(&ctx->red_zone, mod->name,
+                                           (uint8_t *)(uintptr_t)mod->base_addr,
+                                           mod->mapped_size,
+                                           rz_segs, mod->segment_count,
+                                           eh_off, mod->eh_frame_hdr_size,
+                                           &rz_st)) {
+                LOG_WARN_MSG(LOG_CAT_LOADER, "RedZone patch failed for %s", mod->name);
+            } else {
+                ctx->stats.red_zone_total.functions_scanned += rz_st.functions_scanned;
+                ctx->stats.red_zone_total.red_zone_functions += rz_st.red_zone_functions;
+                ctx->stats.red_zone_total.accesses_patched += rz_st.accesses_patched;
+                ctx->stats.red_zone_total.jumps_emitted += rz_st.jumps_emitted;
+                ctx->stats.red_zone_total.neighbours_moved += rz_st.neighbours_moved;
+                ctx->stats.red_zone_total.accesses_left += rz_st.accesses_left;
+                ctx->stats.red_zone_total.skipped_calls += rz_st.skipped_calls;
+                ctx->stats.red_zone_total.skipped_indirect += rz_st.skipped_indirect;
+                ctx->stats.red_zone_total.skipped_lsda += rz_st.skipped_lsda;
+                ctx->stats.red_zone_total.skipped_undecodable += rz_st.skipped_undecodable;
             }
         }
 
@@ -1157,6 +1223,16 @@ static void *watchdog_thread_fn(void *arg) {
         }
         plat_mutex_unlock(&wa->ctx->pm4_dump_lock);
     }
+    if (wa->ctx->bbgpu) {
+        bbgpu_bridge_shutdown(wa->ctx->bbgpu);
+    }
+    fflush(stdout);
+    fflush(stderr);
+#ifdef _WIN32
+    if (wa->ctx->bbgpu) {
+        TerminateProcess(GetCurrentProcess(), 0u);
+    }
+#endif
     _Exit(0);
 }
 
@@ -1355,6 +1431,7 @@ void runtime_destroy(RuntimeContext *ctx) {
         cpu_patch_stats_destroy(&ctx->sse4a_patches[i]);
     }
 
+    cpu_red_zone_destroy(&ctx->red_zone);
     modmgr_destroy(&ctx->modmgr);
     nid_registry_destroy(&ctx->registry);
     hle_video_out_destroy(&ctx->video_out);

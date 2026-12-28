@@ -447,8 +447,29 @@ static void test_runtime_variant2_tls_offset(void) {
     runtime_destroy(&rt);
 }
 
+static int dummy_override_a(void) { return 1; }
+static int dummy_override_b(void) { return 2; }
+
+static void test_nid_override(void) {
+    NidRegistry reg;
+    TEST_CHECK(nid_registry_init(&reg, 64));
+    TEST_CHECK(nid_registry_register(&reg, "libSceGnmDriver", "libSceGnmDriver",
+                                     "TESTNID0001", "orig_fn", (void *)&dummy_override_a, NID_SYM_HLE));
+    const char *rname = NULL;
+    TEST_CHECK(nid_registry_resolve(&reg, "libSceGnmDriver", "libSceGnmDriver",
+                                    "TESTNID0001", &rname) == (void *)&dummy_override_a);
+    TEST_CHECK(nid_registry_register_override(&reg, "libSceGnmDriver", "libSceGnmDriver",
+                                              "TESTNID0001", "bbgpu:orig_fn",
+                                              (void *)&dummy_override_b, NID_SYM_HLE));
+    TEST_CHECK(nid_registry_resolve(&reg, "libSceGnmDriver", "libSceGnmDriver",
+                                    "TESTNID0001", &rname) == (void *)&dummy_override_b);
+    TEST_CHECK(rname != NULL && strcmp(rname, "bbgpu:orig_fn") == 0);
+    nid_registry_destroy(&reg);
+}
+
 int main(void) {
     log_init(LOG_INFO, false);
+    test_nid_override();
     test_cpu_fs_helpers();
     test_runtime_gs_veh_and_vfs();
     test_runtime_variant2_tls_offset();

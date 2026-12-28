@@ -3,6 +3,7 @@
 #include "core/log.h"
 #include "core/platform.h"
 #include "core/tracy_bridge.h"
+#include "gpu/bbgpu_bridge.h"
 #include "gpu/renderdoc_bridge.h"
 #include "gpu/video_core.h"
 #include "gpu/vk_context.h"
@@ -14,6 +15,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 static bool parse_stage(const char *s, RuntimeBootStage *out) {
     if (strcmp(s, "link") == 0)  { *out = RUNTIME_STAGE_LINK_ONLY; return true; }
@@ -28,6 +33,12 @@ static bool parse_log_level(const char *s, LogLevel *out) {
     if (strcmp(s, "info") == 0)  { *out = LOG_INFO;  return true; }
     if (strcmp(s, "warn") == 0)  { *out = LOG_WARN;  return true; }
     if (strcmp(s, "error") == 0) { *out = LOG_ERROR; return true; }
+    return false;
+}
+
+static bool parse_renderer(const char *s, RuntimeRendererBackend *out) {
+    if (strcmp(s, "bbgpu") == 0)  { *out = RUNTIME_RENDERER_BBGPU; return true; }
+    if (strcmp(s, "native") == 0) { *out = RUNTIME_RENDERER_NATIVE; return true; }
     return false;
 }
 
@@ -291,7 +302,8 @@ int main(int argc, char **argv) {
                 "Usage: %s <ps4_game_dir> [--user-dir <dir>] "
                 "[--stage link|libc|prx|eboot] [--log debug|info|warn|error] "
                 "[--timeout-ms <ms>] [--dump-pm4 <path>] [--dump-frame <path.ppm>] "
-                "[--dump-frame-index <N>] [--auto-press-flip <N>] [--gpu] [--window] [--no-fs-patch]\n"
+                "[--dump-frame-index <N>] [--auto-press-flip <N>] [--gpu] [--window] [--no-fs-patch] [--no-red-zone-patch]\n"
+                "Renderer   : [--renderer bbgpu|native] [--bbgpu-dll <path>] (default: bbgpu; env MLB17_RENDERER)\n"
                 "Diagnostics: [--profile off|light|full] [--diag-dir <dir>] [--trace-out <path.json>] "
                 "[--diag-interval-ms <ms>] [--vk-validation] [--no-vk-validation] [--vk-gpu-validation] "
                 "[--rdoc-capture-frame <N>] [--rdoc-capture-count <K>]\n",
@@ -306,6 +318,17 @@ int main(int argc, char **argv) {
     LogLevel log_level = LOG_INFO;
     bool use_window = false;
     bool use_gpu = false;
+    RuntimeRendererBackend renderer = RUNTIME_RENDERER_BBGPU;
+    bool renderer_explicit = false;
+    const char *bbgpu_dll_path = NULL;
+    const char *env_renderer = getenv("MLB17_RENDERER");
+    if (env_renderer && env_renderer[0]) {
+        if (!parse_renderer(env_renderer, &renderer)) {
+            fprintf(stderr, "Invalid MLB17_RENDERER value: %s (expected bbgpu|native)\n", env_renderer);
+            return 2;
+        }
+        renderer_explicit = true;
+    }
     const char *dump_frame_path = NULL;
     uint64_t dump_frame_index = 30u;
     uint64_t auto_press_flip = 0u;
@@ -370,8 +393,18 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[i], "--window") == 0) {
             use_window = true;
             use_gpu = true;
+        } else if (strcmp(argv[i], "--renderer") == 0 && i + 1 < argc) {
+            if (!parse_renderer(argv[++i], &renderer)) {
+                fprintf(stderr, "Invalid --renderer value: %s (expected bbgpu|native)\n", argv[i]);
+                return 2;
+            }
+            renderer_explicit = true;
+        } else if (strcmp(argv[i], "--bbgpu-dll") == 0 && i + 1 < argc) {
+            bbgpu_dll_path = argv[++i];
         } else if (strcmp(argv[i], "--no-fs-patch") == 0) {
             cfg.patch_fs_to_gs = false;
+        } else if (strcmp(argv[i], "--no-red-zone-patch") == 0) {
+            cfg.patch_red_zone = false;
         } else {
             fprintf(stderr, "Unknown argument: %s\n", argv[i]);
             return 2;
@@ -397,6 +430,32 @@ int main(int argc, char **argv) {
         rdoc_set_capture_template(rdoc_tmpl);
     }
 
+    if (use_gpu && dump_frame_path && !renderer_explicit) {
+        renderer = RUNTIME_RENDERER_NATIVE;
+        fprintf(stderr, "[INFO] --dump-frame requires native renderer; using --renderer native\n");
+    }
+
+    BbGpuBridge bbgpu;
+    memset(&bbgpu, 0, sizeof(bbgpu));
+    bool use_bbgpu = false;
+    if (use_gpu && renderer == RUNTIME_RENDERER_BBGPU) {
+        char load_err[512];
+        if (bbgpu_bridge_load(&bbgpu, bbgpu_dll_path, load_err, sizeof(load_err))) {
+            use_bbgpu = true;
+        } else if (renderer_explicit) {
+            fprintf(stderr, "[ERROR] Requested --renderer bbgpu failed to load: %s\n", load_err);
+            diag_flush_outputs();
+            diag_shutdown();
+            return 1;
+        } else {
+            fprintf(stderr, "[WARN] bbgpu unavailable (%s); falling back to built-in native renderer.\n"
+                            "       Run scripts\\build_bbgpu.ps1 to build bbgpu.dll, or pass --renderer native.\n",
+                    load_err);
+            renderer = RUNTIME_RENDERER_NATIVE;
+        }
+    }
+    bool use_native_gpu = use_gpu && !use_bbgpu;
+
     VkContext vk;
     memset(&vk, 0, sizeof(vk));
     VideoCore *vc = NULL;
@@ -404,8 +463,8 @@ int main(int argc, char **argv) {
     memset(&sdl_audio, 0, sizeof(sdl_audio));
     char pipe_cache_path[700];
     pipe_cache_path[0] = '\0';
-    if (use_gpu) {
-        if (!vk_ctx_init_ex(&vk, !use_window, "MLB The Show 17 (compat)", 1280, 720, &vk_opts)) {
+    if (use_native_gpu) {
+        if (!vk_ctx_init_ex(&vk, !use_window, "MLB The Show 17 (compat - native)", 1280, 720, &vk_opts)) {
             fprintf(stderr, "vk_ctx_init failed\n");
             diag_flush_outputs();
             diag_shutdown();
@@ -437,13 +496,31 @@ int main(int argc, char **argv) {
         hle_audio_set_backend(NULL);
         sdl_audio_destroy(&sdl_audio);
         if (vc) vc_destroy(vc);
-        if (use_gpu) vk_ctx_destroy(&vk);
+        if (use_native_gpu) vk_ctx_destroy(&vk);
         return 1;
+    }
+
+    if (use_bbgpu) {
+        if (!bbgpu_bridge_init(&bbgpu, &rt,
+                               "MLB The Show 17 (bbgpu)",
+                               "CUSA06387",
+                               cfg.user_data_dir,
+                               0x04008001u,
+                               1280, 720)) {
+            fprintf(stderr, "[ERROR] bbgpu_bridge_init failed\n");
+            runtime_destroy(&rt);
+            hle_audio_set_backend(NULL);
+            sdl_audio_destroy(&sdl_audio);
+            diag_flush_outputs();
+            diag_shutdown();
+            return 1;
+        }
+        runtime_attach_bbgpu(&rt, &bbgpu);
     }
 
     FlipCtx flip_ctx = {
         .rt = &rt,
-        .vk = use_gpu ? &vk : NULL,
+        .vk = use_native_gpu ? &vk : NULL,
         .vc = vc,
         .dump_frame_path = dump_frame_path,
         .dump_frame_index = dump_frame_index,
@@ -462,7 +539,7 @@ int main(int argc, char **argv) {
         vc_set_mapping_callback(vc, runtime_is_guest_mapped, &rt);
         vc_attach_pm4(vc, &rt.pm4);
     }
-    if (use_gpu) {
+    if (use_native_gpu) {
         hle_video_out_set_flip_callback(&rt.video_out, on_video_out_flip, &flip_ctx);
         if (use_window) {
             (void)vk_ctx_present_rgba8(&vk, NULL, 0, 0, 0);
@@ -485,20 +562,25 @@ int main(int argc, char **argv) {
            cfg.patch_fs_to_gs ? 1 : 0);
     printf("VFS        : /app0=%s (RO), user_dir=%s (RW)\n",
            cfg.game_dir, cfg.user_data_dir);
+    printf("Renderer   : %s\n",
+           use_bbgpu ? "bbgpu (shadPS4/ChronoRixun) [default; pass --renderer native to switch]"
+         : use_native_gpu ? "native (built-in VideoCore)"
+         : "headless (no GPU)");
     printf("Diag       : mode=%s dir=%s tracy=%d vvl=%d rdoc=%d\n",
            diag_mode_name(diag_get_mode()),
            diag_cfg.output_dir,
            mlb17_tracy_is_compiled() ? 1 : 0,
-           (use_gpu && vk.caps.validation_enabled) ? 1 : 0,
+           (use_native_gpu && vk.caps.validation_enabled) ? 1 : 0,
            rdoc_is_available() ? 1 : 0);
 
     if (!runtime_prepare_modules(&rt)) {
         fprintf(stderr, "runtime_prepare_modules failed\n");
+        if (use_bbgpu) bbgpu_bridge_shutdown(&bbgpu);
         runtime_destroy(&rt);
         hle_audio_set_backend(NULL);
         sdl_audio_destroy(&sdl_audio);
         if (vc) vc_destroy(vc);
-        if (use_gpu) vk_ctx_destroy(&vk);
+        if (use_native_gpu) vk_ctx_destroy(&vk);
         return 1;
     }
 
@@ -514,7 +596,47 @@ int main(int argc, char **argv) {
     fflush(stdout);
 
     int rc = 0;
-    if (use_window) {
+    if (use_window && use_bbgpu) {
+        GuestMainArgs ga = {
+            .rt = &rt,
+            .max_stage = cfg.max_stage,
+            .rc = -1,
+            .done = false
+        };
+        PlatThread guest_thread;
+        if (!plat_thread_create(&guest_thread, guest_main_thread_fn, &ga)) {
+            fprintf(stderr, "Failed to create guest_main thread\n");
+            bbgpu_bridge_shutdown(&bbgpu);
+            runtime_destroy(&rt);
+            hle_audio_set_backend(NULL);
+            sdl_audio_destroy(&sdl_audio);
+            return 1;
+        }
+        while (!atomic_load_explicit(&ga.done, memory_order_acquire)) {
+            if (bbgpu_bridge_window_closed(&bbgpu)) {
+                fprintf(stderr, "\n[INFO] bbgpu window closed while guest still running; flushing cache and exiting...\n");
+                bbgpu_bridge_shutdown(&bbgpu);
+                diag_flush_outputs();
+                fflush(stdout);
+                fflush(stderr);
+#ifdef _WIN32
+                TerminateProcess(GetCurrentProcess(), 0u);
+#endif
+                _Exit(0);
+            }
+            if (bbgpu_bridge_overlay_captures_input(&bbgpu)) {
+                hle_pad_set_state(0u, 128u, 128u, 128u, 128u, 0u, 0u);
+            } else {
+                BbGpuPadState ps;
+                if (bbgpu_bridge_poll_pad(&bbgpu, &ps)) {
+                    hle_pad_set_state(ps.buttons, ps.lx, ps.ly, ps.rx, ps.ry, ps.l2, ps.r2);
+                }
+            }
+            plat_sleep_ns(4000000ULL);
+        }
+        (void)plat_thread_join(&guest_thread, NULL);
+        rc = ga.rc;
+    } else if (use_window) {
         (void)vk_ctx_poll_events(&vk);
         GuestMainArgs ga = {
             .rt = &rt,
@@ -553,6 +675,9 @@ int main(int argc, char **argv) {
                 } else {
                     runtime_dump_live_threads(&rt, stderr);
                 }
+                if (pipe_cache_path[0] != '\0') {
+                    (void)vk_ctx_save_pipeline_cache(&vk, pipe_cache_path);
+                }
                 diag_flush_outputs();
                 fflush(stderr);
                 _Exit(0);
@@ -582,13 +707,16 @@ int main(int argc, char **argv) {
            rt.stats.ffmpeg_initialized ? 1 : 0,
            rt.stats.eboot_entered ? 1 : 0,
            rc);
-    printf("VEH Stats  : fs_emulated=%llu sse4a_emulated=%llu vmem_faults=%llu "
-           "bss_faults=%llu unhandled_faults=%llu\n",
+    printf("VEH Stats  : fs_emulated=%llu sse4a_emulated=%llu vmem_faults=%llu gpu_faults=%llu "
+           "bss_faults=%llu unhandled_faults=%llu rz_kept=%llu rz_unprot=%llu\n",
            (unsigned long long)atomic_load(&rt.stats.veh_fs_emulated),
            (unsigned long long)atomic_load(&rt.stats.veh_sse4a_emulated),
            (unsigned long long)atomic_load(&rt.stats.veh_vmem_faults),
+           (unsigned long long)atomic_load(&rt.stats.veh_gpu_faults),
            (unsigned long long)atomic_load(&rt.stats.veh_bss_faults),
-           (unsigned long long)atomic_load(&rt.stats.veh_unhandled_faults));
+           (unsigned long long)atomic_load(&rt.stats.veh_unhandled_faults),
+           (unsigned long long)atomic_load(&rt.red_zone.faults_kept),
+           (unsigned long long)atomic_load(&rt.red_zone.unprotected_faults));
     printf("PM4 Stats  : pkts=%llu draws=%llu dispatches=%llu eop=%llu eos=%llu "
            "wdata=%llu ib=%llu acquire=%llu unknown=%llu\n",
            (unsigned long long)rt.pm4.stats.packets,
@@ -609,11 +737,20 @@ int main(int argc, char **argv) {
     }
     diag_shutdown();
 
+    if (use_bbgpu) {
+        bbgpu_bridge_shutdown(&bbgpu);
+        fflush(stdout);
+        fflush(stderr);
+#ifdef _WIN32
+        TerminateProcess(GetCurrentProcess(), (UINT)((rc == 0) ? 0 : 1));
+#endif
+        _Exit((rc == 0) ? 0 : 1);
+    }
     runtime_destroy(&rt);
     hle_audio_set_backend(NULL);
     sdl_audio_destroy(&sdl_audio);
     if (vc) vc_destroy(vc);
-    if (use_gpu) {
+    if (use_native_gpu) {
         if (pipe_cache_path[0] != '\0') {
             (void)vk_ctx_save_pipeline_cache(&vk, pipe_cache_path);
         }

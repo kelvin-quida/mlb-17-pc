@@ -2,6 +2,7 @@
 build/
 dist/
 out/
+third_party/bbgpu_src/
 .vs/
 *.obj
 *.o

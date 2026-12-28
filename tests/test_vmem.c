@@ -3,6 +3,29 @@
 #include "hle/vmem.h"
 #include "test_check.h"
 
+typedef struct GpuHookStats {
+    uint32_t map_calls;
+    uint32_t unmap_calls;
+    uintptr_t last_map_addr;
+    uint64_t last_map_size;
+    uintptr_t last_unmap_addr;
+    uint64_t last_unmap_size;
+} GpuHookStats;
+
+static void test_gpu_on_map(uintptr_t addr, uint64_t size, void *udata) {
+    GpuHookStats *st = (GpuHookStats *)udata;
+    st->map_calls++;
+    st->last_map_addr = addr;
+    st->last_map_size = size;
+}
+
+static void test_gpu_on_unmap(uintptr_t addr, uint64_t size, void *udata) {
+    GpuHookStats *st = (GpuHookStats *)udata;
+    st->unmap_calls++;
+    st->last_unmap_addr = addr;
+    st->last_unmap_size = size;
+}
+
 int main(void) {
     log_init(LOG_INFO, false);
     VmemManager vm;
@@ -114,6 +137,46 @@ int main(void) {
     TEST_CHECK(hle_munmap(&vm, tls_addr, 65536) == ORBIS_OK);
     TEST_CHECK(atomic_load(&vm.mapping_gen) > gen_before_unmap);
     TEST_CHECK(!hle_vmem_is_mapped(&vm, (uintptr_t)tls_addr, 65536));
+
+    /* GPU page-tracking hooks: replay + map/unmap + region + clamp + gpu_protect + write_backing */
+    GpuHookStats ghs = { 0 };
+    hle_vmem_set_gpu_hooks(&vm, test_gpu_on_map, test_gpu_on_unmap, NULL, &ghs);
+    TEST_CHECK(ghs.map_calls >= 1u);
+
+    uint32_t pre_maps = ghs.map_calls;
+    void *gp_addr = NULL;
+    TEST_CHECK(hle_map_flexible_memory(&vm, &gp_addr, 131072,
+                                       ORBIS_PROT_CPU_READ | ORBIS_PROT_CPU_WRITE,
+                                       "gpu_hook_test") == ORBIS_OK);
+    TEST_CHECK(ghs.map_calls == pre_maps + 1u);
+    TEST_CHECK(ghs.last_map_addr == (uintptr_t)gp_addr && ghs.last_map_size == 131072);
+
+    uintptr_t rs = 0, re = 0;
+    bool rm = false;
+    TEST_CHECK(hle_vmem_region(&vm, (uintptr_t)gp_addr + 4096, &rs, &re, &rm));
+    TEST_CHECK(rm && rs == (uintptr_t)gp_addr && re == (uintptr_t)gp_addr + 131072);
+    TEST_CHECK(hle_vmem_clamp(&vm, (uintptr_t)gp_addr + 65536, 131072) == 65536);
+
+    /* Demand-paged gpu_protect commits reserved pages safely before VirtualProtect. */
+    hle_vmem_set_demand_paging(&vm, true);
+    void *dp_gp = NULL;
+    TEST_CHECK(hle_map_flexible_memory(&vm, &dp_gp, 65536,
+                                       ORBIS_PROT_CPU_READ | ORBIS_PROT_CPU_WRITE,
+                                       "gpu_dp_test") == ORBIS_OK);
+    hle_vmem_gpu_protect(&vm, (uintptr_t)dp_gp, 65536, true, false);
+    const uint32_t wb_val = 0x13579BDFu;
+    TEST_CHECK(hle_vmem_write_backing(&vm, (uintptr_t)dp_gp, &wb_val, sizeof(wb_val)));
+    TEST_CHECK(*(const uint32_t *)dp_gp == wb_val);
+    hle_vmem_gpu_protect(&vm, (uintptr_t)dp_gp, 65536, true, true);
+    *(uint32_t *)dp_gp = 0x2468ACE0u;
+    TEST_CHECK(*(const uint32_t *)dp_gp == 0x2468ACE0u);
+    hle_vmem_set_demand_paging(&vm, false);
+
+    uint32_t pre_unmaps = ghs.unmap_calls;
+    TEST_CHECK(hle_munmap(&vm, dp_gp, 65536) == ORBIS_OK);
+    TEST_CHECK(hle_munmap(&vm, gp_addr, 131072) == ORBIS_OK);
+    TEST_CHECK(ghs.unmap_calls == pre_unmaps + 2u);
+    hle_vmem_set_gpu_hooks(&vm, NULL, NULL, NULL, NULL);
 
     /* Cleanup */
     TEST_CHECK(hle_munmap(&vm, addr1, 2 * 1024 * 1024) == ORBIS_OK);

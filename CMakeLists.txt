@@ -173,10 +173,11 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/loader/self_elf.c")
     target_link_libraries(mlb17_loader PUBLIC mlb17_core)
 endif()
 
-# CPU feature detection & Zydis SSE4a patcher library
+# CPU feature detection & Zydis SSE4a / Red Zone patcher library
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/cpu/cpu_patch.c" AND TARGET Zydis)
     add_library(mlb17_cpu STATIC
         src/cpu/cpu_patch.c
+        src/cpu/red_zone.c
     )
     target_include_directories(mlb17_cpu PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_link_libraries(mlb17_cpu PUBLIC mlb17_core Zydis)
@@ -186,6 +187,7 @@ endif()
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/runtime.c" AND TARGET mlb17_cpu)
     add_library(mlb17_runtime STATIC
         src/runtime/runtime.c
+        src/gpu/bbgpu_bridge.c
     )
     target_include_directories(mlb17_runtime PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_link_libraries(mlb17_runtime PUBLIC mlb17_hle mlb17_cpu mlb17_loader mlb17_core)
@@ -272,6 +274,14 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/mlb17_run.c" AND TARGET mlb17_runti
         target_link_options(mlb17-run PRIVATE "SHELL:-Xlinker /STACK:4194304,4194304")
     endif()
     mlb17_copy_runtime_dlls(mlb17-run)
+    if(WIN32 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/build/bbgpu/runtime/bbgpu.dll")
+        add_custom_command(TARGET mlb17-run POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_directory
+                "${CMAKE_CURRENT_SOURCE_DIR}/build/bbgpu/runtime"
+                "$<TARGET_FILE_DIR:mlb17-run>/bbgpu"
+            VERBATIM
+        )
+    endif()
 endif()
 
 # Automated tests

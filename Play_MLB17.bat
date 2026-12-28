@@ -14,5 +14,5 @@ if not exist "%EXE_PATH%" (
 )
 
 cd /d "%ROOT_DIR%build\windows-prod"
-"%EXE_PATH%" "%GAME_DIR%" --user-dir "%USER_DIR%" --stage eboot --window --timeout-ms 0
+"%EXE_PATH%" "%GAME_DIR%" --user-dir "%USER_DIR%" --stage eboot --window --timeout-ms 0 %*
 pause

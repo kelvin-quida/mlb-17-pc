@@ -62,6 +62,16 @@ bool nid_registry_register(NidRegistry *reg,
                            void *address,
                            uint32_t flags);
 
+/* Registers or updates an existing (module, library, nid) entry in-place.
+ * Returns false on invalid arguments or OOM. */
+bool nid_registry_register_override(NidRegistry *reg,
+                                    const char *module,
+                                    const char *library,
+                                    const char *nid,
+                                    const char *name,
+                                    void *address,
+                                    uint32_t flags);
+
 bool nid_registry_register_by_name(NidRegistry *reg,
                                    const char *module,
                                    const char *library,

@@ -2,6 +2,8 @@
 #define MLB17_RUNTIME_H
 
 #include "cpu/cpu_patch.h"
+#include "cpu/red_zone.h"
+#include "gpu/bbgpu_bridge.h"
 #include "gpu/pm4.h"
 #include "hle/gnm_driver.h"
 #include "hle/vfs.h"
@@ -45,6 +47,7 @@ typedef struct RuntimeConfig {
     uint32_t timeout_ms;
     bool patch_fs_to_gs;
     bool patch_sse4a;
+    bool patch_red_zone;
     bool enable_veh;
     RuntimeBootStage max_stage;
 } RuntimeConfig;
@@ -53,12 +56,14 @@ typedef struct RuntimeStats {
     CpuFeatures cpu;
     LinkPlanResult link;
     CpuFsPatchStats fs_patch_total;
+    CpuRedZoneStats red_zone_total;
     uint32_t gs_tcb_off;
     uint32_t gs_canary_off;
     bool gs_fast_path_verified;
     _Atomic uint64_t veh_fs_emulated;
     _Atomic uint64_t veh_sse4a_emulated;
     _Atomic uint64_t veh_vmem_faults;
+    _Atomic uint64_t veh_gpu_faults;
     _Atomic uint64_t veh_bss_faults;
     _Atomic uint64_t veh_unhandled_faults;
     bool libc_initialized;
@@ -82,6 +87,7 @@ typedef struct RuntimeContext {
     GnmDriverState gnm;
 
     CpuPatchStats sse4a_patches[MLB17_MAX_MODULES];
+    CpuRedZone red_zone;
 
     uint64_t main_tls_filesz;
     uint64_t main_tls_memsz;
@@ -105,6 +111,8 @@ typedef struct RuntimeContext {
     RuntimeWatchdogCallback watchdog_cb;
     void *watchdog_cb_udata;
 
+    BbGpuBridge *bbgpu;
+
     bool modules_prepared;
     bool initialized;
 } RuntimeContext;
@@ -124,6 +132,7 @@ uint64_t runtime_current_canary(void);
 void runtime_format_addr(const RuntimeContext *ctx, uint64_t addr, char *out, size_t cap);
 void runtime_dump_live_threads(RuntimeContext *ctx, FILE *fp);
 void runtime_set_watchdog_callback(RuntimeContext *ctx, RuntimeWatchdogCallback fn, void *udata);
+void runtime_attach_bbgpu(RuntimeContext *ctx, BbGpuBridge *br);
 bool runtime_is_guest_mapped(void *ctx, uintptr_t guest_addr, uint64_t size);
 PS4_ABI void runtime_unresolved_import_trap(void);
 
