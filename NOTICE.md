@@ -43,11 +43,12 @@ were audited from the following open-source projects:
 - **Zydis** (`third_party/zydis`, `v4.1.1`) — MIT License.
 - **Sirit** (`third_party/sirit`, `ea1c8221`) — BSD-3-Clause License.
 - **VulkanMemoryAllocator** (AMD GPUOpen, via Vulkan SDK) — MIT License.
+- **LibAtrac9** (`third_party/LibAtrac9`, ATRAC9 audio decoder) — MIT License.
+- **minimp3** (`third_party/minimp3`, MP3 audio decoder) — CC0 / Public Domain.
+- **stb_image** (`third_party/stb/stb_image.h`, PNG/JPEG decoding) — Public Domain / MIT License.
 
 ## Planned Future Integrations
 
-- **LibAtrac9** (ATRAC9 audio decoder) — MIT
-- **stb_image** (PNG/JPEG decoding) — Public Domain / MIT
 - **miniz** (compression) — MIT
 - **xxHash** (fast hashing) — BSD-2-Clause
 - **gcn** headers / full `shadPS4` shader recompiler passes — GPL-2.0-or-later
