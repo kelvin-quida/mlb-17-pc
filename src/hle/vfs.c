@@ -1,4 +1,5 @@
 #include "hle/vfs.h"
+#include "core/diag.h"
 #include "core/log.h"
 #include "core/orbis_error.h"
 
@@ -210,7 +211,10 @@ int32_t hle_vfs_open(VfsContext *vfs, const char *guest_path, int32_t flags, int
     if (flags & ORBIS_O_APPEND) hflags |= O_APPEND;
 
     int hfd = vfs_open_raw(host_path, hflags, 0644);
-    if (hfd < 0) return orbis_kernel_err_from_host(errno);
+    if (hfd < 0) {
+        diag_io_record_vfs(DIAG_VFS_OPEN, guest_path, 0u, 0u, true, false);
+        return orbis_kernel_err_from_host(errno);
+    }
 
     plat_mutex_lock(&vfs->lock);
     for (int32_t i = 3; i < (int32_t)VFS_MAX_FDS; ++i) {
@@ -221,6 +225,7 @@ int32_t hle_vfs_open(VfsContext *vfs, const char *guest_path, int32_t flags, int
             strncpy(vfs->fds[i].guest_path, guest_path, sizeof(vfs->fds[i].guest_path) - 1);
             vfs->stats.opens++;
             plat_mutex_unlock(&vfs->lock);
+            diag_io_record_vfs(DIAG_VFS_OPEN, guest_path, 0u, 0u, false, false);
             return i;
         }
     }
@@ -259,13 +264,19 @@ int64_t hle_vfs_read(VfsContext *vfs, int32_t fd, void *buf, uint64_t size) {
         return ORBIS_KERNEL_ERROR_EBADF;
     }
     int hfd = vfs->fds[fd].host_fd;
+    char gpath[128];
+    strncpy(gpath, vfs->fds[fd].guest_path, sizeof(gpath) - 1);
+    gpath[sizeof(gpath) - 1] = '\0';
     plat_mutex_unlock(&vfs->lock);
+    uint64_t dt0 = diag_is_enabled() ? plat_time_ns() : 0u;
     int n = vfs_read_raw(hfd, buf, (unsigned int)size);
+    uint64_t io_ns = dt0 ? (plat_time_ns() - dt0) : 0u;
     if (n < 0) {
         int err = errno;
         plat_mutex_lock(&vfs->lock);
         vfs->stats.read_errors++;
         plat_mutex_unlock(&vfs->lock);
+        diag_io_record_vfs(DIAG_VFS_READ, gpath, 0u, io_ns, true, false);
         LOG_WARN_MSG(LOG_CAT_VFS,
                      "hle_vfs_read(fd=%d buf=%p size=%llu) failed: errno=%d",
                      fd, buf, (unsigned long long)size, err);
@@ -275,6 +286,7 @@ int64_t hle_vfs_read(VfsContext *vfs, int32_t fd, void *buf, uint64_t size) {
     vfs->stats.reads++;
     vfs->stats.read_bytes += (uint64_t)n;
     plat_mutex_unlock(&vfs->lock);
+    diag_io_record_vfs(DIAG_VFS_READ, gpath, (uint64_t)n, io_ns, false, false);
     return (int64_t)n;
 }
 
@@ -288,6 +300,10 @@ int64_t hle_vfs_pread(VfsContext *vfs, int32_t fd, void *buf, uint64_t size, int
         return ORBIS_KERNEL_ERROR_EBADF;
     }
     int hfd = vfs->fds[fd].host_fd;
+    char gpath[128];
+    strncpy(gpath, vfs->fds[fd].guest_path, sizeof(gpath) - 1);
+    gpath[sizeof(gpath) - 1] = '\0';
+    uint64_t dt0 = diag_is_enabled() ? plat_time_ns() : 0u;
     int64_t saved = (int64_t)vfs_lseek_raw(hfd, 0, SEEK_CUR);
     int64_t res = -1;
     int err = 0;
@@ -305,6 +321,8 @@ int64_t hle_vfs_pread(VfsContext *vfs, int32_t fd, void *buf, uint64_t size, int
         vfs->stats.pread_errors++;
     }
     plat_mutex_unlock(&vfs->lock);
+    uint64_t io_ns = dt0 ? (plat_time_ns() - dt0) : 0u;
+    diag_io_record_vfs(DIAG_VFS_PREAD, gpath, res >= 0 ? (uint64_t)res : 0u, io_ns, res < 0, false);
     if (res < 0) {
         LOG_WARN_MSG(LOG_CAT_VFS,
                      "hle_vfs_pread(fd=%d buf=%p size=%llu off=%lld) failed: errno=%d",

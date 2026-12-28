@@ -1,4 +1,5 @@
 #include "loader/linker.h"
+#include "core/diag.h"
 #include "core/log.h"
 
 #include <stdio.h>
@@ -214,6 +215,12 @@ static LinkerError apply_reloc_array(ModuleManager *mgr,
             }
 
             if (!resolved_ok) {
+                diag_api_record_missing(mod->name,
+                                        sym->has_nid ? sym->module : "<none>",
+                                        sym->has_nid ? sym->library : "<none>",
+                                        sym->has_nid ? sym->nid : "<non-nid>",
+                                        r->offset,
+                                        is_weak);
                 if (is_weak) {
                     sym_addr = 0;
                     stats->weak_zero_count++;

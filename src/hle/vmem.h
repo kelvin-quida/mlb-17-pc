@@ -73,6 +73,7 @@ typedef struct VmemManager {
     bool demand_paging;
     _Atomic uint64_t demand_faults;
     _Atomic uint64_t demand_committed_bytes;
+    _Atomic uint64_t mapping_gen;
     bool initialized;
 } VmemManager;
 

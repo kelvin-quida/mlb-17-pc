@@ -1,8 +1,10 @@
 #include "hle/video_out.h"
+#include "core/diag.h"
 #include "core/log.h"
 #include "core/orbis_error.h"
 #include "core/platform.h"
 #include "core/profiler.h"
+#include "core/tracy_bridge.h"
 
 #include <string.h>
 
@@ -79,6 +81,8 @@ int32_t hle_video_out_do_flip(int32_t handle, int32_t buffer_idx, int64_t flip_a
     if (cb) {
         cb(cb_udata, handle, buffer_idx, &slot_copy, flip_arg);
     }
+    diag_frame_end(p->flip_count);
+    MLB17_TRACY_FRAME_MARK("VideoOutFlip");
     if (eq) {
         (void)hle_equeue_trigger_user_event(eq, eid, udata);
     }
@@ -292,6 +296,7 @@ static PS4_ABI int32_t vo_set_flip_rate(int32_t handle, int32_t rate) {
     VideoOutPort *p = get_port(handle);
     if (!p) { plat_mutex_unlock(&g_vo->lock); return ORBIS_VIDEO_OUT_ERROR_INVALID_HANDLE; }
     p->flip_rate = rate;
+    diag_timing_set_flip_rate(rate);
     plat_mutex_unlock(&g_vo->lock);
     return ORBIS_OK;
 }

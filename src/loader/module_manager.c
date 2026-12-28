@@ -29,13 +29,11 @@ void modmgr_set_demand_page_bss(ModuleManager *mgr, bool enabled) {
     mgr->demand_page_bss = enabled;
 }
 
-bool modmgr_handle_page_fault(const ModuleManager *mgr, uintptr_t fault_addr, bool is_write) {
-    (void)is_write;
-    if (!mgr || !mgr->demand_page_bss) return false;
+static _Thread_local uintptr_t tl_bss_race_page = 0;
+static _Thread_local uint32_t tl_bss_race_streak = 0;
 
-    PlatVmRegionInfo vi;
-    if (!plat_vm_query((const void *)fault_addr, &vi)) return false;
-    if (vi.committed || !vi.reserved) return false;
+bool modmgr_handle_page_fault(const ModuleManager *mgr, uintptr_t fault_addr, bool is_write) {
+    if (!mgr || !mgr->demand_page_bss) return false;
 
     for (size_t i = 0; i < mgr->module_count; ++i) {
         const LoadedModule *m = &mgr->modules[i];
@@ -49,13 +47,35 @@ bool modmgr_handle_page_fault(const ModuleManager *mgr, uintptr_t fault_addr, bo
             uint64_t seg_start = plat_align_down(seg->vaddr, MLB17_HOST_PAGE_SIZE);
             uint64_t seg_end = plat_align_up(seg->vaddr + seg->memsz, MLB17_HOST_PAGE_SIZE);
             if (rel >= seg_start && rel < seg_end) {
+                PlatVmRegionInfo vi;
+                if (!plat_vm_query((const void *)fault_addr, &vi)) return false;
+                if (vi.committed) {
+                    bool perm_ok = is_write ? ((vi.prot & PLAT_PROT_WRITE) != 0)
+                                            : ((vi.prot & PLAT_PROT_READ) != 0);
+                    if (!perm_ok) return false;
+                    uintptr_t page = fault_addr & ~(uintptr_t)(MLB17_HOST_PAGE_SIZE - 1u);
+                    if (page == tl_bss_race_page) {
+                        if (++tl_bss_race_streak > 8u) return false;
+                    } else {
+                        tl_bss_race_page = page;
+                        tl_bss_race_streak = 1u;
+                    }
+                    return true;
+                }
+                if (!vi.reserved) return false;
+
                 uint64_t chunk_start = plat_align_down(rel, MLB17_PS4_PAGE_SIZE);
                 if (chunk_start < seg_start) chunk_start = seg_start;
                 uint64_t chunk_end = chunk_start + MLB17_PS4_PAGE_SIZE;
                 if (chunk_end > seg_end) chunk_end = seg_end;
-                return plat_vm_commit((void *)(uintptr_t)(m->base_addr + chunk_start),
-                                      (size_t)(chunk_end - chunk_start),
-                                      PLAT_PROT_READ | PLAT_PROT_WRITE);
+                if (plat_vm_commit((void *)(uintptr_t)(m->base_addr + chunk_start),
+                                   (size_t)(chunk_end - chunk_start),
+                                   PLAT_PROT_READ | PLAT_PROT_WRITE)) {
+                    tl_bss_race_page = 0;
+                    tl_bss_race_streak = 0;
+                    return true;
+                }
+                return false;
             }
         }
     }
@@ -272,7 +292,7 @@ bool modmgr_register_image(ModuleManager *mgr,
             mod->tls_module_id = slot;
             mod->tls_memsz = img->tls_memsz;
             mod->tls_filesz = img->tls_filesz;
-            mod->tls_align = (img->tls_align >= 16u) ? img->tls_align : 16u;
+            mod->tls_align = (img->tls_align > 0u) ? img->tls_align : 1u;
             if (map_memory && mod->base_addr != 0 && img->tls_filesz > 0) {
                 mod->tls_init_data = (const uint8_t *)(uintptr_t)(mod->base_addr + img->tls_vaddr);
             }

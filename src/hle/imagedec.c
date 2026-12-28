@@ -1,4 +1,5 @@
 #include "hle/imagedec.h"
+#include "core/diag.h"
 #include "core/orbis_error.h"
 #include "core/platform.h"
 
@@ -40,7 +41,9 @@ static PS4_ABI int32_t png_decode(void *handle, const void *in, uint32_t in_sz, 
     if (!handle || !in || !out || in_sz < 33 || out_sz == 0) return ORBIS_KERNEL_ERROR_EINVAL;
     OrbisImageInfo info;
     int32_t rc = png_parse_header((const uint8_t *)in, in_sz, &info);
-    if (rc != ORBIS_OK) return rc;
+    if (rc != ORBIS_OK) { diag_io_record_imagedec(true); return rc; }
+    diag_io_record_imagedec(true);
+    DIAG_API_TRACK("libScePngDec", "scePngDecDecode", DIAG_API_STUB, ORBIS_KERNEL_ERROR_ENOSYS);
     return ORBIS_KERNEL_ERROR_ENOSYS; /* Full IDAT inflate pending stb_image integration */
 }
 
@@ -79,28 +82,30 @@ static PS4_ABI int32_t jpg_decode(void *handle, const void *in, uint32_t in_sz, 
     if (!handle || !in || !out || in_sz < 4 || out_sz == 0) return ORBIS_KERNEL_ERROR_EINVAL;
     OrbisImageInfo info;
     int32_t rc = jpg_parse_header((const uint8_t *)in, in_sz, &info);
-    if (rc != ORBIS_OK) return rc;
+    if (rc != ORBIS_OK) { diag_io_record_imagedec(true); return rc; }
+    diag_io_record_imagedec(true);
+    DIAG_API_TRACK("libSceJpegDec", "sceJpegDecDecode", DIAG_API_STUB, ORBIS_KERNEL_ERROR_ENOSYS);
     return ORBIS_KERNEL_ERROR_ENOSYS; /* Full Huffman/IDCT decode pending stb_image integration */
 }
 
 size_t hle_register_imagedec_symbols(NidRegistry *reg) {
     if (!reg) return 0;
-    struct { const char *mod; const char *lib; const char *nid; const char *name; void *fn; } defs[] = {
-        { "libScePngDec", "libScePngDec", "-6srIGbLTIU", "scePngDecQueryMemorySize", (void *)&png_query_mem },
-        { "libScePngDec", "libScePngDec", "m0uW+8pFyaw", "scePngDecCreate",          (void *)&png_create },
-        { "libScePngDec", "libScePngDec", "QbD+eENEwo8", "scePngDecDelete",          (void *)&png_delete },
-        { "libScePngDec", "libScePngDec", "U6h4e5JRPaQ", "scePngDecParseHeader",     (void *)&png_parse_header },
-        { "libScePngDec", "libScePngDec", "WC216DD3El4", "scePngDecDecode",          (void *)&png_decode },
-        { "libSceJpegDec", "libSceJpegDec", "uNAUmANZMEw", "sceJpegDecQueryMemorySize", (void *)&jpg_query_mem },
-        { "libSceJpegDec", "libSceJpegDec", "JPh3Zgg0Zwc", "sceJpegDecCreate",          (void *)&jpg_create },
-        { "libSceJpegDec", "libSceJpegDec", "Hwh11+m5KoI", "sceJpegDecDelete",          (void *)&jpg_delete },
-        { "libSceJpegDec", "libSceJpegDec", "LSinoSQH790", "sceJpegDecParseHeader",     (void *)&jpg_parse_header },
-        { "libSceJpegDec", "libSceJpegDec", "1kzQRoWEgSA", "sceJpegDecDecode",          (void *)&jpg_decode },
+    struct { const char *mod; const char *lib; const char *nid; const char *name; void *fn; uint32_t extra; } defs[] = {
+        { "libScePngDec", "libScePngDec", "-6srIGbLTIU", "scePngDecQueryMemorySize", (void *)&png_query_mem, 0 },
+        { "libScePngDec", "libScePngDec", "m0uW+8pFyaw", "scePngDecCreate",          (void *)&png_create, 0 },
+        { "libScePngDec", "libScePngDec", "QbD+eENEwo8", "scePngDecDelete",          (void *)&png_delete, 0 },
+        { "libScePngDec", "libScePngDec", "U6h4e5JRPaQ", "scePngDecParseHeader",     (void *)&png_parse_header, 0 },
+        { "libScePngDec", "libScePngDec", "WC216DD3El4", "scePngDecDecode",          (void *)&png_decode, NID_SYM_STUB },
+        { "libSceJpegDec", "libSceJpegDec", "uNAUmANZMEw", "sceJpegDecQueryMemorySize", (void *)&jpg_query_mem, 0 },
+        { "libSceJpegDec", "libSceJpegDec", "JPh3Zgg0Zwc", "sceJpegDecCreate",          (void *)&jpg_create, 0 },
+        { "libSceJpegDec", "libSceJpegDec", "Hwh11+m5KoI", "sceJpegDecDelete",          (void *)&jpg_delete, 0 },
+        { "libSceJpegDec", "libSceJpegDec", "LSinoSQH790", "sceJpegDecParseHeader",     (void *)&jpg_parse_header, 0 },
+        { "libSceJpegDec", "libSceJpegDec", "1kzQRoWEgSA", "sceJpegDecDecode",          (void *)&jpg_decode, NID_SYM_STUB },
     };
     size_t count = 0;
     for (size_t i = 0; i < sizeof(defs) / sizeof(defs[0]); ++i) {
         if (nid_registry_register(reg, defs[i].mod, defs[i].lib, defs[i].nid,
-                                  defs[i].name, defs[i].fn, NID_SYM_HLE)) {
+                                  defs[i].name, defs[i].fn, NID_SYM_HLE | defs[i].extra)) {
             count++;
         }
     }

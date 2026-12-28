@@ -15,7 +15,14 @@ typedef struct WorkerCtx {
     int shared_counter;
     _Atomic int once_hits;
     HleOnce *once;
+    HleThreadHandle *expected_handles[4];
+    HleThreadHandle *observed_handles[4];
 } WorkerCtx;
+
+typedef struct WorkerArg {
+    WorkerCtx *ctx;
+    int idx;
+} WorkerArg;
 
 static HleOnce g_once = {0};
 static _Atomic int g_once_counter = 0;
@@ -25,7 +32,12 @@ static PS4_ABI void once_init_fn(void) {
 }
 
 static PS4_ABI void *worker_entry(void *arg) {
-    WorkerCtx *ctx = (WorkerCtx *)arg;
+    WorkerArg *wa = (WorkerArg *)arg;
+    WorkerCtx *ctx = wa->ctx;
+    HleThreadHandle *self = hle_thread_self();
+    TEST_CHECK(self != NULL);
+    TEST_CHECK(self == ctx->expected_handles[wa->idx]);
+    ctx->observed_handles[wa->idx] = self;
     TEST_CHECK(plat_get_mxcsr() == 0x1F80u);
     TEST_CHECK(hle_thread_once(ctx->once, once_init_fn) == ORBIS_OK);
     TEST_CHECK(hle_setspecific(ctx->tls_key, arg) == ORBIS_OK);
@@ -68,6 +80,13 @@ static void test_rwlock_sema_equeue_and_threads(void) {
     TEST_CHECK(hle_rwlock_unlock(&rw, false) == ORBIS_OK);
     TEST_CHECK(hle_rwlock_wrlock(&rw) == ORBIS_OK);
     TEST_CHECK(hle_rwlock_unlock(&rw, true) == ORBIS_OK);
+    /* Verify scePthreadRwlockUnlock-style call (is_writer=false) releases an exclusive write lock */
+    TEST_CHECK(hle_rwlock_wrlock(&rw) == ORBIS_OK);
+    TEST_CHECK(hle_rwlock_unlock(&rw, false) == ORBIS_OK);
+    TEST_CHECK(hle_rwlock_tryrdlock(&rw) == ORBIS_OK);
+    TEST_CHECK(hle_rwlock_unlock(&rw, false) == ORBIS_OK);
+    TEST_CHECK(hle_rwlock_trywrlock(&rw) == ORBIS_OK);
+    TEST_CHECK(hle_rwlock_unlock(&rw, false) == ORBIS_OK);
     TEST_CHECK(hle_rwlock_destroy(&rw) == ORBIS_OK);
 
     HleMutex mtx;
@@ -99,15 +118,26 @@ static void test_rwlock_sema_equeue_and_threads(void) {
     ctx.tls_key = key;
     ctx.once = &g_once;
 
+    HleThreadHandle *main_self = hle_thread_self();
+    TEST_CHECK(main_self != NULL);
+    TEST_CHECK(hle_thread_self() == main_self);
+    TEST_CHECK(hle_thread_join(main_self, NULL) == ORBIS_KERNEL_ERROR_EINVAL);
+
     HleThreadHandle *threads[4];
+    WorkerArg wargs[4];
     for (int i = 0; i < 4; ++i) {
-        TEST_CHECK(hle_thread_create(&threads[i], worker_entry, &ctx, "mlb17_worker") == ORBIS_OK);
+        wargs[i].ctx = &ctx;
+        wargs[i].idx = i;
+        TEST_CHECK(hle_thread_create(&ctx.expected_handles[i], worker_entry, &wargs[i], "mlb17_worker") == ORBIS_OK);
+        threads[i] = ctx.expected_handles[i];
     }
     TEST_CHECK(hle_sema_wait(&sema, 4, NULL) == ORBIS_OK);
     for (int i = 0; i < 4; ++i) {
         void *ret = NULL;
         TEST_CHECK(hle_thread_join(threads[i], &ret) == ORBIS_OK);
         TEST_CHECK(ret == (void *)(uintptr_t)0x1717ULL);
+        TEST_CHECK(ctx.observed_handles[i] == ctx.expected_handles[i]);
+        TEST_CHECK(ctx.observed_handles[i] != main_self);
     }
 
     TEST_CHECK(ctx.shared_counter == 4000);

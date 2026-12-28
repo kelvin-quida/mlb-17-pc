@@ -1,4 +1,5 @@
 #include "hle/vmem.h"
+#include "core/diag.h"
 #include "core/log.h"
 #include "core/orbis_error.h"
 #include "core/profiler.h"
@@ -73,6 +74,7 @@ int32_t hle_vmem_init(VmemManager *vm, size_t arena_size, uint64_t direct_total)
     }
     atomic_init(&vm->demand_faults, 0);
     atomic_init(&vm->demand_committed_bytes, 0);
+    atomic_init(&vm->mapping_gen, 1);
     vm->demand_paging = false;
     vm->initialized = true;
     return ORBIS_OK;
@@ -85,15 +87,13 @@ void hle_vmem_set_demand_paging(VmemManager *vm, bool enabled) {
     unlock_vm(vm);
 }
 
+static _Thread_local uintptr_t tl_vmem_race_page = 0;
+static _Thread_local uint32_t tl_vmem_race_streak = 0;
+
 bool hle_vmem_handle_page_fault(VmemManager *vm, uintptr_t fault_addr, bool is_write) {
     if (!vm || !vm->initialized || !vm->demand_paging) return false;
     uintptr_t base = (uintptr_t)vm->arena_base;
     if (fault_addr < base || fault_addr >= base + vm->arena_size) return false;
-
-    PlatVmRegionInfo vi;
-    if (!plat_vm_query((const void *)fault_addr, &vi)) return false;
-    /* Only handle reserved-but-uncommitted pages; never loop on real protection faults. */
-    if (vi.committed || !vi.reserved) return false;
 
     lock_vm(vm);
     const VmemMapping *hit = NULL;
@@ -124,6 +124,39 @@ bool hle_vmem_handle_page_fault(VmemManager *vm, uintptr_t fault_addr, bool is_w
         }
     }
 
+    PlatVmRegionInfo vi;
+    if (!plat_vm_query((const void *)fault_addr, &vi)) {
+        unlock_vm(vm);
+        return false;
+    }
+
+    if (vi.committed) {
+        bool perm_ok = is_write ? ((vi.prot & PLAT_PROT_WRITE) != 0)
+                                : ((vi.prot & PLAT_PROT_READ) != 0);
+        if (!perm_ok) {
+            unlock_vm(vm);
+            return false;
+        }
+        /* Concurrent demand-commit race: another thread committed this page after
+         * our CPU raised the fault. Retry instruction with a loop guard. */
+        uintptr_t page = fault_addr & ~(uintptr_t)(MLB17_HOST_PAGE_SIZE - 1u);
+        if (page == tl_vmem_race_page) {
+            if (++tl_vmem_race_streak > 8u) {
+                unlock_vm(vm);
+                return false;
+            }
+        } else {
+            tl_vmem_race_page = page;
+            tl_vmem_race_streak = 1u;
+        }
+        unlock_vm(vm);
+        return true;
+    }
+    if (!vi.reserved) {
+        unlock_vm(vm);
+        return false;
+    }
+
     uint64_t chunk_start = plat_align_down((uint64_t)fault_addr, MLB17_PS4_PAGE_SIZE);
     if (chunk_start < hit->start) chunk_start = hit->start;
     uint64_t chunk_end = chunk_start + MLB17_PS4_PAGE_SIZE;
@@ -138,6 +171,8 @@ bool hle_vmem_handle_page_fault(VmemManager *vm, uintptr_t fault_addr, bool is_w
         return false;
     }
 
+    tl_vmem_race_page = 0;
+    tl_vmem_race_streak = 0;
     atomic_fetch_add_explicit(&vm->demand_faults, 1, memory_order_relaxed);
     atomic_fetch_add_explicit(&vm->demand_committed_bytes, (uint64_t)chunk_sz, memory_order_relaxed);
     unlock_vm(vm);
@@ -147,6 +182,7 @@ bool hle_vmem_handle_page_fault(VmemManager *vm, uintptr_t fault_addr, bool is_w
 void hle_vmem_destroy(VmemManager *vm) {
     if (!vm || !vm->initialized) return;
     lock_vm(vm);
+    atomic_fetch_add_explicit(&vm->mapping_gen, 1, memory_order_release);
     free(vm->direct_allocs);
     free(vm->mappings);
     uint8_t *base = vm->arena_base;
@@ -211,6 +247,7 @@ static bool insert_mapping_sorted_locked(VmemManager *vm, const VmemMapping *nm)
     }
     vm->mappings[pos] = *nm;
     vm->mapping_count++;
+    atomic_fetch_add_explicit(&vm->mapping_gen, 1, memory_order_release);
     return true;
 }
 
@@ -275,6 +312,7 @@ int32_t hle_allocate_direct_memory(VmemManager *vm,
     slot->in_use = true;
     *out_offset = cursor;
     PROF_ADD_MEM_ALLOC(len);
+    diag_mem_record_vmem(DIAG_VMEM_DIRECT_ALLOC, len);
     unlock_vm(vm);
     return ORBIS_OK;
 }
@@ -288,6 +326,7 @@ int32_t hle_release_direct_memory(VmemManager *vm, uint64_t offset, uint64_t len
             vm->direct_allocs[i].size == len) {
             vm->direct_allocs[i] = vm->direct_allocs[vm->direct_count - 1];
             vm->direct_count--;
+            diag_mem_record_vmem(DIAG_VMEM_DIRECT_RELEASE, len);
             unlock_vm(vm);
             return ORBIS_OK;
         }
@@ -357,6 +396,8 @@ static int32_t map_region_internal(VmemManager *vm,
 
     *addr = (void *)(uintptr_t)target;
     PROF_ADD_MEM_ALLOC(len);
+    if (kind == VMEM_KIND_FLEXIBLE) diag_mem_record_vmem(DIAG_VMEM_FLEX_MAP, len);
+    else if (kind == VMEM_KIND_POOL) diag_mem_record_vmem(DIAG_VMEM_POOL_COMMIT, len);
     unlock_vm(vm);
     return ORBIS_OK;
 }
@@ -375,25 +416,81 @@ int32_t hle_munmap(VmemManager *vm, void *addr, uint64_t len) {
     if (!vm || !vm->initialized || !addr || len == 0) return ORBIS_KERNEL_ERROR_EINVAL;
     uint64_t start = (uint64_t)(uintptr_t)addr;
     uint64_t end = start + len;
+    if (end < start) return ORBIS_KERNEL_ERROR_EINVAL;
 
     lock_vm(vm);
-    for (size_t i = 0; i < vm->mapping_count; ++i) {
-        if (vm->mappings[i].start == start && vm->mappings[i].end == end) {
-            bool is_pool = (vm->mappings[i].kind == VMEM_KIND_POOL);
-            (void)plat_vm_decommit(addr, (size_t)len);
-            if (is_pool && vm->pool_committed >= len) {
-                vm->pool_committed -= len;
+    bool any = false;
+    size_t i = 0;
+    while (i < vm->mapping_count) {
+        VmemMapping m = vm->mappings[i];
+        if (m.end <= start) {
+            i++;
+            continue;
+        }
+        if (m.start >= end) break;
+        any = true;
+
+        bool is_pool = (m.kind == VMEM_KIND_POOL);
+        if (m.start >= start && m.end <= end) {
+            uint64_t seg_len = m.end - m.start;
+            (void)plat_vm_decommit((void *)(uintptr_t)m.start, (size_t)seg_len);
+            if (is_pool) {
+                vm->pool_committed = (vm->pool_committed >= seg_len) ? (vm->pool_committed - seg_len) : 0;
             }
             for (size_t j = i; j + 1 < vm->mapping_count; ++j) {
                 vm->mappings[j] = vm->mappings[j + 1];
             }
             vm->mapping_count--;
-            unlock_vm(vm);
-            return ORBIS_OK;
+            continue;
+        }
+        if (m.start < start && m.end > end) {
+            uint64_t seg_len = end - start;
+            (void)plat_vm_decommit((void *)(uintptr_t)start, (size_t)seg_len);
+            if (is_pool) {
+                vm->pool_committed = (vm->pool_committed >= seg_len) ? (vm->pool_committed - seg_len) : 0;
+            }
+            vm->mappings[i].end = start;
+            VmemMapping suf = m;
+            suf.start = end;
+            if (m.kind == VMEM_KIND_DIRECT) {
+                suf.direct_offset = m.direct_offset + (end - m.start);
+            }
+            if (!insert_mapping_sorted_locked(vm, &suf)) {
+                unlock_vm(vm);
+                return ORBIS_KERNEL_ERROR_ENOMEM;
+            }
+            break;
+        }
+        if (m.start < start && m.end > start && m.end <= end) {
+            uint64_t seg_len = m.end - start;
+            (void)plat_vm_decommit((void *)(uintptr_t)start, (size_t)seg_len);
+            if (is_pool) {
+                vm->pool_committed = (vm->pool_committed >= seg_len) ? (vm->pool_committed - seg_len) : 0;
+            }
+            vm->mappings[i].end = start;
+            i++;
+            continue;
+        }
+        /* Head overlap: m.start >= start && m.start < end && m.end > end */
+        {
+            uint64_t seg_len = end - m.start;
+            (void)plat_vm_decommit((void *)(uintptr_t)m.start, (size_t)seg_len);
+            if (is_pool) {
+                vm->pool_committed = (vm->pool_committed >= seg_len) ? (vm->pool_committed - seg_len) : 0;
+            }
+            vm->mappings[i].start = end;
+            if (m.kind == VMEM_KIND_DIRECT) {
+                vm->mappings[i].direct_offset = m.direct_offset + (end - m.start);
+            }
+            break;
         }
     }
+    if (any) {
+        atomic_fetch_add_explicit(&vm->mapping_gen, 1, memory_order_release);
+    }
     unlock_vm(vm);
-    return ORBIS_KERNEL_ERROR_EINVAL;
+    if (any) diag_mem_record_vmem(DIAG_VMEM_UNMAP, len);
+    return any ? ORBIS_OK : ORBIS_KERNEL_ERROR_EINVAL;
 }
 
 int32_t hle_mprotect(VmemManager *vm, const void *addr, uint64_t len, uint32_t prot) {
@@ -404,43 +501,115 @@ int32_t hle_mprotect(VmemManager *vm, const void *addr, uint64_t len, uint32_t p
     }
     uint64_t start = (uint64_t)(uintptr_t)addr;
     uint64_t end = start + len;
+    if (end < start) return ORBIS_KERNEL_ERROR_EINVAL;
 
     lock_vm(vm);
-    for (size_t i = 0; i < vm->mapping_count; ++i) {
-        if (start >= vm->mappings[i].start && end <= vm->mappings[i].end) {
-            uint32_t new_prot = orbis_prot_to_plat(prot);
-            if (!vm->demand_paging) {
-                if (!plat_vm_protect((void *)(uintptr_t)start, (size_t)len, new_prot)) {
+    /* Verify [start, end) is completely covered by contiguous mappings. */
+    uint64_t check_cur = start;
+    for (size_t i = 0; i < vm->mapping_count && check_cur < end; ++i) {
+        const VmemMapping *m = &vm->mappings[i];
+        if (m->end <= check_cur) continue;
+        if (m->start > check_cur) break;
+        check_cur = m->end;
+    }
+    if (check_cur < end) {
+        unlock_vm(vm);
+        return ORBIS_KERNEL_ERROR_EINVAL;
+    }
+
+    uint32_t new_prot = orbis_prot_to_plat(prot);
+    uint64_t cur_pos = start;
+    while (cur_pos < end) {
+        size_t hit_idx = vm->mapping_count;
+        for (size_t i = 0; i < vm->mapping_count; ++i) {
+            if (vm->mappings[i].start <= cur_pos && vm->mappings[i].end > cur_pos) {
+                hit_idx = i;
+                break;
+            }
+        }
+        if (hit_idx == vm->mapping_count) {
+            unlock_vm(vm);
+            return ORBIS_KERNEL_ERROR_EINVAL;
+        }
+        VmemMapping m = vm->mappings[hit_idx];
+        uint64_t ov_start = cur_pos;
+        uint64_t ov_end = (end < m.end) ? end : m.end;
+
+        if (!vm->demand_paging) {
+            if (!plat_vm_protect((void *)(uintptr_t)ov_start, (size_t)(ov_end - ov_start), new_prot)) {
+                unlock_vm(vm);
+                return ORBIS_KERNEL_ERROR_EACCES;
+            }
+        } else {
+            uint64_t cur = ov_start;
+            while (cur < ov_end) {
+                PlatVmRegionInfo vi;
+                if (!plat_vm_query((const void *)(uintptr_t)cur, &vi) || vi.size == 0) {
                     unlock_vm(vm);
                     return ORBIS_KERNEL_ERROR_EACCES;
                 }
-            } else {
-                uint64_t cur = start;
-                while (cur < end) {
-                    PlatVmRegionInfo vi;
-                    if (!plat_vm_query((const void *)(uintptr_t)cur, &vi) || vi.size == 0) {
+                uint64_t reg_end = vi.base + vi.size;
+                if (reg_end > ov_end) reg_end = ov_end;
+                if (vi.committed) {
+                    if (!plat_vm_protect((void *)(uintptr_t)cur,
+                                         (size_t)(reg_end - cur), new_prot)) {
                         unlock_vm(vm);
                         return ORBIS_KERNEL_ERROR_EACCES;
                     }
-                    uint64_t reg_end = vi.base + vi.size;
-                    if (reg_end > end) reg_end = end;
-                    if (vi.committed) {
-                        if (!plat_vm_protect((void *)(uintptr_t)cur,
-                                             (size_t)(reg_end - cur), new_prot)) {
-                            unlock_vm(vm);
-                            return ORBIS_KERNEL_ERROR_EACCES;
-                        }
+                }
+                cur = reg_end;
+            }
+        }
+
+        if (ov_start == m.start && ov_end == m.end) {
+            vm->mappings[hit_idx].prot = prot;
+        } else if (m.prot != prot) {
+            /* Replace mapping hit_idx with prefix / middle / suffix as needed. */
+            if (ov_start > m.start) {
+                vm->mappings[hit_idx].end = ov_start;
+                VmemMapping mid = m;
+                mid.start = ov_start;
+                mid.end = ov_end;
+                mid.prot = prot;
+                if (m.kind == VMEM_KIND_DIRECT) {
+                    mid.direct_offset = m.direct_offset + (ov_start - m.start);
+                }
+                if (!insert_mapping_sorted_locked(vm, &mid)) {
+                    unlock_vm(vm);
+                    return ORBIS_KERNEL_ERROR_ENOMEM;
+                }
+                if (ov_end < m.end) {
+                    VmemMapping suf = m;
+                    suf.start = ov_end;
+                    if (m.kind == VMEM_KIND_DIRECT) {
+                        suf.direct_offset = m.direct_offset + (ov_end - m.start);
                     }
-                    cur = reg_end;
+                    if (!insert_mapping_sorted_locked(vm, &suf)) {
+                        unlock_vm(vm);
+                        return ORBIS_KERNEL_ERROR_ENOMEM;
+                    }
+                }
+            } else {
+                /* ov_start == m.start && ov_end < m.end */
+                vm->mappings[hit_idx].end = ov_end;
+                vm->mappings[hit_idx].prot = prot;
+                VmemMapping suf = m;
+                suf.start = ov_end;
+                if (m.kind == VMEM_KIND_DIRECT) {
+                    suf.direct_offset = m.direct_offset + (ov_end - m.start);
+                }
+                if (!insert_mapping_sorted_locked(vm, &suf)) {
+                    unlock_vm(vm);
+                    return ORBIS_KERNEL_ERROR_ENOMEM;
                 }
             }
-            vm->mappings[i].prot = prot;
-            unlock_vm(vm);
-            return ORBIS_OK;
         }
+        cur_pos = ov_end;
     }
+    atomic_fetch_add_explicit(&vm->mapping_gen, 1, memory_order_release);
     unlock_vm(vm);
-    return ORBIS_KERNEL_ERROR_EINVAL;
+    diag_mem_record_vmem(DIAG_VMEM_MPROTECT, len);
+    return ORBIS_OK;
 }
 
 int32_t hle_virtual_query_ex(VmemManager *vm, const void *addr, bool find_next, VmemQueryResult *out) {
@@ -517,25 +686,64 @@ int32_t hle_pool_decommit(VmemManager *vm, void *addr, uint64_t len) {
     return hle_munmap(vm, addr, len);
 }
 
+typedef struct VmemTlsCacheEntry {
+    const VmemManager *vm;
+    uint64_t gen;
+    uint64_t start;
+    uint64_t end;
+} VmemTlsCacheEntry;
+
+static _Thread_local VmemTlsCacheEntry tl_vmem_cache[4];
+static _Thread_local uint32_t tl_vmem_cache_next = 0;
+
 bool hle_vmem_is_mapped(VmemManager *vm, uintptr_t addr, uint64_t size) {
     if (!vm || !vm->initialized || size == 0) return false;
     uint64_t cur = (uint64_t)addr;
     uint64_t end = cur + size;
     if (end < cur) return false;
 
+    /* Lock-free fast path against generation-guarded TLS cache */
+    uint64_t gen = atomic_load_explicit(&vm->mapping_gen, memory_order_acquire);
+    for (uint32_t i = 0; i < 4u; ++i) {
+        if (tl_vmem_cache[i].vm == vm && tl_vmem_cache[i].gen == gen &&
+            cur >= tl_vmem_cache[i].start && end <= tl_vmem_cache[i].end) {
+            return true;
+        }
+    }
+
     const uint32_t readable_mask = ORBIS_PROT_CPU_READ | ORBIS_PROT_CPU_WRITE |
                                    ORBIS_PROT_GPU_READ | ORBIS_PROT_GPU_WRITE;
     lock_vm(vm);
-    for (size_t i = 0; i < vm->mapping_count; ++i) {
+    size_t lo = 0, hi = vm->mapping_count;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2u;
+        if (vm->mappings[mid].end <= cur) lo = mid + 1u;
+        else hi = mid;
+    }
+    bool first = true;
+    uint64_t cache_start = 0, cache_end = 0;
+    for (size_t i = lo; i < vm->mapping_count; ++i) {
         const VmemMapping *m = &vm->mappings[i];
         if (m->end <= cur) continue;
         if (m->start > cur) break;
         if ((m->prot & readable_mask) == 0u) break;
         cur = m->end;
         if (cur >= end) {
+            if (first) {
+                cache_start = m->start;
+                cache_end = m->end;
+                uint64_t cur_gen = atomic_load_explicit(&vm->mapping_gen, memory_order_relaxed);
+                uint32_t slot = tl_vmem_cache_next & 3u;
+                tl_vmem_cache_next++;
+                tl_vmem_cache[slot].vm = vm;
+                tl_vmem_cache[slot].gen = cur_gen;
+                tl_vmem_cache[slot].start = cache_start;
+                tl_vmem_cache[slot].end = cache_end;
+            }
             unlock_vm(vm);
             return true;
         }
+        first = false;
     }
     unlock_vm(vm);
     return false;

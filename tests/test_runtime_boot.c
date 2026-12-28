@@ -196,6 +196,12 @@ static void test_optional_live_mlb17_prepare(void) {
     TEST_CHECK(((uint64_t)(uintptr_t)rt.vmem.arena_base + rt.vmem.arena_size) <= 0x0000010000000000ULL);
     TEST_CHECK((eboot->base_addr + eboot->mapped_size) <= 0x0000010000000000ULL);
 
+    if (eboot->tls_memsz == 0x970u && eboot->tls_filesz == 2u) {
+        const uint8_t *tcb = (const uint8_t *)runtime_current_tcb();
+        TEST_CHECK(tcb != NULL);
+        TEST_CHECK(tcb[-0x970] == 0x01u && tcb[-0x96f] == 0x01u);
+    }
+
     /* Confirm RX on PH[0] and RO on PT_SCE_RELRO */
     PlatVmRegionInfo vi;
     TEST_CHECK(plat_vm_query((const void *)(uintptr_t)eboot->base_addr, &vi));
@@ -268,6 +274,69 @@ static void test_runtime_demand_paging(void) {
     runtime_destroy(&rt);
 }
 
+typedef struct MtPagingArgs {
+    uint8_t *base;
+    uint32_t thread_idx;
+    _Atomic int *go;
+    bool ok;
+} MtPagingArgs;
+
+static PS4_ABI void *mt_paging_worker(void *arg) {
+    MtPagingArgs *a = (MtPagingArgs *)arg;
+    while (atomic_load_explicit(a->go, memory_order_acquire) == 0) {
+        plat_thread_yield();
+    }
+    for (uint32_t p = 0; p < 64u; ++p) {
+        volatile uint64_t *slot = (volatile uint64_t *)(a->base + (size_t)p * 16384u + (size_t)a->thread_idx * 8u);
+        uint64_t v = 0xA500000000000000ULL | ((uint64_t)a->thread_idx << 16) | p;
+        *slot = v;
+        if (*slot != v) {
+            a->ok = false;
+            return NULL;
+        }
+    }
+    a->ok = true;
+    return NULL;
+}
+
+static void test_runtime_mt_demand_paging(void) {
+    RuntimeConfig cfg;
+    runtime_config_default(&cfg);
+    cfg.vmem_arena_bytes = 64ULL * 1024ULL * 1024ULL;
+    cfg.vmem_direct_bytes = 64ULL * 1024ULL * 1024ULL;
+
+    RuntimeContext rt;
+    TEST_CHECK(runtime_init(&rt, &cfg));
+    uint64_t off = 0;
+    const uint64_t sz = 2ULL * 1024ULL * 1024ULL;
+    TEST_CHECK(hle_allocate_direct_memory(&rt.vmem, 0, 0, sz, 0x200000ULL, 0, &off) == ORBIS_OK);
+    void *addr = NULL;
+    TEST_CHECK(hle_map_direct_memory(&rt.vmem, &addr, sz,
+                                     ORBIS_PROT_CPU_READ | ORBIS_PROT_CPU_WRITE,
+                                     off, 0x200000ULL, "mt_dp") == ORBIS_OK);
+
+    _Atomic int go;
+    atomic_init(&go, 0);
+    MtPagingArgs args[4];
+    HleThreadHandle *th[4] = { NULL, NULL, NULL, NULL };
+    for (uint32_t i = 0; i < 4u; ++i) {
+        args[i].base = (uint8_t *)addr;
+        args[i].thread_idx = i;
+        args[i].go = &go;
+        args[i].ok = false;
+        TEST_CHECK(hle_thread_create(&th[i], mt_paging_worker, &args[i], "mt_dp_w") == ORBIS_OK);
+    }
+    atomic_store_explicit(&go, 1, memory_order_release);
+    for (uint32_t i = 0; i < 4u; ++i) {
+        TEST_CHECK(hle_thread_join(th[i], NULL) == ORBIS_OK);
+        TEST_CHECK(args[i].ok);
+    }
+    TEST_CHECK(atomic_load(&rt.stats.veh_unhandled_faults) == 0u);
+    TEST_CHECK(hle_munmap(&rt.vmem, addr, sz) == ORBIS_OK);
+    TEST_CHECK(hle_release_direct_memory(&rt.vmem, off, sz) == ORBIS_OK);
+    runtime_destroy(&rt);
+}
+
 typedef struct CaptureTestState {
     uint32_t dwords[16];
     size_t count;
@@ -321,11 +390,70 @@ static void test_runtime_capture_and_snapshot(void) {
     runtime_destroy(&rt);
 }
 
+typedef struct TlsWorkerResult {
+    bool aligned_64;
+    uint8_t b_970;
+    uint8_t b_96f;
+    uint8_t b_980;
+} TlsWorkerResult;
+
+static PS4_ABI void *tls_offset_worker_entry(void *arg) {
+    TlsWorkerResult *res = (TlsWorkerResult *)arg;
+    const uint8_t *tcb = (const uint8_t *)runtime_current_tcb();
+    if (tcb) {
+        res->aligned_64 = (((uintptr_t)tcb) & 63u) == 0u;
+        res->b_970 = tcb[-0x970];
+        res->b_96f = tcb[-0x96f];
+        res->b_980 = tcb[-0x980];
+    }
+    return res;
+}
+
+static void test_runtime_variant2_tls_offset(void) {
+    static const uint8_t k_init[2] = { 0x01u, 0x01u };
+    RuntimeConfig cfg;
+    runtime_config_default(&cfg);
+    cfg.vmem_arena_bytes = 64ULL * 1024ULL * 1024ULL;
+    cfg.vmem_direct_bytes = 64ULL * 1024ULL * 1024ULL;
+
+    RuntimeContext rt;
+    TEST_CHECK(runtime_init(&rt, &cfg));
+
+    rt.main_tls_memsz = 0x970u;
+    rt.main_tls_filesz = 2u;
+    rt.main_tls_align = 0x10u;
+    rt.main_tls_init_data = k_init;
+
+    runtime_teardown_current_thread_tcb();
+    runtime_init_current_thread_tcb();
+
+    const uint8_t *tcb = (const uint8_t *)runtime_current_tcb();
+    TEST_CHECK(tcb != NULL);
+    TEST_CHECK((((uintptr_t)tcb) & 63u) == 0u);
+    TEST_CHECK(tcb[-0x970] == 0x01u);
+    TEST_CHECK(tcb[-0x96f] == 0x01u);
+    TEST_CHECK(tcb[-0x980] == 0x00u);
+
+    TlsWorkerResult wr;
+    memset(&wr, 0, sizeof(wr));
+    HleThreadHandle *th = NULL;
+    TEST_CHECK(hle_thread_create(&th, tls_offset_worker_entry, &wr, "tls_off_worker") == ORBIS_OK);
+    TEST_CHECK(hle_thread_join(th, NULL) == ORBIS_OK);
+    TEST_CHECK(wr.aligned_64);
+    TEST_CHECK(wr.b_970 == 0x01u);
+    TEST_CHECK(wr.b_96f == 0x01u);
+    TEST_CHECK(wr.b_980 == 0x00u);
+
+    runtime_destroy(&rt);
+}
+
 int main(void) {
     log_init(LOG_INFO, false);
     test_cpu_fs_helpers();
     test_runtime_gs_veh_and_vfs();
+    test_runtime_variant2_tls_offset();
     test_runtime_demand_paging();
+    test_runtime_mt_demand_paging();
     test_runtime_capture_and_snapshot();
     test_optional_live_mlb17_prepare();
     LOG_INFO_MSG(LOG_CAT_LOADER, "test_runtime_boot PASSED");

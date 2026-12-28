@@ -2,9 +2,11 @@
 #define VMA_STATIC_VULKAN_FUNCTIONS 1
 #define VMA_DYNAMIC_VULKAN_FUNCTIONS 0
 #include "gpu/vma_allocator.h"
+#include "core/diag.h"
 #include "core/log.h"
 #include "core/platform.h"
 #include "core/profiler.h"
+#include "core/tracy_bridge.h"
 
 #if defined(__clang__) || defined(__GNUC__)
 #pragma clang diagnostic push
@@ -123,11 +125,15 @@ bool mlb_vma_create_buffer(MlbVmaAllocator *alloc,
     out_buf->mapped = info.pMappedData;
     out_buf->kind = kind;
     PROF_ADD_MEM_ALLOC(static_cast<uint64_t>(size));
+    diag_mem_record_vma_alloc(false, static_cast<uint64_t>(size));
+    MLB17_TRACY_ALLOC(buf, static_cast<size_t>(size));
     return true;
 }
 
 void mlb_vma_destroy_buffer(MlbVmaAllocator *alloc, MlbVmaBuffer *buf) {
     if (!alloc || !buf || buf->buffer == VK_NULL_HANDLE) return;
+    MLB17_TRACY_FREE(buf->buffer);
+    diag_mem_record_vma_free(false, static_cast<uint64_t>(buf->size));
     vmaDestroyBuffer(alloc->handle, buf->buffer, static_cast<VmaAllocation>(buf->allocation));
     std::memset(buf, 0, sizeof(*buf));
 }
@@ -135,6 +141,7 @@ void mlb_vma_destroy_buffer(MlbVmaAllocator *alloc, MlbVmaBuffer *buf) {
 bool mlb_vma_upload_buffer(MlbVmaAllocator *alloc, MlbVmaBuffer *buf,
                            const void *src, size_t byte_size) {
     if (!alloc || !buf || !src || byte_size > buf->size) return false;
+    uint64_t dt0 = diag_is_enabled() ? plat_time_ns() : 0u;
     auto vma_alloc = static_cast<VmaAllocation>(buf->allocation);
     if (buf->mapped) {
         std::memcpy(buf->mapped, src, byte_size);
@@ -145,6 +152,10 @@ bool mlb_vma_upload_buffer(MlbVmaAllocator *alloc, MlbVmaBuffer *buf,
         std::memcpy(ptr, src, byte_size);
         vmaFlushAllocation(alloc->handle, vma_alloc, 0, byte_size);
         vmaUnmapMemory(alloc->handle, vma_alloc);
+    }
+    if (dt0 != 0u) {
+        uint64_t now = plat_time_ns();
+        diag_io_record_gpu_transfer(DIAG_XFER_BUF_UPLOAD, byte_size, now > dt0 ? (now - dt0) : 0u);
     }
     PROF_ADD_MEM_TRANSFER(byte_size);
     return true;
@@ -157,51 +168,75 @@ void mlb_vma_flush_buffer(MlbVmaAllocator *alloc, MlbVmaBuffer *buf,
     vmaFlushAllocation(alloc->handle, vma_alloc, offset, size);
 }
 
-bool mlb_vma_readback_buffer(MlbVmaAllocator *alloc, MlbVmaBuffer *buf,
-                             void *dst, size_t byte_size) {
-    if (!alloc || !buf || !dst || byte_size > buf->size) return false;
+bool mlb_vma_readback_buffer_range(MlbVmaAllocator *alloc, MlbVmaBuffer *buf,
+                                   VkDeviceSize offset, void *dst, size_t byte_size) {
+    if (!alloc || !buf || !dst || offset > buf->size || byte_size > buf->size - offset) return false;
+    if (byte_size == 0u) return true;
     uint64_t t0 = PROF_TIME_NOW();
+    uint64_t dt0 = diag_is_enabled() ? plat_time_ns() : 0u;
     (void)t0;
     auto vma_alloc = static_cast<VmaAllocation>(buf->allocation);
     if (buf->mapped) {
-        vmaInvalidateAllocation(alloc->handle, vma_alloc, 0, byte_size);
-        std::memcpy(dst, buf->mapped, byte_size);
+        vmaInvalidateAllocation(alloc->handle, vma_alloc, offset, byte_size);
+        std::memcpy(dst, static_cast<const uint8_t *>(buf->mapped) + offset, byte_size);
     } else {
         void *ptr = nullptr;
         if (vmaMapMemory(alloc->handle, vma_alloc, &ptr) != VK_SUCCESS) return false;
-        vmaInvalidateAllocation(alloc->handle, vma_alloc, 0, byte_size);
-        std::memcpy(dst, ptr, byte_size);
+        vmaInvalidateAllocation(alloc->handle, vma_alloc, offset, byte_size);
+        std::memcpy(dst, static_cast<const uint8_t *>(ptr) + offset, byte_size);
         vmaUnmapMemory(alloc->handle, vma_alloc);
+    }
+    if (dt0 != 0u) {
+        uint64_t now = plat_time_ns();
+        diag_io_record_gpu_transfer(DIAG_XFER_READBACK, byte_size, now > dt0 ? (now - dt0) : 0u);
     }
     PROF_ADD_READBACK(PROF_TIME_NOW() - t0);
     return true;
 }
 
-bool mlb_vma_create_image_2d(MlbVmaAllocator *alloc,
-                             uint32_t width,
-                             uint32_t height,
-                             uint32_t mip_levels,
-                             uint32_t bytes_per_pixel,
-                             VkFormat format,
-                             VkImageUsageFlags usage,
-                             MlbVmaImage *out_img) {
+bool mlb_vma_readback_buffer(MlbVmaAllocator *alloc, MlbVmaBuffer *buf,
+                             void *dst, size_t byte_size) {
+    return mlb_vma_readback_buffer_range(alloc, buf, 0u, dst, byte_size);
+}
+
+bool mlb_vma_create_image_2d_array(MlbVmaAllocator *alloc,
+                                   uint32_t width,
+                                   uint32_t height,
+                                   uint32_t mip_levels,
+                                   uint32_t array_layers,
+                                   uint32_t bytes_per_pixel,
+                                   VkFormat format,
+                                   VkImageUsageFlags usage,
+                                   VkImageCreateFlags create_flags,
+                                   MlbVmaImage *out_img) {
     if (!alloc || !out_img) return false;
     std::memset(out_img, 0, sizeof(*out_img));
 
+    uint32_t layers = array_layers ? array_layers : 1u;
     uint64_t est = 0;
     if (!mlb_vma_check_image_limits(width, height, mip_levels, bytes_per_pixel, &est)) {
         LOG_WARN_MSG(LOG_CAT_VK,
-                     "Rejected implausible image descriptor (%ux%u mips=%u bpp=%u)",
-                     width, height, mip_levels, bytes_per_pixel);
+                     "Rejected implausible image descriptor (%ux%ux%u mips=%u bpp=%u)",
+                     width, height, layers, mip_levels, bytes_per_pixel);
         return false;
+    }
+    if (layers > 1u) {
+        if (est > MLB17_MAX_TEXTURE_BYTES / layers) {
+            LOG_WARN_MSG(LOG_CAT_VK,
+                         "Rejected oversized array image (%ux%ux%u mips=%u bpp=%u)",
+                         width, height, layers, mip_levels, bytes_per_pixel);
+            return false;
+        }
+        est *= layers;
     }
 
     VkImageCreateInfo ici{};
     ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    ici.flags = create_flags;
     ici.imageType = VK_IMAGE_TYPE_2D;
     ici.extent = { width, height, 1u };
     ici.mipLevels = mip_levels ? mip_levels : 1u;
-    ici.arrayLayers = 1u;
+    ici.arrayLayers = layers;
     ici.format = format;
     ici.tiling = VK_IMAGE_TILING_OPTIMAL;
     ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -225,15 +260,94 @@ bool mlb_vma_create_image_2d(MlbVmaAllocator *alloc,
     out_img->allocation = static_cast<void *>(vma_alloc);
     out_img->width = width;
     out_img->height = height;
+    out_img->depth = 1u;
     out_img->mip_levels = ici.mipLevels;
+    out_img->array_layers = layers;
     out_img->format = format;
     out_img->estimated_bytes = est;
     PROF_ADD_MEM_ALLOC(est);
+    diag_mem_record_vma_alloc(true, est);
+    MLB17_TRACY_ALLOC(img, static_cast<size_t>(est));
+    return true;
+}
+
+bool mlb_vma_create_image_2d(MlbVmaAllocator *alloc,
+                             uint32_t width,
+                             uint32_t height,
+                             uint32_t mip_levels,
+                             uint32_t bytes_per_pixel,
+                             VkFormat format,
+                             VkImageUsageFlags usage,
+                             MlbVmaImage *out_img) {
+    return mlb_vma_create_image_2d_array(alloc, width, height, mip_levels, 1u,
+                                         bytes_per_pixel, format, usage, 0u, out_img);
+}
+
+bool mlb_vma_create_image_3d(MlbVmaAllocator *alloc,
+                             uint32_t width,
+                             uint32_t height,
+                             uint32_t depth,
+                             uint32_t mip_levels,
+                             uint32_t bytes_per_pixel,
+                             VkFormat format,
+                             VkImageUsageFlags usage,
+                             MlbVmaImage *out_img) {
+    if (!alloc || !out_img || !width || !height) return false;
+    uint32_t d = depth ? (depth > 2048u ? 2048u : depth) : 1u;
+    uint64_t est = 0;
+    if (!mlb_vma_check_image_limits(width, height, mip_levels, bytes_per_pixel, &est) ||
+        est > MLB17_MAX_TEXTURE_BYTES / d) {
+        LOG_WARN_MSG(LOG_CAT_VK,
+                     "Rejected oversized 3D image (%ux%ux%u mips=%u bpp=%u)",
+                     width, height, d, mip_levels, bytes_per_pixel);
+        return false;
+    }
+    est *= d;
+
+    VkImageCreateInfo ici{};
+    ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    ici.imageType = VK_IMAGE_TYPE_3D;
+    ici.extent = { width, height, d };
+    ici.mipLevels = mip_levels ? mip_levels : 1u;
+    ici.arrayLayers = 1u;
+    ici.format = format;
+    ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    ici.usage = usage;
+    ici.samples = VK_SAMPLE_COUNT_1_BIT;
+    ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+
+    VmaAllocationCreateInfo aci{};
+    aci.usage = VMA_MEMORY_USAGE_AUTO;
+    aci.flags = VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
+
+    VkImage img = VK_NULL_HANDLE;
+    VmaAllocation vma_alloc = VK_NULL_HANDLE;
+    VkResult r = vmaCreateImage(alloc->handle, &ici, &aci, &img, &vma_alloc, nullptr);
+    if (r != VK_SUCCESS) {
+        vk_ctx_check_result(r, "vmaCreateImage(3D)");
+        return false;
+    }
+
+    out_img->image = img;
+    out_img->allocation = static_cast<void *>(vma_alloc);
+    out_img->width = width;
+    out_img->height = height;
+    out_img->depth = d;
+    out_img->mip_levels = ici.mipLevels;
+    out_img->array_layers = 1u;
+    out_img->format = format;
+    out_img->estimated_bytes = est;
+    PROF_ADD_MEM_ALLOC(est);
+    diag_mem_record_vma_alloc(true, est);
+    MLB17_TRACY_ALLOC(img, static_cast<size_t>(est));
     return true;
 }
 
 void mlb_vma_destroy_image(MlbVmaAllocator *alloc, MlbVmaImage *img) {
     if (!alloc || !img || img->image == VK_NULL_HANDLE) return;
+    MLB17_TRACY_FREE(img->image);
+    diag_mem_record_vma_free(true, img->estimated_bytes);
     vmaDestroyImage(alloc->handle, img->image, static_cast<VmaAllocation>(img->allocation));
     std::memset(img, 0, sizeof(*img));
 }

@@ -45,6 +45,34 @@ typedef struct VideoCoreStats {
     uint64_t rt_clears;
     /* Phase 4.6 per-frame batching stats */
     uint64_t frame_flushes;
+    /* Buffer cache sub-slice & LRU eviction stats */
+    uint64_t buffer_subslice_hits;
+    uint64_t buffer_cache_evictions;
+    /* TDR-safe indirect clamps, shadow compare histogram, and device-lost flag */
+    uint64_t indirect_clamps;
+    uint64_t cmp_func_counts[8];
+    uint64_t col_fmt_counts[10];
+    uint64_t cb_clear_valid_count;
+    uint64_t cb_clear_default_count;
+    uint64_t rt_alias_copies;
+    uint64_t ssbo_tex_copies;
+    uint64_t ssbo_tex_tiled_copies;
+    uint64_t unaligned_dirty_copies;
+    uint64_t dma_gpu_ops;
+    uint64_t tex_3d_binds;
+    uint64_t mip_gen_count;
+    uint64_t gds_dispatches;
+    uint64_t gds_dma_ops;
+    uint64_t dummy_tex_binds;
+    uint64_t dummy_tex_read_fail;
+    uint64_t dummy_tex_addr_low;
+    uint64_t dummy_ssbo_binds;
+    uint64_t cb_slice_nonzero;
+    uint64_t db_slice_nonzero;
+    uint64_t cull_none_draws;
+    uint64_t cull_front_draws;
+    uint64_t cull_back_draws;
+    uint32_t device_lost;
 } VideoCoreStats;
 
 VideoCore *vc_create(VkContext *vk);
@@ -105,6 +133,8 @@ bool vc_dump_render_target_ppm(VideoCore *vc,
 uint64_t vc_get_last_render_target_addr(const VideoCore *vc);
 
 void vc_get_stats(const VideoCore *vc, VideoCoreStats *out);
+bool vc_get_device_lost_info(const VideoCore *vc, char *out, size_t cap);
+bool vc_get_last_clamp_info(const VideoCore *vc, char *out, size_t cap);
 
 #ifdef __cplusplus
 }

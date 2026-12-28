@@ -100,6 +100,7 @@ typedef struct RuntimeContext {
     FILE *pm4_dump_fp;
     PlatMutex pm4_dump_lock;
     bool pm4_dump_lock_init;
+    _Atomic uint32_t pm4_anomaly_count;
 
     RuntimeWatchdogCallback watchdog_cb;
     void *watchdog_cb_udata;

@@ -239,4 +239,49 @@ void plat_thread_set_name(const char *name) {
     if (name) pthread_setname_np(pthread_self(), name);
 }
 
+bool plat_thread_get_times_ns(void *os_handle, uint64_t *out_user_ns, uint64_t *out_kernel_ns) {
+    if (os_handle != NULL) {
+        return false;
+    }
+    struct timespec ts;
+    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) != 0) {
+        return false;
+    }
+    uint64_t ns = (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+    if (out_user_ns) *out_user_ns = ns;
+    if (out_kernel_ns) *out_kernel_ns = 0u;
+    return true;
+}
+
+uint32_t plat_thread_get_cpu_index(void) {
+#if defined(__linux__)
+    int cpu = sched_getcpu();
+    return cpu >= 0 ? (uint32_t)cpu : 0u;
+#else
+    return 0u;
+#endif
+}
+
+uint64_t plat_thread_get_affinity_mask(void) {
+#if defined(__linux__)
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    if (pthread_getaffinity_np(pthread_self(), sizeof(set), &set) != 0) {
+        return 0u;
+    }
+    uint64_t mask = 0u;
+    for (int i = 0; i < 64; ++i) {
+        if (CPU_ISSET(i, &set)) mask |= (1ULL << i);
+    }
+    return mask;
+#else
+    return 0u;
+#endif
+}
+
+uint32_t plat_host_cpu_count(void) {
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    return n > 0 ? (uint32_t)n : 1u;
+}
+
 #endif /* !_WIN32 */

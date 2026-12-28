@@ -1,5 +1,6 @@
 #define _CRT_RAND_S
 #include "hle/libkernel_ext.h"
+#include "core/diag.h"
 #include "core/log.h"
 #include "core/orbis_error.h"
 #include "core/platform.h"
@@ -61,7 +62,12 @@ static PS4_ABI void k_pthread_cxa_finalize(void *dso) { (void)dso; }
 static PS4_ABI int32_t k_elf_phdr_match_addr(void *info, void *addr) {
     (void)info; (void)addr; return 0;
 }
-static PS4_ABI void k_exit(int32_t code) { exit(code); }
+static PS4_ABI void k_exit(int32_t code) {
+    void *caller = __builtin_return_address(0);
+    LOG_WARN_MSG(LOG_CAT_HLE, "Guest _exit(%d) called from %p", code, caller);
+    log_flush();
+    exit(code);
+}
 static PS4_ABI int32_t k_getpagesize(void) { return (int32_t)MLB17_PS4_PAGE_SIZE; }
 static PS4_ABI void *k_tls_get_addr(const uint64_t *idx) {
     if (!g_modmgr || !idx) return NULL;
@@ -251,9 +257,18 @@ typedef struct GuestOrbisTm {
 } GuestOrbisTm;
 
 static PS4_ABI uint64_t k_get_tsc_freq(void) { return plat_tsc_freq(); }
-static PS4_ABI uint64_t k_read_tsc(void) { return plat_tsc_read(); }
-static PS4_ABI uint64_t k_get_proc_time(void) { return plat_time_ns() / 1000ULL; }
-static PS4_ABI uint64_t k_get_proc_time_counter(void) { return plat_time_ns(); }
+static PS4_ABI uint64_t k_read_tsc(void) {
+    diag_timing_record_clock_query(DIAG_CLK_TSC);
+    return plat_tsc_read();
+}
+static PS4_ABI uint64_t k_get_proc_time(void) {
+    diag_timing_record_clock_query(DIAG_CLK_PROC_TIME);
+    return plat_time_ns() / 1000ULL;
+}
+static PS4_ABI uint64_t k_get_proc_time_counter(void) {
+    diag_timing_record_clock_query(DIAG_CLK_PROC_TIME);
+    return plat_time_ns();
+}
 static PS4_ABI uint64_t k_get_proc_time_counter_freq(void) { return 1000000000ULL; }
 
 /* Single coherent host wall-clock sample in nanoseconds since Unix epoch.
@@ -278,6 +293,7 @@ static uint64_t host_realtime_ns(void) {
 
 static PS4_ABI int32_t k_clock_gettime(int32_t clk, GuestTimespec *ts) {
     if (!ts) return ORBIS_KERNEL_ERROR_EINVAL;
+    diag_timing_record_clock_query(DIAG_CLK_CLOCK_GETTIME);
     if (clk == 0 || clk == 13) { /* CLOCK_REALTIME */
         uint64_t rt_ns = host_realtime_ns();
         ts->tv_sec = (int64_t)(rt_ns / 1000000000ULL);
@@ -299,10 +315,24 @@ static PS4_ABI int32_t posix_clock_gettime(int32_t clk, GuestTimespec *ts) {
 static PS4_ABI int32_t k_gettimeofday(GuestTimeval *tv, void *tz) {
     (void)tz;
     if (!tv) return ORBIS_KERNEL_ERROR_EINVAL;
+    diag_timing_record_clock_query(DIAG_CLK_GETTIMEOFDAY);
     uint64_t rt_ns = host_realtime_ns();
     tv->tv_sec = (int64_t)(rt_ns / 1000000000ULL);
     tv->tv_usec = (int64_t)((rt_ns / 1000ULL) % 1000000ULL);
     return ORBIS_OK;
+}
+
+static void sleep_measured_ns(uint64_t ns) {
+    if (!diag_is_enabled()) {
+        plat_sleep_ns(ns);
+        return;
+    }
+    uint64_t t0 = plat_time_ns();
+    diag_thread_enter_wait(DIAG_TSTATE_SLEEPING, 0u, "sleep");
+    plat_sleep_ns(ns);
+    uint64_t actual = plat_time_ns() - t0;
+    diag_thread_leave_wait(DIAG_TSTATE_SLEEPING, actual);
+    diag_timing_record_sleep(ns, actual);
 }
 
 static PS4_ABI int32_t k_nanosleep(const GuestTimespec *req, GuestTimespec *rem) {
@@ -310,7 +340,7 @@ static PS4_ABI int32_t k_nanosleep(const GuestTimespec *req, GuestTimespec *rem)
         return ORBIS_KERNEL_ERROR_EINVAL;
     }
     uint64_t ns = (uint64_t)req->tv_sec * 1000000000ULL + (uint64_t)req->tv_nsec;
-    plat_sleep_ns(ns);
+    sleep_measured_ns(ns);
     if (rem) { rem->tv_sec = 0; rem->tv_nsec = 0; }
     return ORBIS_OK;
 }
@@ -320,8 +350,8 @@ static PS4_ABI int32_t posix_nanosleep(const GuestTimespec *req, GuestTimespec *
     return 0;
 }
 
-static PS4_ABI int32_t k_usleep(uint32_t us) { plat_sleep_ns((uint64_t)us * 1000ULL); return ORBIS_OK; }
-static PS4_ABI int32_t k_sleep(uint32_t s) { plat_sleep_ns((uint64_t)s * 1000000000ULL); return ORBIS_OK; }
+static PS4_ABI int32_t k_usleep(uint32_t us) { sleep_measured_ns((uint64_t)us * 1000ULL); return ORBIS_OK; }
+static PS4_ABI int32_t k_sleep(uint32_t s) { sleep_measured_ns((uint64_t)s * 1000000000ULL); return ORBIS_OK; }
 
 static void fill_orbis_tm(GuestOrbisTm *out, const struct tm *src) {
     out->tm_sec = src->tm_sec;
@@ -630,18 +660,25 @@ static PS4_ABI int32_t k_fstat(int32_t fd, void *out) {
 }
 static PS4_ABI int32_t k_fsync(int32_t fd) { (void)fd; return ORBIS_OK; }
 static PS4_ABI int32_t k_ftruncate(int32_t fd, int64_t sz) {
-    (void)fd; (void)sz; return ORBIS_KERNEL_ERROR_ENOSYS;
+    (void)fd; (void)sz;
+    DIAG_API_TRACK("libkernel", "sceKernelFtruncate", DIAG_API_STUB, ORBIS_KERNEL_ERROR_ENOSYS);
+    return ORBIS_KERNEL_ERROR_ENOSYS;
 }
 static PS4_ABI int32_t k_truncate(const char *p, int64_t sz) {
-    (void)p; (void)sz; return ORBIS_KERNEL_ERROR_ENOSYS;
+    (void)p; (void)sz;
+    DIAG_API_TRACK("libkernel", "sceKernelTruncate", DIAG_API_STUB, ORBIS_KERNEL_ERROR_ENOSYS);
+    return ORBIS_KERNEL_ERROR_ENOSYS;
 }
 static PS4_ABI int32_t k_rmdir(const char *p) { return k_unlink(p); }
 static PS4_ABI int32_t k_fcntl(int32_t fd, int32_t cmd, int64_t arg) {
-    (void)fd; (void)cmd; (void)arg; return 0;
+    (void)fd; (void)cmd; (void)arg;
+    DIAG_API_TRACK("libkernel", "sceKernelFcntl", DIAG_API_STUB, 0);
+    return 0;
 }
 static PS4_ABI int32_t k_getdirentries(int32_t fd, char *buf, uint64_t sz, int64_t *basep) {
     (void)fd; (void)buf; (void)sz;
     if (basep) *basep = 0;
+    DIAG_API_TRACK("libkernel", "sceKernelGetdirentries", DIAG_API_STUB, 0);
     return 0;
 }
 
@@ -962,17 +999,32 @@ static PS4_ABI int32_t k_thread_detach(HleThreadHandle *t) {
 }
 static PS4_ABI void k_thread_exit(void *ret) { hle_thread_exit(ret); }
 static PS4_ABI void k_thread_yield(void) { hle_thread_yield(); }
-static PS4_ABI uint64_t k_thread_self(void) { return hle_thread_self_id(); }
+static PS4_ABI uint64_t k_thread_self(void) {
+    return (uint64_t)(uintptr_t)hle_thread_self();
+}
 static PS4_ABI int32_t k_thread_equal(uint64_t a, uint64_t b) { return a == b ? 1 : 0; }
-static PS4_ABI int32_t k_thread_prio_ok(uint64_t t, int32_t p) { (void)t; (void)p; return ORBIS_OK; }
+static PS4_ABI int32_t k_thread_prio_ok(uint64_t t, int32_t p) {
+    (void)t;
+    diag_thread_set_priority(0u, p);
+    return ORBIS_OK;
+}
 static PS4_ABI int32_t k_thread_getprio(uint64_t t, int32_t *p) {
     (void)t; if (!p) return ORBIS_KERNEL_ERROR_EINVAL; *p = 700; return ORBIS_OK;
 }
-static PS4_ABI int32_t k_thread_setaff(uint64_t t, uint64_t m) { (void)t; (void)m; return ORBIS_OK; }
+static PS4_ABI int32_t k_thread_setaff(uint64_t t, uint64_t m) {
+    (void)t;
+    diag_thread_set_affinity(0u, m);
+    DIAG_API_TRACK("libkernel", "scePthreadSetaffinity", DIAG_API_PARTIAL, ORBIS_OK);
+    return ORBIS_OK;
+}
 static PS4_ABI int32_t k_thread_getaff(uint64_t t, uint64_t *m) {
     (void)t; if (!m) return ORBIS_KERNEL_ERROR_EINVAL; *m = 0x3Fu; return ORBIS_OK;
 }
-static PS4_ABI int32_t k_thread_cancel(HleThreadHandle *t) { (void)t; return ORBIS_KERNEL_ERROR_ENOSYS; }
+static PS4_ABI int32_t k_thread_cancel(HleThreadHandle *t) {
+    (void)t;
+    DIAG_API_TRACK("libkernel", "scePthreadCancel", DIAG_API_STUB, ORBIS_KERNEL_ERROR_ENOSYS);
+    return ORBIS_KERNEL_ERROR_ENOSYS;
+}
 static PS4_ABI int32_t k_thread_once(HleOnce *o, void (PS4_ABI *fn)(void)) { return hle_thread_once(o, fn); }
 static PS4_ABI int32_t k_key_create(uint32_t *k, void (PS4_ABI *d)(void *)) { return hle_key_create(k, d); }
 static PS4_ABI int32_t k_key_delete(uint32_t k) { return hle_key_delete(k); }
@@ -1103,10 +1155,10 @@ size_t hle_register_kernel_ext_symbols(NidRegistry *reg) {
         { "libkernel", "sceKernelStat",                 NULL, (void *)&k_stat, 0 },
         { "libkernel", "sceKernelFstat",                NULL, (void *)&k_fstat, 0 },
         { "libkernel", "sceKernelFsync",                NULL, (void *)&k_fsync, 0 },
-        { "libkernel", "sceKernelFtruncate",            NULL, (void *)&k_ftruncate, 0 },
-        { "libkernel", "sceKernelTruncate",             NULL, (void *)&k_truncate, 0 },
-        { "libkernel", "sceKernelFcntl",                NULL, (void *)&k_fcntl, 0 },
-        { "libkernel", "sceKernelGetdirentries",        NULL, (void *)&k_getdirentries, 0 },
+        { "libkernel", "sceKernelFtruncate",            NULL, (void *)&k_ftruncate, NID_SYM_STUB },
+        { "libkernel", "sceKernelTruncate",             NULL, (void *)&k_truncate, NID_SYM_STUB },
+        { "libkernel", "sceKernelFcntl",                NULL, (void *)&k_fcntl, NID_SYM_STUB },
+        { "libkernel", "sceKernelGetdirentries",        NULL, (void *)&k_getdirentries, NID_SYM_STUB },
 
         /* Equeue & Sema */
         { "libkernel", "sceKernelCreateEqueue",         NULL, (void *)&k_eq_create, 0 },
@@ -1171,9 +1223,9 @@ size_t hle_register_kernel_ext_symbols(NidRegistry *reg) {
         { "libkernel", "scePthreadEqual",               NULL, (void *)&k_thread_equal, 0 },
         { "libkernel", "scePthreadGetprio",             NULL, (void *)&k_thread_getprio, 0 },
         { "libkernel", "scePthreadSetprio",             NULL, (void *)&k_thread_prio_ok, 0 },
-        { "libkernel", "scePthreadSetaffinity",         NULL, (void *)&k_thread_setaff, 0 },
+        { "libkernel", "scePthreadSetaffinity",         NULL, (void *)&k_thread_setaff, NID_SYM_PARTIAL },
         { "libkernel", "scePthreadGetaffinity",         NULL, (void *)&k_thread_getaff, 0 },
-        { "libkernel", "scePthreadCancel",              NULL, (void *)&k_thread_cancel, 0 },
+        { "libkernel", "scePthreadCancel",              NULL, (void *)&k_thread_cancel, NID_SYM_STUB },
         { "libkernel", "scePthreadOnce",                NULL, (void *)&k_thread_once, 0 },
         { "libkernel", "scePthreadKeyCreate",           NULL, (void *)&k_key_create, 0 },
         { "libkernel", "scePthreadKeyDelete",           NULL, (void *)&k_key_delete, 0 },

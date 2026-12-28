@@ -21,6 +21,7 @@ typedef struct HleThreadHandle {
     char name[32];
     bool detached;
     bool active;
+    bool is_main;
 } HleThreadHandle;
 
 typedef struct HleOnce {
@@ -38,6 +39,7 @@ int32_t hle_thread_detach(HleThreadHandle *thread);
 void hle_thread_exit(void *ret);
 void hle_thread_yield(void);
 uint64_t hle_thread_self_id(void);
+HleThreadHandle *hle_thread_self(void);
 int32_t hle_thread_once(HleOnce *once, void (PS4_ABI *init_fn)(void));
 
 /* Per-thread key storage (POSIX pthread_key_* contract) */

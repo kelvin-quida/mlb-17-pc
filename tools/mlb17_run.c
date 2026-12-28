@@ -1,6 +1,9 @@
 #include "audio/sdl_audio.h"
+#include "core/diag.h"
 #include "core/log.h"
 #include "core/platform.h"
+#include "core/tracy_bridge.h"
+#include "gpu/renderdoc_bridge.h"
 #include "gpu/video_core.h"
 #include "gpu/vk_context.h"
 #include "hle/audio.h"
@@ -35,6 +38,10 @@ typedef struct FlipCtx {
     const char *dump_frame_path;
     uint64_t dump_frame_index;
     uint64_t auto_press_flip;
+    uint64_t rdoc_capture_frame;
+    uint32_t rdoc_capture_count;
+    bool rdoc_capturing;
+    uint32_t rdoc_captured_frames;
     uint64_t flip_seen;
     bool dumped_once;
     bool use_window;
@@ -57,7 +64,8 @@ static void print_gpu_stats(FILE *fp, const RuntimeContext *rt, const VideoCore 
         vc_get_stats(vc, &vcs);
         fprintf(fp, "VideoCore  : draws=%llu skipped=%llu resolves=%llu clears=%llu flushes=%llu pipes=%llu "
                 "sh_ok=%llu sh_fb=%llu sh_hit=%llu sh_miss=%llu rts=%llu tex=%llu bc=%llu "
-                "ind_tex=%llu rt_reuse=%llu pres_rt=%llu pres_fb=%llu\n",
+                "ind_tex=%llu rt_reuse=%llu pres_rt=%llu pres_fb=%llu "
+                "buf_hit=%llu buf_miss=%llu buf_sub=%llu buf_ev=%llu disp=%llu ind_clamp=%llu dev_lost=%u\n",
                 (unsigned long long)vcs.draws_executed,
                 (unsigned long long)vcs.draws_skipped,
                 (unsigned long long)vcs.cb_resolves,
@@ -74,7 +82,77 @@ static void print_gpu_stats(FILE *fp, const RuntimeContext *rt, const VideoCore 
                 (unsigned long long)vcs.indirect_textures_bound,
                 (unsigned long long)vcs.rt_texture_reuses,
                 (unsigned long long)vcs.vk_presents_from_rt,
-                (unsigned long long)vcs.vk_presents_fallback);
+                (unsigned long long)vcs.vk_presents_fallback,
+                (unsigned long long)vcs.buffer_cache_hits,
+                (unsigned long long)vcs.buffer_cache_misses,
+                (unsigned long long)vcs.buffer_subslice_hits,
+                (unsigned long long)vcs.buffer_cache_evictions,
+                (unsigned long long)vcs.dispatches,
+                (unsigned long long)vcs.indirect_clamps,
+                (unsigned)vcs.device_lost);
+        bool has_cmp = false;
+        for (int i = 0; i < 8; ++i) {
+            if (vcs.cmp_func_counts[i] != 0u) { has_cmp = true; break; }
+        }
+        if (has_cmp) {
+            fprintf(fp, "ShadowCmp  : f0=%llu f1=%llu f2=%llu f3=%llu f4=%llu f5=%llu f6=%llu f7=%llu\n",
+                    (unsigned long long)vcs.cmp_func_counts[0],
+                    (unsigned long long)vcs.cmp_func_counts[1],
+                    (unsigned long long)vcs.cmp_func_counts[2],
+                    (unsigned long long)vcs.cmp_func_counts[3],
+                    (unsigned long long)vcs.cmp_func_counts[4],
+                    (unsigned long long)vcs.cmp_func_counts[5],
+                    (unsigned long long)vcs.cmp_func_counts[6],
+                    (unsigned long long)vcs.cmp_func_counts[7]);
+        }
+        bool has_col_fmt = false;
+        for (int i = 0; i < 10; ++i) {
+            if (vcs.col_fmt_counts[i] != 0u) { has_col_fmt = true; break; }
+        }
+        if (has_col_fmt) {
+            fprintf(fp, "ColFmt     : c0=%llu c1=%llu c2=%llu c3=%llu c4=%llu c5=%llu c6=%llu c7=%llu c8=%llu c9=%llu\n",
+                    (unsigned long long)vcs.col_fmt_counts[0],
+                    (unsigned long long)vcs.col_fmt_counts[1],
+                    (unsigned long long)vcs.col_fmt_counts[2],
+                    (unsigned long long)vcs.col_fmt_counts[3],
+                    (unsigned long long)vcs.col_fmt_counts[4],
+                    (unsigned long long)vcs.col_fmt_counts[5],
+                    (unsigned long long)vcs.col_fmt_counts[6],
+                    (unsigned long long)vcs.col_fmt_counts[7],
+                    (unsigned long long)vcs.col_fmt_counts[8],
+                    (unsigned long long)vcs.col_fmt_counts[9]);
+        }
+        fprintf(fp, "CbClear    : valid=%llu default=%llu\n",
+                (unsigned long long)vcs.cb_clear_valid_count,
+                (unsigned long long)vcs.cb_clear_default_count);
+        fprintf(fp, "GpuAlias   : rt_alias=%llu ssbo_tex=%llu ssbo_tiled=%llu unalign_buf=%llu dma_gpu=%llu t3d=%llu mips=%llu gds_disp=%llu gds_dma=%llu\n",
+                (unsigned long long)vcs.rt_alias_copies,
+                (unsigned long long)vcs.ssbo_tex_copies,
+                (unsigned long long)vcs.ssbo_tex_tiled_copies,
+                (unsigned long long)vcs.unaligned_dirty_copies,
+                (unsigned long long)vcs.dma_gpu_ops,
+                (unsigned long long)vcs.tex_3d_binds,
+                (unsigned long long)vcs.mip_gen_count,
+                (unsigned long long)vcs.gds_dispatches,
+                (unsigned long long)vcs.gds_dma_ops);
+        fprintf(fp, "DescBind   : dtex=%llu (rf=%llu al=%llu) dssbo=%llu cb_sl=%llu db_sl=%llu cull(n=%llu f=%llu b=%llu)\n",
+                (unsigned long long)vcs.dummy_tex_binds,
+                (unsigned long long)vcs.dummy_tex_read_fail,
+                (unsigned long long)vcs.dummy_tex_addr_low,
+                (unsigned long long)vcs.dummy_ssbo_binds,
+                (unsigned long long)vcs.cb_slice_nonzero,
+                (unsigned long long)vcs.db_slice_nonzero,
+                (unsigned long long)vcs.cull_none_draws,
+                (unsigned long long)vcs.cull_front_draws,
+                (unsigned long long)vcs.cull_back_draws);
+        char dl_buf[512];
+        if (vc_get_device_lost_info(vc, dl_buf, sizeof(dl_buf))) {
+            fprintf(fp, "DeviceLost : %s\n", dl_buf);
+        }
+        char cl_buf[384];
+        if (vc_get_last_clamp_info(vc, cl_buf, sizeof(cl_buf))) {
+            fprintf(fp, "LastClamp  : %s\n", cl_buf);
+        }
     }
     HleAudioStats aus;
     hle_audio_get_stats(&aus);
@@ -111,6 +189,29 @@ static void on_video_out_flip(void *udata,
     FlipCtx *fc = (FlipCtx *)udata;
     if (!fc) return;
     fc->flip_seen++;
+    if (fc->vk && fc->vk->initialized && rdoc_is_available()) {
+        if (fc->rdoc_capturing) {
+            fc->rdoc_captured_frames++;
+            if (fc->rdoc_captured_frames >= (fc->rdoc_capture_count ? fc->rdoc_capture_count : 1u)) {
+                bool saved = rdoc_end_frame_capture(fc->vk->instance, NULL);
+                fc->rdoc_capturing = false;
+                LOG_INFO_MSG(LOG_CAT_VK, "RenderDoc capture ended (saved=%d, total=%u)",
+                             saved ? 1 : 0, rdoc_get_num_captures());
+            }
+        }
+        bool trigger_now = (fc->vk->rdoc_capture_requested != 0) ||
+                           (fc->rdoc_capture_frame > 0u && fc->flip_seen == fc->rdoc_capture_frame);
+        if (trigger_now && !fc->rdoc_capturing) {
+            fc->vk->rdoc_capture_requested = 0;
+            fc->rdoc_captured_frames = 0u;
+            fc->rdoc_capturing = true;
+            char title[64];
+            snprintf(title, sizeof(title), "MLB17 flip=%llu", (unsigned long long)fc->flip_seen);
+            rdoc_set_capture_title(title);
+            rdoc_start_frame_capture(fc->vk->instance, NULL);
+            LOG_INFO_MSG(LOG_CAT_VK, "RenderDoc capture started at flip=%llu", (unsigned long long)fc->flip_seen);
+        }
+    }
     if (fc->use_window && fc->vk && fc->vk->initialized) {
         if (fc->vc) {
             if (slot) {
@@ -166,11 +267,22 @@ typedef struct GuestMainArgs {
 static void *guest_main_thread_fn(void *arg) {
     GuestMainArgs *ga = (GuestMainArgs *)arg;
     plat_thread_set_name("guest_main");
+    diag_thread_register(DIAG_THREAD_GUEST, "guest_main", 0u);
+    MLB17_TRACY_THREAD_NAME("guest_main");
     runtime_init_current_thread_tcb();
     ga->rc = runtime_execute_stages(ga->rt, ga->max_stage);
     runtime_teardown_current_thread_tcb();
+    diag_thread_unregister();
     atomic_store_explicit(&ga->done, true, memory_order_release);
     return NULL;
+}
+
+static void on_diag_rdoc_anomaly(void *udata, const char *reason) {
+    (void)udata;
+    if (rdoc_is_available()) {
+        rdoc_set_capture_title(reason ? reason : "anomaly");
+        rdoc_trigger_capture();
+    }
 }
 
 int main(int argc, char **argv) {
@@ -179,7 +291,10 @@ int main(int argc, char **argv) {
                 "Usage: %s <ps4_game_dir> [--user-dir <dir>] "
                 "[--stage link|libc|prx|eboot] [--log debug|info|warn|error] "
                 "[--timeout-ms <ms>] [--dump-pm4 <path>] [--dump-frame <path.ppm>] "
-                "[--dump-frame-index <N>] [--auto-press-flip <N>] [--gpu] [--window] [--no-fs-patch]\n",
+                "[--dump-frame-index <N>] [--auto-press-flip <N>] [--gpu] [--window] [--no-fs-patch]\n"
+                "Diagnostics: [--profile off|light|full] [--diag-dir <dir>] [--trace-out <path.json>] "
+                "[--diag-interval-ms <ms>] [--vk-validation] [--no-vk-validation] [--vk-gpu-validation] "
+                "[--rdoc-capture-frame <N>] [--rdoc-capture-count <K>]\n",
                 argc > 0 ? argv[0] : "mlb17-run");
         return 2;
     }
@@ -194,6 +309,13 @@ int main(int argc, char **argv) {
     const char *dump_frame_path = NULL;
     uint64_t dump_frame_index = 30u;
     uint64_t auto_press_flip = 0u;
+    uint64_t rdoc_capture_frame = 0u;
+    uint32_t rdoc_capture_count = 1u;
+    VkContextOptions vk_opts = { false, false, false };
+    DiagConfig diag_cfg;
+    diag_config_default(&diag_cfg);
+    char diag_dir_buf[640];
+    diag_dir_buf[0] = '\0';
 
     for (int i = 2; i < argc; ++i) {
         if (strcmp(argv[i], "--user-dir") == 0 && i + 1 < argc) {
@@ -219,6 +341,30 @@ int main(int argc, char **argv) {
             dump_frame_index = strtoull(argv[++i], NULL, 10);
         } else if (strcmp(argv[i], "--auto-press-flip") == 0 && i + 1 < argc) {
             auto_press_flip = strtoull(argv[++i], NULL, 10);
+        } else if (strcmp(argv[i], "--profile") == 0 && i + 1 < argc) {
+            if (!diag_mode_from_string(argv[++i], &diag_cfg.mode)) {
+                fprintf(stderr, "Invalid --profile value: %s (expected off|light|full)\n", argv[i]);
+                return 2;
+            }
+        } else if (strcmp(argv[i], "--diag-dir") == 0 && i + 1 < argc) {
+            diag_cfg.output_dir = argv[++i];
+        } else if (strcmp(argv[i], "--trace-out") == 0 && i + 1 < argc) {
+            diag_cfg.trace_out_path = argv[++i];
+        } else if (strcmp(argv[i], "--diag-interval-ms") == 0 && i + 1 < argc) {
+            diag_cfg.periodic_flush_ms = (uint32_t)strtoul(argv[++i], NULL, 10);
+        } else if (strcmp(argv[i], "--vk-validation") == 0) {
+            vk_opts.enable_validation = true;
+            vk_opts.enable_debug_utils = true;
+        } else if (strcmp(argv[i], "--no-vk-validation") == 0) {
+            vk_opts.enable_validation = false;
+        } else if (strcmp(argv[i], "--vk-gpu-validation") == 0) {
+            vk_opts.enable_validation = true;
+            vk_opts.enable_gpu_assisted = true;
+            vk_opts.enable_debug_utils = true;
+        } else if (strcmp(argv[i], "--rdoc-capture-frame") == 0 && i + 1 < argc) {
+            rdoc_capture_frame = strtoull(argv[++i], NULL, 10);
+        } else if (strcmp(argv[i], "--rdoc-capture-count") == 0 && i + 1 < argc) {
+            rdoc_capture_count = (uint32_t)strtoul(argv[++i], NULL, 10);
         } else if (strcmp(argv[i], "--gpu") == 0) {
             use_gpu = true;
         } else if (strcmp(argv[i], "--window") == 0) {
@@ -233,16 +379,42 @@ int main(int argc, char **argv) {
     }
 
     log_init(log_level, false);
+    if (!diag_cfg.output_dir || strcmp(diag_cfg.output_dir, "mlb17_userdata/diag") == 0) {
+        snprintf(diag_dir_buf, sizeof(diag_dir_buf), "%s/diag",
+                 cfg.user_data_dir ? cfg.user_data_dir : "mlb17_userdata");
+        diag_cfg.output_dir = diag_dir_buf;
+    }
+    diag_cfg.rdoc_anomaly_trigger_fn = on_diag_rdoc_anomaly;
+    diag_init(&diag_cfg);
+    diag_thread_register(use_window ? DIAG_THREAD_HOST_MAIN : DIAG_THREAD_GUEST,
+                         use_window ? "host_sdl_main" : "guest_main", 0u);
+    MLB17_TRACY_THREAD_NAME(use_window ? "host_sdl_main" : "guest_main");
+
+    (void)rdoc_init();
+    if (rdoc_is_available()) {
+        char rdoc_tmpl[700];
+        snprintf(rdoc_tmpl, sizeof(rdoc_tmpl), "%s/mlb17_capture", diag_cfg.output_dir);
+        rdoc_set_capture_template(rdoc_tmpl);
+    }
 
     VkContext vk;
     memset(&vk, 0, sizeof(vk));
     VideoCore *vc = NULL;
     SdlAudioBackend sdl_audio;
     memset(&sdl_audio, 0, sizeof(sdl_audio));
+    char pipe_cache_path[700];
+    pipe_cache_path[0] = '\0';
     if (use_gpu) {
-        if (!vk_ctx_init(&vk, !use_window, "MLB The Show 17 (compat)", 1280, 720)) {
+        if (!vk_ctx_init_ex(&vk, !use_window, "MLB The Show 17 (compat)", 1280, 720, &vk_opts)) {
             fprintf(stderr, "vk_ctx_init failed\n");
+            diag_flush_outputs();
+            diag_shutdown();
             return 1;
+        }
+        if (cfg.user_data_dir && cfg.user_data_dir[0] != '\0') {
+            snprintf(pipe_cache_path, sizeof(pipe_cache_path), "%s/vk_pipeline_cache.bin",
+                     cfg.user_data_dir);
+            (void)vk_ctx_load_pipeline_cache(&vk, pipe_cache_path);
         }
         vc = vc_create(&vk);
         if (!vc) {
@@ -276,11 +448,16 @@ int main(int argc, char **argv) {
         .dump_frame_path = dump_frame_path,
         .dump_frame_index = dump_frame_index,
         .auto_press_flip = auto_press_flip,
+        .rdoc_capture_frame = rdoc_capture_frame,
+        .rdoc_capture_count = rdoc_capture_count,
+        .rdoc_capturing = false,
+        .rdoc_captured_frames = 0u,
         .flip_seen = 0u,
         .dumped_once = false,
         .use_window = use_window
     };
     runtime_set_watchdog_callback(&rt, on_watchdog, &flip_ctx);
+    pm4_set_mapping_callback(&rt.pm4, runtime_is_guest_mapped, &rt);
     if (vc) {
         vc_set_mapping_callback(vc, runtime_is_guest_mapped, &rt);
         vc_attach_pm4(vc, &rt.pm4);
@@ -308,6 +485,12 @@ int main(int argc, char **argv) {
            cfg.patch_fs_to_gs ? 1 : 0);
     printf("VFS        : /app0=%s (RO), user_dir=%s (RW)\n",
            cfg.game_dir, cfg.user_data_dir);
+    printf("Diag       : mode=%s dir=%s tracy=%d vvl=%d rdoc=%d\n",
+           diag_mode_name(diag_get_mode()),
+           diag_cfg.output_dir,
+           mlb17_tracy_is_compiled() ? 1 : 0,
+           (use_gpu && vk.caps.validation_enabled) ? 1 : 0,
+           rdoc_is_available() ? 1 : 0);
 
     if (!runtime_prepare_modules(&rt)) {
         fprintf(stderr, "runtime_prepare_modules failed\n");
@@ -351,6 +534,27 @@ int main(int argc, char **argv) {
         }
         while (!atomic_load_explicit(&ga.done, memory_order_acquire)) {
             if (!vk_ctx_wait_events(&vk, 4)) {
+                fprintf(stderr, "\n[INFO] Window closed / ESC pressed while guest still running; capturing live thread snapshot...\n");
+                char snap_path[700];
+                snprintf(snap_path, sizeof(snap_path), "%s/last_exit_snapshot.txt",
+                         cfg.user_data_dir ? cfg.user_data_dir : ".");
+                FILE *sfp = fopen(snap_path, "wb+");
+                if (sfp != NULL) {
+                    runtime_dump_live_threads(&rt, sfp);
+                    fflush(sfp);
+                    rewind(sfp);
+                    char buf[4096];
+                    size_t nread;
+                    while ((nread = fread(buf, 1, sizeof(buf), sfp)) > 0) {
+                        (void)fwrite(buf, 1, nread, stderr);
+                    }
+                    fclose(sfp);
+                    fprintf(stderr, "Snapshot   : %s\n", snap_path);
+                } else {
+                    runtime_dump_live_threads(&rt, stderr);
+                }
+                diag_flush_outputs();
+                fflush(stderr);
                 _Exit(0);
             }
             VkPadState ps;
@@ -399,11 +603,21 @@ int main(int argc, char **argv) {
     print_gpu_stats(stdout, &rt, vc);
     printf("VideoOut   : flips=%llu\n",
            (unsigned long long)rt.video_out.ports[0].flip_count);
+    if (diag_is_enabled()) {
+        diag_dump_text_report(stdout);
+        diag_flush_outputs();
+    }
+    diag_shutdown();
 
     runtime_destroy(&rt);
     hle_audio_set_backend(NULL);
     sdl_audio_destroy(&sdl_audio);
     if (vc) vc_destroy(vc);
-    if (use_gpu) vk_ctx_destroy(&vk);
+    if (use_gpu) {
+        if (pipe_cache_path[0] != '\0') {
+            (void)vk_ctx_save_pipeline_cache(&vk, pipe_cache_path);
+        }
+        vk_ctx_destroy(&vk);
+    }
     return (rc == 0) ? 0 : 1;
 }

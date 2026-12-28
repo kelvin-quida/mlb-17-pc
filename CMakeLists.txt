@@ -9,11 +9,35 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 option(MLB17_ENABLE_DIAGNOSTICS "Enable granular profiling and verbose diagnostic logs" ON)
 option(MLB17_BUILD_TESTS "Build automated unit and integration tests" ON)
+option(MLB17_ENABLE_TRACY "Enable Tracy Profiler client integration" OFF)
+set(MLB17_TRACY_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/tracy" CACHE PATH "Path to Tracy source tree")
 
 if(MLB17_ENABLE_DIAGNOSTICS)
     add_compile_definitions(MLB17_ENABLE_DIAGNOSTICS=1)
 else()
     add_compile_definitions(MLB17_ENABLE_DIAGNOSTICS=0)
+endif()
+
+set(MLB17_TRACY_ACTIVE FALSE)
+if(MLB17_ENABLE_TRACY)
+    if(EXISTS "${MLB17_TRACY_DIR}/public/TracyClient.cpp")
+        message(STATUS "Tracy Profiler enabled from ${MLB17_TRACY_DIR}")
+        add_compile_definitions(MLB17_ENABLE_TRACY=1 TRACY_ENABLE)
+        set(MLB17_TRACY_ACTIVE TRUE)
+    else()
+        message(WARNING "MLB17_ENABLE_TRACY=ON but ${MLB17_TRACY_DIR}/public/TracyClient.cpp was not found; building without Tracy")
+        add_compile_definitions(MLB17_ENABLE_TRACY=0)
+    endif()
+else()
+    add_compile_definitions(MLB17_ENABLE_TRACY=0)
+endif()
+
+find_path(MLB17_RENDERDOC_INCLUDE_DIR
+    NAMES renderdoc_app.h
+    HINTS "C:/Program Files/RenderDoc" "/usr/include" "/usr/local/include"
+)
+if(MLB17_RENDERDOC_INCLUDE_DIR)
+    message(STATUS "Found RenderDoc header: ${MLB17_RENDERDOC_INCLUDE_DIR}/renderdoc_app.h")
 endif()
 
 if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
@@ -118,12 +142,21 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/core/log.c")
     add_library(mlb17_core STATIC
         src/core/log.c
         src/core/profiler.c
+        src/core/diag.c
+        src/core/tracy_bridge.cpp
+        $<$<BOOL:${MLB17_TRACY_ACTIVE}>:${MLB17_TRACY_DIR}/public/TracyClient.cpp>
         $<$<PLATFORM_ID:Windows>:src/core/platform_win.c>
         $<$<NOT:$<PLATFORM_ID:Windows>>:src/core/platform_posix.c>
     )
     target_include_directories(mlb17_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    if(MLB17_TRACY_ACTIVE)
+        target_include_directories(mlb17_core PUBLIC "${MLB17_TRACY_DIR}/public")
+        if(WIN32)
+            target_link_libraries(mlb17_core PUBLIC ws2_32 dbghelp)
+        endif()
+    endif()
     if(NOT WIN32)
-        target_link_libraries(mlb17_core PUBLIC pthread)
+        target_link_libraries(mlb17_core PUBLIC pthread dl)
     endif()
 endif()
 
@@ -205,12 +238,17 @@ endif()
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/vk_context.c")
     add_library(mlb17_gpu STATIC
         src/gpu/gcn_decoder.c
+        src/gpu/renderdoc_bridge.c
         src/gpu/vk_context.c
         src/gpu/vma_allocator.cpp
         src/gpu/gcn_recompiler.cpp
         src/gpu/video_core.cpp
     )
     target_include_directories(mlb17_gpu PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    if(MLB17_RENDERDOC_INCLUDE_DIR)
+        target_include_directories(mlb17_gpu PRIVATE "${MLB17_RENDERDOC_INCLUDE_DIR}")
+        target_compile_definitions(mlb17_gpu PRIVATE MLB17_HAS_RENDERDOC_HEADER=1)
+    endif()
     target_link_libraries(mlb17_gpu PUBLIC mlb17_core mlb17_pm4 Vulkan::Vulkan SDL3::SDL3)
     if(TARGET MLB17::VMA)
         target_link_libraries(mlb17_gpu PUBLIC MLB17::VMA)
@@ -345,5 +383,12 @@ if(MLB17_BUILD_TESTS)
         endif()
         mlb17_copy_runtime_dlls(test_pm4_gpu)
         add_test(NAME gpu_pm4_vulkan COMMAND test_pm4_gpu)
+    endif()
+
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_compat_diag.c")
+        add_executable(test_compat_diag tests/test_compat_diag.c)
+        target_link_libraries(test_compat_diag PRIVATE mlb17_gpu mlb17_hle mlb17_loader mlb17_core Vulkan::Vulkan SDL3::SDL3)
+        mlb17_copy_runtime_dlls(test_compat_diag)
+        add_test(NAME compat_diag COMMAND test_compat_diag)
     endif()
 endif()

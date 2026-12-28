@@ -43,7 +43,14 @@ typedef struct GnmDriverState {
     void *eop_event_udata;
     uint64_t submit_count;
     uint64_t submit_flip_count;
+    uint64_t submit_errors;
+    uint32_t max_dcb_count;
+    uint32_t last_dcb_count;
     uint64_t mip_stats_reports;
+    uint64_t es_binds;
+    uint64_t gs_binds;
+    uint64_t hs_binds;
+    uint64_t ls_binds;
     const void *last_waited_addr;
     uint64_t tess_ring_base;
     bool initialized;

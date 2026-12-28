@@ -93,6 +93,9 @@ const char *gcn_format_name(GcnFormat fmt);
 /* Decodes until S_ENDPGM (inclusive), capped at max_dwords. Returns 0 if invalid/unterminated. */
 size_t gcn_measure_shader_dwords(const uint32_t *code, size_t max_dwords);
 
+/* Decodes a fetch shader until s_setpc_b64 (SOP1 0x20) or S_ENDPGM (inclusive), capped at max_dwords. */
+size_t gcn_measure_fetch_shader_dwords(const uint32_t *code, size_t max_dwords);
+
 /* Scans a PS4 .FXBPS4 shader container for "OrbShdr" footers and extracts GCN code slices. */
 size_t fxbps4_extract_shaders(const uint8_t *data,
                               size_t size,

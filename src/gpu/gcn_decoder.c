@@ -77,6 +77,12 @@ bool gcn_decode_instruction(const uint32_t *code, size_t avail_dwords, GcnInstru
         out->smrd_offset = w & 0xFFu;
         out->src0 = (w >> 9) & 0x3Fu;
         out->src1 = w & 0xFFu;
+        if (!out->smrd_imm && out->smrd_offset == 255u) {
+            if (avail_dwords < 2) return false;
+            out->has_literal = true;
+            out->literal = code[1];
+            out->dword_len = 2;
+        }
         return true;
     }
     if (p6 == 0x32u) { /* VINTRP (32-bit) */
@@ -267,6 +273,25 @@ size_t gcn_measure_shader_dwords(const uint32_t *code, size_t max_dwords) {
         }
     }
     return last_endpgm;
+}
+
+size_t gcn_measure_fetch_shader_dwords(const uint32_t *code, size_t max_dwords) {
+    if (!code || max_dwords == 0u) return 0u;
+    size_t pos = 0u;
+    while (pos < max_dwords) {
+        GcnInstruction ins;
+        if (!gcn_decode_instruction(code + pos, max_dwords - pos, &ins)) {
+            return pos;
+        }
+        pos += ins.dword_len;
+        if (ins.format == GCN_FMT_SOP1 && ins.opcode == 0x20u) { /* s_setpc_b64 */
+            return pos;
+        }
+        if (ins.format == GCN_FMT_SOPP && ins.is_endpgm) {
+            return pos;
+        }
+    }
+    return pos;
 }
 
 static uint32_t read_le32(const uint8_t *p) {

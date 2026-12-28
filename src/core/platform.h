@@ -103,6 +103,10 @@ void plat_thread_detach(PlatThread *t);
 void plat_thread_yield(void);
 uint64_t plat_thread_current_id(void);
 void plat_thread_set_name(const char *name);
+bool plat_thread_get_times_ns(void *os_handle, uint64_t *out_user_ns, uint64_t *out_kernel_ns);
+uint32_t plat_thread_get_cpu_index(void);
+uint64_t plat_thread_get_affinity_mask(void);
+uint32_t plat_host_cpu_count(void);
 
 /* Host process environment helpers */
 uint64_t plat_align_up(uint64_t value, uint64_t align);

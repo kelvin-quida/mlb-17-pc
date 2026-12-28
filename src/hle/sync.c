@@ -1,7 +1,9 @@
 #include "hle/sync.h"
+#include "core/diag.h"
 #include "core/orbis_error.h"
 #include "core/profiler.h"
 
+#include <stdatomic.h>
 #include <string.h>
 
 /* ---- Mutex ---- */
@@ -39,11 +41,16 @@ int32_t hle_mutex_lock(HleMutex *m) {
 
     if (plat_mutex_trylock(&m->inner)) {
         PROF_ADD_MUTEX(false, 0);
+        diag_sync_acquire_end((uint64_t)(uintptr_t)m, DIAG_SYNC_MUTEX, false, false, 0u);
     } else {
         uint64_t t0 = PROF_TIME_NOW();
+        uint64_t dt0 = diag_is_enabled() ? plat_time_ns() : 0u;
         (void)t0;
+        if (dt0 != 0u) diag_sync_acquire_begin((uint64_t)(uintptr_t)m, DIAG_SYNC_MUTEX, NULL);
         plat_mutex_lock(&m->inner);
+        uint64_t wait_ns = dt0 ? (plat_time_ns() - dt0) : 0u;
         PROF_ADD_MUTEX(true, PROF_TIME_NOW() - t0);
+        if (dt0 != 0u) diag_sync_acquire_end((uint64_t)(uintptr_t)m, DIAG_SYNC_MUTEX, true, false, wait_ns);
     }
     m->owner_tid = tid;
     m->recursion = 1;
@@ -86,6 +93,7 @@ int32_t hle_mutex_unlock(HleMutex *m) {
     }
     m->recursion = 0;
     m->owner_tid = 0;
+    diag_sync_release((uint64_t)(uintptr_t)m, DIAG_SYNC_MUTEX);
     plat_mutex_unlock(&m->inner);
     return ORBIS_OK;
 }
@@ -112,7 +120,12 @@ int32_t hle_cond_wait(HleCond *c, HleMutex *m) {
     uint32_t saved_rec = m->recursion;
     m->owner_tid = 0;
     m->recursion = 0;
+    uint64_t dt0 = diag_is_enabled() ? plat_time_ns() : 0u;
+    if (dt0 != 0u) diag_sync_acquire_begin((uint64_t)(uintptr_t)c, DIAG_SYNC_COND, NULL);
     plat_cond_wait(&c->inner, &m->inner);
+    if (dt0 != 0u) {
+        diag_sync_acquire_end((uint64_t)(uintptr_t)c, DIAG_SYNC_COND, true, false, plat_time_ns() - dt0);
+    }
     m->owner_tid = saved_tid;
     m->recursion = saved_rec;
     return ORBIS_OK;
@@ -124,7 +137,12 @@ int32_t hle_cond_timedwait(HleCond *c, HleMutex *m, uint64_t timeout_us) {
     uint32_t saved_rec = m->recursion;
     m->owner_tid = 0;
     m->recursion = 0;
+    uint64_t dt0 = diag_is_enabled() ? plat_time_ns() : 0u;
+    if (dt0 != 0u) diag_sync_acquire_begin((uint64_t)(uintptr_t)c, DIAG_SYNC_COND, NULL);
     bool signaled = plat_cond_timedwait_ns(&c->inner, &m->inner, timeout_us * 1000ULL);
+    if (dt0 != 0u) {
+        diag_sync_acquire_end((uint64_t)(uintptr_t)c, DIAG_SYNC_COND, true, !signaled, plat_time_ns() - dt0);
+    }
     m->owner_tid = saved_tid;
     m->recursion = saved_rec;
     return signaled ? ORBIS_OK : ORBIS_KERNEL_ERROR_ETIMEDOUT;
@@ -132,12 +150,14 @@ int32_t hle_cond_timedwait(HleCond *c, HleMutex *m, uint64_t timeout_us) {
 
 int32_t hle_cond_signal(HleCond *c) {
     if (!c || !c->initialized) return ORBIS_KERNEL_ERROR_EINVAL;
+    diag_sync_signal((uint64_t)(uintptr_t)c, DIAG_SYNC_COND);
     plat_cond_signal(&c->inner);
     return ORBIS_OK;
 }
 
 int32_t hle_cond_broadcast(HleCond *c) {
     if (!c || !c->initialized) return ORBIS_KERNEL_ERROR_EINVAL;
+    diag_sync_signal((uint64_t)(uintptr_t)c, DIAG_SYNC_COND);
     plat_cond_broadcast(&c->inner);
     return ORBIS_OK;
 }
@@ -172,18 +192,31 @@ int32_t hle_rwlock_tryrdlock(HleRwLock *rw) {
 int32_t hle_rwlock_wrlock(HleRwLock *rw) {
     if (!rw || !rw->initialized) return ORBIS_KERNEL_ERROR_EINVAL;
     plat_rwlock_wrlock(&rw->inner);
+    atomic_store_explicit((_Atomic uint64_t *)&rw->writer_tid,
+                          plat_thread_current_id(), memory_order_release);
     return ORBIS_OK;
 }
 
 int32_t hle_rwlock_trywrlock(HleRwLock *rw) {
     if (!rw || !rw->initialized) return ORBIS_KERNEL_ERROR_EINVAL;
-    return plat_rwlock_trywrlock(&rw->inner) ? ORBIS_OK : ORBIS_KERNEL_ERROR_EBUSY;
+    if (!plat_rwlock_trywrlock(&rw->inner)) return ORBIS_KERNEL_ERROR_EBUSY;
+    atomic_store_explicit((_Atomic uint64_t *)&rw->writer_tid,
+                          plat_thread_current_id(), memory_order_release);
+    return ORBIS_OK;
 }
 
 int32_t hle_rwlock_unlock(HleRwLock *rw, bool is_writer) {
     if (!rw || !rw->initialized) return ORBIS_KERNEL_ERROR_EINVAL;
-    if (is_writer) plat_rwlock_wrunlock(&rw->inner);
-    else plat_rwlock_rdunlock(&rw->inner);
+    uint64_t tid = plat_thread_current_id();
+    bool owns_write = is_writer ||
+                      (atomic_load_explicit((_Atomic uint64_t *)&rw->writer_tid,
+                                            memory_order_acquire) == tid);
+    if (owns_write) {
+        atomic_store_explicit((_Atomic uint64_t *)&rw->writer_tid, 0u, memory_order_release);
+        plat_rwlock_wrunlock(&rw->inner);
+    } else {
+        plat_rwlock_rdunlock(&rw->inner);
+    }
     return ORBIS_OK;
 }
 
@@ -202,6 +235,7 @@ int32_t hle_sema_create(HleSema *s, const char *name, int32_t init_count, int32_
     s->max_count = max_count;
     if (name) strncpy(s->name, name, sizeof(s->name) - 1);
     s->initialized = true;
+    diag_sync_register((uint64_t)(uintptr_t)s, DIAG_SYNC_SEMA, s->name);
     return ORBIS_OK;
 }
 
@@ -227,7 +261,12 @@ int32_t hle_sema_wait(HleSema *s, int32_t need_count, uint32_t *timeout_us) {
     int32_t rc = ORBIS_OK;
 
     s->waiters++;
+    bool waited = false;
     while (s->count < need_count && !s->canceled) {
+        if (!waited && diag_is_enabled()) {
+            diag_sync_acquire_begin((uint64_t)(uintptr_t)s, DIAG_SYNC_SEMA, s->name);
+            waited = true;
+        }
         if (timeout_us) {
             uint64_t elapsed = plat_time_ns() - start_ns;
             if (elapsed >= budget_ns) {
@@ -243,6 +282,13 @@ int32_t hle_sema_wait(HleSema *s, int32_t need_count, uint32_t *timeout_us) {
         }
     }
     s->waiters--;
+    if (waited) {
+        diag_sync_acquire_end((uint64_t)(uintptr_t)s, DIAG_SYNC_SEMA, true,
+                              rc == ORBIS_KERNEL_ERROR_ETIMEDOUT,
+                              plat_time_ns() - start_ns);
+    } else if (diag_is_enabled()) {
+        diag_sync_acquire_end((uint64_t)(uintptr_t)s, DIAG_SYNC_SEMA, false, false, 0u);
+    }
 
     if (rc == ORBIS_OK) {
         if (s->canceled) {
@@ -276,6 +322,7 @@ int32_t hle_sema_signal(HleSema *s, int32_t signal_count) {
         return ORBIS_KERNEL_ERROR_EINVAL;
     }
     s->count += signal_count;
+    diag_sync_signal((uint64_t)(uintptr_t)s, DIAG_SYNC_SEMA);
     plat_cond_broadcast(&s->cond);
     plat_mutex_unlock(&s->lock);
     return ORBIS_OK;
@@ -303,6 +350,7 @@ int32_t hle_equeue_create(HleEqueue *eq, const char *name) {
     }
     if (name) strncpy(eq->name, name, sizeof(eq->name) - 1);
     eq->initialized = true;
+    diag_sync_register((uint64_t)(uintptr_t)eq, DIAG_SYNC_EQUEUE, eq->name);
     return ORBIS_OK;
 }
 
@@ -361,6 +409,7 @@ int32_t hle_equeue_trigger_user_event(HleEqueue *eq, uintptr_t id, void *udata) 
             eq->events[i].triggered = true;
             eq->events[i].udata = udata;
             eq->events[i].data++;
+            diag_sync_signal((uint64_t)(uintptr_t)eq, DIAG_SYNC_EQUEUE);
             plat_cond_broadcast(&eq->cond);
             plat_mutex_unlock(&eq->lock);
             return ORBIS_OK;
@@ -379,6 +428,7 @@ int32_t hle_equeue_wait(HleEqueue *eq, HleKevent *out_ev, int max_events,
     plat_mutex_lock(&eq->lock);
     uint64_t start_ns = plat_time_ns();
     uint64_t budget_ns = timeout_us ? ((uint64_t)(*timeout_us) * 1000ULL) : UINT64_MAX;
+    bool waited = false;
 
     for (;;) {
         int found = 0;
@@ -396,16 +446,33 @@ int32_t hle_equeue_wait(HleEqueue *eq, HleKevent *out_ev, int max_events,
         }
         if (found > 0) {
             *out_count = found;
+            if (waited) {
+                diag_sync_acquire_end((uint64_t)(uintptr_t)eq, DIAG_SYNC_EQUEUE, true, false,
+                                      plat_time_ns() - start_ns);
+            } else if (diag_is_enabled()) {
+                diag_sync_acquire_end((uint64_t)(uintptr_t)eq, DIAG_SYNC_EQUEUE, false, false, 0u);
+            }
             plat_mutex_unlock(&eq->lock);
             return ORBIS_OK;
+        }
+        if (!waited && diag_is_enabled()) {
+            diag_sync_acquire_begin((uint64_t)(uintptr_t)eq, DIAG_SYNC_EQUEUE, eq->name);
+            waited = true;
         }
         if (timeout_us) {
             uint64_t elapsed = plat_time_ns() - start_ns;
             if (elapsed >= budget_ns) {
+                if (waited) {
+                    diag_sync_acquire_end((uint64_t)(uintptr_t)eq, DIAG_SYNC_EQUEUE, true, true, elapsed);
+                }
                 plat_mutex_unlock(&eq->lock);
                 return ORBIS_KERNEL_ERROR_ETIMEDOUT;
             }
             if (!plat_cond_timedwait_ns(&eq->cond, &eq->lock, budget_ns - elapsed)) {
+                if (waited) {
+                    diag_sync_acquire_end((uint64_t)(uintptr_t)eq, DIAG_SYNC_EQUEUE, true, true,
+                                          plat_time_ns() - start_ns);
+                }
                 plat_mutex_unlock(&eq->lock);
                 return ORBIS_KERNEL_ERROR_ETIMEDOUT;
             }

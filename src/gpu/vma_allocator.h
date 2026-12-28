@@ -36,7 +36,9 @@ typedef struct MlbVmaImage {
     void *allocation; /* VmaAllocation opaque handle */
     uint32_t width;
     uint32_t height;
+    uint32_t depth;
     uint32_t mip_levels;
+    uint32_t array_layers;
     VkFormat format;
     uint64_t estimated_bytes;
 } MlbVmaImage;
@@ -63,11 +65,32 @@ void mlb_vma_flush_buffer(MlbVmaAllocator *alloc, MlbVmaBuffer *buf,
                           VkDeviceSize offset, VkDeviceSize size);
 bool mlb_vma_readback_buffer(MlbVmaAllocator *alloc, MlbVmaBuffer *buf,
                              void *dst, size_t byte_size);
+bool mlb_vma_readback_buffer_range(MlbVmaAllocator *alloc, MlbVmaBuffer *buf,
+                                   VkDeviceSize offset, void *dst, size_t byte_size);
 
 /* Creates a 2D VkImage with strict 64-bit byte-size overflow & dimension guards. */
 bool mlb_vma_create_image_2d(MlbVmaAllocator *alloc,
                              uint32_t width,
                              uint32_t height,
+                             uint32_t mip_levels,
+                             uint32_t bytes_per_pixel,
+                             VkFormat format,
+                             VkImageUsageFlags usage,
+                             MlbVmaImage *out_img);
+bool mlb_vma_create_image_2d_array(MlbVmaAllocator *alloc,
+                                   uint32_t width,
+                                   uint32_t height,
+                                   uint32_t mip_levels,
+                                   uint32_t array_layers,
+                                   uint32_t bytes_per_pixel,
+                                   VkFormat format,
+                                   VkImageUsageFlags usage,
+                                   VkImageCreateFlags create_flags,
+                                   MlbVmaImage *out_img);
+bool mlb_vma_create_image_3d(MlbVmaAllocator *alloc,
+                             uint32_t width,
+                             uint32_t height,
+                             uint32_t depth,
                              uint32_t mip_levels,
                              uint32_t bytes_per_pixel,
                              VkFormat format,

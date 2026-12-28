@@ -1,4 +1,5 @@
 #include "loader/nid.h"
+#include "core/diag.h"
 #include "core/log.h"
 
 #include <stdlib.h>
@@ -255,6 +256,12 @@ bool nid_registry_register(NidRegistry *reg,
     e->address = address;
     e->flags = flags;
     reg->count++;
+    if (flags & NID_SYM_HLE) {
+        DiagApiStatus st = (flags & NID_SYM_STUB) ? DIAG_API_STUB
+                         : (flags & NID_SYM_PARTIAL) ? DIAG_API_PARTIAL
+                         : DIAG_API_IMPLEMENTED;
+        diag_api_register(module, library, nid, name, st);
+    }
     return true;
 }
 

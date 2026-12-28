@@ -1,5 +1,7 @@
 #include "hle/thread.h"
+#include "core/diag.h"
 #include "core/orbis_error.h"
+#include "core/tracy_bridge.h"
 
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -19,6 +21,7 @@ typedef struct KeySlot {
 static KeySlot g_keys[HLE_MAX_TLS_KEYS];
 static _Atomic int g_key_lock = 0;
 static _Thread_local void *tl_key_vals[HLE_MAX_TLS_KEYS];
+static _Thread_local HleThreadHandle *tl_self_thread = NULL;
 static HleThreadLifecycleFn g_on_thread_init = NULL;
 static HleThreadLifecycleFn g_on_thread_exit = NULL;
 
@@ -39,11 +42,17 @@ static void key_spin_unlock(void) {
 
 static void *guest_thread_trampoline(void *param) {
     HleThreadHandle *h = (HleThreadHandle *)param;
+    tl_self_thread = h;
     plat_init_guest_fpu();
     if (g_on_thread_init) g_on_thread_init();
     if (h->name[0]) plat_thread_set_name(h->name);
+    diag_thread_register(DIAG_THREAD_GUEST,
+                         h->name[0] ? h->name : "guest_unnamed",
+                         (uint64_t)(uintptr_t)h->guest_entry);
+    MLB17_TRACY_THREAD_NAME(h->name[0] ? h->name : "guest_unnamed");
     void *ret = h->guest_entry(h->guest_arg);
     hle_thread_keys_cleanup();
+    diag_thread_unregister();
     if (g_on_thread_exit) g_on_thread_exit();
     return ret;
 }
@@ -60,16 +69,17 @@ int32_t hle_thread_create(HleThreadHandle **out_thread,
     if (name) strncpy(h->name, name, sizeof(h->name) - 1);
     h->active = true;
 
+    *out_thread = h;
     if (!plat_thread_create(&h->native, guest_thread_trampoline, h)) {
+        *out_thread = NULL;
         free(h);
         return ORBIS_KERNEL_ERROR_EAGAIN;
     }
-    *out_thread = h;
     return ORBIS_OK;
 }
 
 int32_t hle_thread_join(HleThreadHandle *thread, void **out_ret) {
-    if (!thread || !thread->active || thread->detached) {
+    if (!thread || !thread->active || thread->detached || thread->is_main) {
         return ORBIS_KERNEL_ERROR_EINVAL;
     }
     bool ok = plat_thread_join(&thread->native, out_ret);
@@ -89,6 +99,7 @@ int32_t hle_thread_detach(HleThreadHandle *thread) {
 
 void hle_thread_exit(void *ret) {
     hle_thread_keys_cleanup();
+    diag_thread_unregister();
     if (g_on_thread_exit) g_on_thread_exit();
 #ifdef _WIN32
     (void)ret;
@@ -99,11 +110,24 @@ void hle_thread_exit(void *ret) {
 }
 
 void hle_thread_yield(void) {
+    diag_thread_record_yield();
     plat_thread_yield();
 }
 
 uint64_t hle_thread_self_id(void) {
     return plat_thread_current_id();
+}
+
+HleThreadHandle *hle_thread_self(void) {
+    if (tl_self_thread) return tl_self_thread;
+    HleThreadHandle *h = (HleThreadHandle *)calloc(1, sizeof(HleThreadHandle));
+    if (!h) return NULL;
+    h->active = true;
+    h->detached = true;
+    h->is_main = true;
+    strncpy(h->name, "main", sizeof(h->name) - 1);
+    tl_self_thread = h;
+    return h;
 }
 
 int32_t hle_thread_once(HleOnce *once, void (PS4_ABI *init_fn)(void)) {

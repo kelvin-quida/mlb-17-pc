@@ -323,4 +323,43 @@ void plat_thread_set_name(const char *name) {
     }
 }
 
+static uint64_t filetime_to_ns(const FILETIME *ft) {
+    ULARGE_INTEGER uli;
+    uli.LowPart = ft->dwLowDateTime;
+    uli.HighPart = ft->dwHighDateTime;
+    return uli.QuadPart * 100ULL;
+}
+
+bool plat_thread_get_times_ns(void *os_handle, uint64_t *out_user_ns, uint64_t *out_kernel_ns) {
+    HANDLE h = os_handle ? (HANDLE)os_handle : GetCurrentThread();
+    FILETIME ft_create, ft_exit, ft_kernel, ft_user;
+    if (!GetThreadTimes(h, &ft_create, &ft_exit, &ft_kernel, &ft_user)) {
+        return false;
+    }
+    if (out_user_ns) *out_user_ns = filetime_to_ns(&ft_user);
+    if (out_kernel_ns) *out_kernel_ns = filetime_to_ns(&ft_kernel);
+    return true;
+}
+
+uint32_t plat_thread_get_cpu_index(void) {
+    return (uint32_t)GetCurrentProcessorNumber();
+}
+
+uint64_t plat_thread_get_affinity_mask(void) {
+    DWORD_PTR proc_mask = 0;
+    DWORD_PTR sys_mask = 0;
+    if (!GetProcessAffinityMask(GetCurrentProcess(), &proc_mask, &sys_mask)) {
+        return 0u;
+    }
+    return (uint64_t)proc_mask;
+}
+
+uint32_t plat_host_cpu_count(void) {
+    DWORD n = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+    if (n > 0) return (uint32_t)n;
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    return si.dwNumberOfProcessors > 0 ? (uint32_t)si.dwNumberOfProcessors : 1u;
+}
+
 #endif /* _WIN32 */

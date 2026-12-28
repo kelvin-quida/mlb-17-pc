@@ -1,4 +1,5 @@
 #include "hle/ajm.h"
+#include "core/diag.h"
 #include "core/log.h"
 #include "core/orbis_error.h"
 #include "core/platform.h"
@@ -93,10 +94,12 @@ static PS4_ABI int32_t ajm_batch_job_run_split_buffer_ra(void *pBuffer, uint32_t
 }
 static PS4_ABI int32_t ajm_batch_start(uint32_t ctx, const void *pBatch, size_t szBatchSize,
                                        int32_t iPriority, void *pBatchError, uint32_t *pBatchId) {
-    (void)pBatch; (void)szBatchSize; (void)iPriority;
-    if (!ctx || !pBatchId) return ORBIS_AJM_ERROR_INVALID_PARAM;
+    (void)pBatch; (void)iPriority;
+    if (!ctx || !pBatchId) { diag_io_record_ajm(szBatchSize, 0u, true); return ORBIS_AJM_ERROR_INVALID_PARAM; }
     if (pBatchError) memset(pBatchError, 0, 32);
     *pBatchId = atomic_fetch_add_explicit(&g_next_batch, 1u, memory_order_relaxed);
+    diag_io_record_ajm(szBatchSize, 0u, false);
+    DIAG_API_TRACK("libSceAjm", "sceAjmBatchStartBuffer", DIAG_API_PARTIAL, ORBIS_OK);
     return ORBIS_OK;
 }
 static PS4_ABI int32_t ajm_batch_wait(uint32_t ctx, uint32_t id, uint32_t tmo, void *pBatchError) {
@@ -157,27 +160,27 @@ static PS4_ABI int32_t ajm_mp3_parse_frame(const uint8_t *hdr, uint32_t size,
 
 size_t hle_register_ajm_symbols(NidRegistry *reg) {
     if (!reg) return 0;
-    struct { const char *nid; const char *name; void *fn; } defs[] = {
-        { "dl+4eHSzUu4", "sceAjmInitialize",             (void *)&ajm_init },
-        { "MHur6qCsUus", "sceAjmFinalize",               (void *)&ajm_fin },
-        { "Q3dyFuwGn64", "sceAjmModuleRegister",         (void *)&ajm_mod_reg },
-        { "Wi7DtlLV+KI", "sceAjmModuleUnregister",       (void *)&ajm_mod_unreg },
-        { "bkRHEYG6lEM", "sceAjmMemoryRegister",         (void *)&ajm_mem_reg },
-        { "pIpGiaYkHkM", "sceAjmMemoryUnregister",       (void *)&ajm_mem_unreg },
-        { "AxoDrINp4J8", "sceAjmInstanceCreate",         (void *)&ajm_inst_create },
-        { "RbLbuKv8zho", "sceAjmInstanceDestroy",        (void *)&ajm_inst_destroy },
-        { "dmDybN--Fn8", "sceAjmBatchJobControlBufferRa",(void *)&ajm_batch_job_control_buffer_ra },
-        { "7jdAXK+2fMo", "sceAjmBatchJobRunSplitBufferRa",(void *)&ajm_batch_job_run_split_buffer_ra },
-        { "stlghnic3Jc", "sceAjmBatchJobInlineBuffer",   (void *)&ajm_batch_job_inline_buffer },
-        { "fFFkk0xfGWs", "sceAjmBatchStartBuffer",       (void *)&ajm_batch_start },
-        { "-qLsfDAywIY", "sceAjmBatchWait",              (void *)&ajm_batch_wait },
-        { "WfAiBW8Wcek", "sceAjmBatchErrorDump",         (void *)&ajm_batch_err_dump },
-        { "eDFeTyi+G3Y", "sceAjmDecMp3ParseFrame",       (void *)&ajm_mp3_parse_frame },
+    struct { const char *nid; const char *name; void *fn; uint32_t extra; } defs[] = {
+        { "dl+4eHSzUu4", "sceAjmInitialize",             (void *)&ajm_init, 0 },
+        { "MHur6qCsUus", "sceAjmFinalize",               (void *)&ajm_fin, 0 },
+        { "Q3dyFuwGn64", "sceAjmModuleRegister",         (void *)&ajm_mod_reg, 0 },
+        { "Wi7DtlLV+KI", "sceAjmModuleUnregister",       (void *)&ajm_mod_unreg, 0 },
+        { "bkRHEYG6lEM", "sceAjmMemoryRegister",         (void *)&ajm_mem_reg, 0 },
+        { "pIpGiaYkHkM", "sceAjmMemoryUnregister",       (void *)&ajm_mem_unreg, 0 },
+        { "AxoDrINp4J8", "sceAjmInstanceCreate",         (void *)&ajm_inst_create, 0 },
+        { "RbLbuKv8zho", "sceAjmInstanceDestroy",        (void *)&ajm_inst_destroy, 0 },
+        { "dmDybN--Fn8", "sceAjmBatchJobControlBufferRa",(void *)&ajm_batch_job_control_buffer_ra, NID_SYM_PARTIAL },
+        { "7jdAXK+2fMo", "sceAjmBatchJobRunSplitBufferRa",(void *)&ajm_batch_job_run_split_buffer_ra, NID_SYM_PARTIAL },
+        { "stlghnic3Jc", "sceAjmBatchJobInlineBuffer",   (void *)&ajm_batch_job_inline_buffer, NID_SYM_PARTIAL },
+        { "fFFkk0xfGWs", "sceAjmBatchStartBuffer",       (void *)&ajm_batch_start, NID_SYM_PARTIAL },
+        { "-qLsfDAywIY", "sceAjmBatchWait",              (void *)&ajm_batch_wait, NID_SYM_PARTIAL },
+        { "WfAiBW8Wcek", "sceAjmBatchErrorDump",         (void *)&ajm_batch_err_dump, 0 },
+        { "eDFeTyi+G3Y", "sceAjmDecMp3ParseFrame",       (void *)&ajm_mp3_parse_frame, 0 },
     };
     size_t count = 0;
     for (size_t i = 0; i < sizeof(defs) / sizeof(defs[0]); ++i) {
         if (nid_registry_register(reg, "libSceAjm", "libSceAjm", defs[i].nid,
-                                  defs[i].name, defs[i].fn, NID_SYM_HLE)) {
+                                  defs[i].name, defs[i].fn, NID_SYM_HLE | defs[i].extra)) {
             count++;
         }
     }

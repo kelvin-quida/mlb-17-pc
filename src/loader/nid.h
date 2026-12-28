@@ -12,11 +12,13 @@ extern "C" {
 #define MLB17_NID_LEN 11u
 
 typedef enum NidSymbolFlags {
-    NID_SYM_NONE = 0u,
-    NID_SYM_DATA = (1u << 0),
-    NID_SYM_WEAK = (1u << 1),
-    NID_SYM_HLE  = (1u << 2),
-    NID_SYM_PRX  = (1u << 3)
+    NID_SYM_NONE    = 0u,
+    NID_SYM_DATA    = (1u << 0),
+    NID_SYM_WEAK    = (1u << 1),
+    NID_SYM_HLE     = (1u << 2),
+    NID_SYM_PRX     = (1u << 3),
+    NID_SYM_PARTIAL = (1u << 4),
+    NID_SYM_STUB    = (1u << 5)
 } NidSymbolFlags;
 
 typedef struct NidEntry {

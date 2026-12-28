@@ -32,6 +32,7 @@ typedef struct HleCond {
 
 typedef struct HleRwLock {
     PlatRwLock inner;
+    uint64_t writer_tid;
     bool initialized;
 } HleRwLock;
 

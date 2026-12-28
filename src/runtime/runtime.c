@@ -1,4 +1,5 @@
 #include "runtime/runtime.h"
+#include "core/diag.h"
 #include "core/log.h"
 #include "core/orbis_error.h"
 #include "core/platform.h"
@@ -116,6 +117,61 @@ static void pm4_capture_writer(void *udata, const uint32_t *dwords, size_t dword
     plat_mutex_unlock(&rt->pm4_dump_lock);
 }
 
+static void pm4_anomaly_writer(void *udata,
+                               const char *reason,
+                               uint32_t hdr,
+                               const uint32_t *dwords,
+                               size_t pos,
+                               size_t dword_count) {
+    RuntimeContext *rt = (RuntimeContext *)udata;
+    if (!rt || !rt->config.user_data_dir || !*rt->config.user_data_dir) return;
+    uint32_t idx = atomic_fetch_add_explicit(&rt->pm4_anomaly_count, 1u, memory_order_relaxed);
+    if (idx >= 8u) return;
+
+    char path[640];
+    snprintf(path, sizeof(path), "%s/pm4_anomaly_dump.txt", rt->config.user_data_dir);
+
+    if (rt->threads_lock_init) plat_mutex_lock(&rt->threads_lock);
+    FILE *fp = fopen(path, (idx == 0u) ? "w" : "a");
+    if (fp) {
+        fprintf(fp,
+                "=== PM4 ANOMALY #%u: reason=%s pos=%zu/%zu hdr=0x%08x submit=%llu last_dcbs=%u dcb_ptr=%p ===\n",
+                idx,
+                reason ? reason : "UNKNOWN",
+                pos,
+                dword_count,
+                hdr,
+                (unsigned long long)rt->gnm.submit_count,
+                rt->gnm.last_dcb_count,
+                (const void *)dwords);
+        if (dwords && dword_count > 0) {
+            if (pos > 160u) {
+                size_t head_end = (dword_count < 32u) ? dword_count : 32u;
+                fprintf(fp, "--- DCB head [0..%zu) ---\n", head_end);
+                for (size_t i = 0; i < head_end; i += 8u) {
+                    fprintf(fp, "@%05zu:", i);
+                    for (size_t j = 0; j < 8u && i + j < head_end; ++j) {
+                        fprintf(fp, " %08x", dwords[i + j]);
+                    }
+                    fprintf(fp, "\n");
+                }
+            }
+            size_t start = (pos > 128u) ? (pos - 128u) : 0u;
+            size_t end = (pos + 32u < dword_count) ? (pos + 32u) : dword_count;
+            fprintf(fp, "--- Window [%zu..%zu) (anomaly at %zu) ---\n", start, end, pos);
+            for (size_t i = start; i < end; i += 8u) {
+                fprintf(fp, "@%05zu:", i);
+                for (size_t j = 0; j < 8u && i + j < end; ++j) {
+                    fprintf(fp, " %08x", dwords[i + j]);
+                }
+                fprintf(fp, "\n");
+            }
+        }
+        fclose(fp);
+    }
+    if (rt->threads_lock_init) plat_mutex_unlock(&rt->threads_lock);
+}
+
 void runtime_config_default(RuntimeConfig *cfg) {
     if (!cfg) return;
     memset(cfg, 0, sizeof(*cfg));
@@ -193,22 +249,24 @@ void *runtime_current_tcb(void) {
 void runtime_init_current_thread_tcb(void) {
     if (tl_tcb_ptr) return;
 
-    uint64_t align = 64u;
+    uint64_t tls_align = 1u;
     uint64_t memsz = 0u;
     uint64_t filesz = 0u;
     const uint8_t *init_data = NULL;
 
     RuntimeContext *rt = g_active_rt;
     if (rt) {
-        if (rt->main_tls_align > align) align = rt->main_tls_align;
+        if (rt->main_tls_align > 0u) tls_align = rt->main_tls_align;
         memsz = rt->main_tls_memsz;
         filesz = rt->main_tls_filesz;
         init_data = rt->main_tls_init_data;
     }
 
-    uint64_t static_sz = plat_align_up(memsz, align);
-    if (static_sz < align) static_sz = align;
-    size_t total = (size_t)(static_sz + RT_TCB_SIZE + align);
+    uint64_t tcb_align = (tls_align > 64u) ? tls_align : 64u;
+    uint64_t tls_offset = (memsz > 0u) ? plat_align_up(memsz, tls_align) : 0u;
+    uint64_t alloc_static_sz = plat_align_up(tls_offset, tcb_align);
+    if (alloc_static_sz < tcb_align) alloc_static_sz = tcb_align;
+    size_t total = (size_t)(alloc_static_sz + RT_TCB_SIZE + tcb_align);
 
     uint8_t *raw = (uint8_t *)calloc(1, total);
     if (!raw) {
@@ -216,12 +274,14 @@ void runtime_init_current_thread_tcb(void) {
         return;
     }
 
-    uint8_t *aligned_base = (uint8_t *)(uintptr_t)plat_align_up((uintptr_t)raw, align);
-    uint8_t *tcb = aligned_base + static_sz;
+    uint8_t *aligned_base = (uint8_t *)(uintptr_t)plat_align_up((uintptr_t)raw, tcb_align);
+    uint8_t *tcb = aligned_base + alloc_static_sz;
 
-    if (init_data && filesz > 0 && filesz <= static_sz) {
-        /* Variant II TLS: static block sits directly before TCB (%fs:0). */
-        memcpy(tcb - static_sz, init_data, (size_t)filesz);
+    if (init_data && filesz > 0u && tls_offset > 0u) {
+        size_t copy_sz = (filesz <= tls_offset) ? (size_t)filesz : (size_t)tls_offset;
+        /* Variant II TLS: static block starts at (tcb - align_up(memsz, tls_align)),
+         * independent of any larger allocation alignment used for the TCB itself. */
+        memcpy(tcb - tls_offset, init_data, copy_sz);
     }
 
     *(uint64_t *)(tcb + 0x00u) = (uint64_t)(uintptr_t)tcb;
@@ -229,7 +289,7 @@ void runtime_init_current_thread_tcb(void) {
 
     tl_tcb_raw = raw;
     tl_tcb_ptr = tcb;
-    tl_tcb_static_size = static_sz;
+    tl_tcb_static_size = alloc_static_sz;
 
 #ifdef _WIN32
     if (rt && rt->tls_slots_valid) {
@@ -276,6 +336,9 @@ PS4_ABI void runtime_unresolved_import_trap(void) {
     uint64_t ret_addr = (uint64_t)(uintptr_t)__builtin_return_address(0);
     char where[128];
     runtime_format_addr(g_active_rt, ret_addr, where, sizeof(where));
+    diag_api_record_call("unresolved", "runtime_unresolved_import_trap",
+                         DIAG_API_MISSING, -1, true, ret_addr);
+    diag_flush_outputs();
     LOG_FATAL_MSG(LOG_CAT_LOADER, "TRAP: unresolved import called from %s", where);
     fprintf(stderr, "\n[FATAL] Unresolved import trap hit from %s\n", where);
     abort();
@@ -354,62 +417,74 @@ static const char *exc_code_name(DWORD code) {
     }
 }
 
-static void dump_fatal_exception(RuntimeContext *rt, EXCEPTION_POINTERS *ep) {
-    if (atomic_exchange_explicit(&g_in_fault_dump, true, memory_order_acq_rel)) {
-        return;
-    }
+static void write_fatal_exception_report(RuntimeContext *rt, EXCEPTION_POINTERS *ep, FILE *fp) {
     EXCEPTION_RECORD *er = ep->ExceptionRecord;
     CONTEXT *c = ep->ContextRecord;
     uint64_t rip = (uint64_t)c->Rip;
     char rip_sym[128];
     runtime_format_addr(rt, rip, rip_sym, sizeof(rip_sym));
 
-    fprintf(stderr, "\n================ MLB17 FATAL EXCEPTION ================\n");
-    fprintf(stderr, "Code    : 0x%08lx (%s)\n", (unsigned long)er->ExceptionCode,
+    fprintf(fp, "\n================ MLB17 FATAL EXCEPTION ================\n");
+    fprintf(fp, "Code    : 0x%08lx (%s)\n", (unsigned long)er->ExceptionCode,
             exc_code_name(er->ExceptionCode));
     if (er->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && er->NumberParameters >= 2) {
         const char *op = (er->ExceptionInformation[0] == 0) ? "READ"
                        : (er->ExceptionInformation[0] == 1) ? "WRITE"
                        : (er->ExceptionInformation[0] == 8) ? "DEP/EXEC" : "ACCESS";
+        uint64_t fault_va = (uint64_t)er->ExceptionInformation[1];
         char fault_sym[128];
-        runtime_format_addr(rt, (uint64_t)er->ExceptionInformation[1], fault_sym, sizeof(fault_sym));
-        fprintf(stderr, "Fault   : %s at %s (0x%016llx)\n", op, fault_sym,
-                (unsigned long long)er->ExceptionInformation[1]);
+        runtime_format_addr(rt, fault_va, fault_sym, sizeof(fault_sym));
+        fprintf(fp, "Fault   : %s at %s (0x%016llx)\n", op, fault_sym,
+                (unsigned long long)fault_va);
+        PlatVmRegionInfo vi;
+        memset(&vi, 0, sizeof(vi));
+        bool vi_ok = plat_vm_query((const void *)(uintptr_t)fault_va, &vi);
+        fprintf(fp, "OS VM   : ok=%d base=0x%llx size=0x%llx committed=%d reserved=%d prot=0x%x\n",
+                vi_ok ? 1 : 0, (unsigned long long)vi.base, (unsigned long long)vi.size,
+                vi.committed ? 1 : 0, vi.reserved ? 1 : 0, vi.prot);
+        if (rt) {
+            VmemQueryResult vq;
+            int32_t vrc = hle_virtual_query(&rt->vmem, (const void *)(uintptr_t)fault_va, &vq);
+            fprintf(fp, "VMemMap : rc=0x%x mapped=%d range=0x%llx..0x%llx prot=0x%x kind=%d name=%s\n",
+                    (unsigned)vrc, vq.is_mapped ? 1 : 0,
+                    (unsigned long long)vq.start, (unsigned long long)vq.end,
+                    vq.prot, (int)vq.kind, vq.name);
+        }
     }
-    fprintf(stderr, "RIP     : %s (0x%016llx)\n", rip_sym, (unsigned long long)rip);
+    fprintf(fp, "RIP     : %s (0x%016llx)\n", rip_sym, (unsigned long long)rip);
     if (is_readable_range(rip, 15)) {
         char dis[128];
         uint8_t ilen = 0;
         if (cpu_format_instruction((const uint8_t *)(uintptr_t)rip, 15, rip,
                                    dis, sizeof(dis), &ilen)) {
-            fprintf(stderr, "Insn    : %s (len=%u)\n", dis, (unsigned)ilen);
+            fprintf(fp, "Insn    : %s (len=%u)\n", dis, (unsigned)ilen);
         }
     }
-    fprintf(stderr, "RAX=%016llx RBX=%016llx RCX=%016llx RDX=%016llx\n",
+    fprintf(fp, "RAX=%016llx RBX=%016llx RCX=%016llx RDX=%016llx\n",
             (unsigned long long)c->Rax, (unsigned long long)c->Rbx,
             (unsigned long long)c->Rcx, (unsigned long long)c->Rdx);
-    fprintf(stderr, "RSI=%016llx RDI=%016llx RBP=%016llx RSP=%016llx\n",
+    fprintf(fp, "RSI=%016llx RDI=%016llx RBP=%016llx RSP=%016llx\n",
             (unsigned long long)c->Rsi, (unsigned long long)c->Rdi,
             (unsigned long long)c->Rbp, (unsigned long long)c->Rsp);
-    fprintf(stderr, "R8 =%016llx R9 =%016llx R10=%016llx R11=%016llx\n",
+    fprintf(fp, "R8 =%016llx R9 =%016llx R10=%016llx R11=%016llx\n",
             (unsigned long long)c->R8,  (unsigned long long)c->R9,
             (unsigned long long)c->R10, (unsigned long long)c->R11);
-    fprintf(stderr, "R12=%016llx R13=%016llx R14=%016llx R15=%016llx\n",
+    fprintf(fp, "R12=%016llx R13=%016llx R14=%016llx R15=%016llx\n",
             (unsigned long long)c->R12, (unsigned long long)c->R13,
             (unsigned long long)c->R14, (unsigned long long)c->R15);
-    fprintf(stderr, "RFLAGS=%08lx\n", (unsigned long)c->EFlags);
+    fprintf(fp, "RFLAGS=%08lx\n", (unsigned long)c->EFlags);
 
-    fprintf(stderr, "Stack (top 8 qwords):\n");
+    fprintf(fp, "Stack (top 8 qwords):\n");
     for (int i = 0; i < 8; ++i) {
         uint64_t sp = (uint64_t)c->Rsp + (uint64_t)i * 8u;
         if (!is_readable_range(sp, 8)) break;
         uint64_t val = *(const uint64_t *)(uintptr_t)sp;
         char vsym[128];
         runtime_format_addr(rt, val, vsym, sizeof(vsym));
-        fprintf(stderr, "  [RSP+0x%02x] 0x%016llx  (%s)\n",
+        fprintf(fp, "  [RSP+0x%02x] 0x%016llx  (%s)\n",
                 i * 8, (unsigned long long)val, vsym);
     }
-    fprintf(stderr, "Backtrace (RBP chain):\n");
+    fprintf(fp, "Backtrace (RBP chain):\n");
     uint64_t fp_cur = (uint64_t)c->Rbp;
     for (int f = 0; f < 12; ++f) {
         if (fp_cur < 0x10000ULL || (fp_cur & 7u) != 0 || !is_readable_range(fp_cur, 16)) break;
@@ -418,20 +493,50 @@ static void dump_fatal_exception(RuntimeContext *rt, EXCEPTION_POINTERS *ep) {
         if (ret_ip < 0x10000ULL) break;
         char fsym[128];
         runtime_format_addr(rt, ret_ip, fsym, sizeof(fsym));
-        fprintf(stderr, "  [BT#%02d] %s (0x%016llx)\n", f, fsym, (unsigned long long)ret_ip);
+        fprintf(fp, "  [BT#%02d] %s (0x%016llx)\n", f, fsym, (unsigned long long)ret_ip);
         if (next_fp <= fp_cur || (next_fp - fp_cur) > 0x100000ULL) break;
         fp_cur = next_fp;
     }
-    fprintf(stderr, "=====================================================\n");
-    fflush(stderr);
+    fprintf(fp, "=====================================================\n");
+    fflush(fp);
+}
+
+static void dump_fatal_exception(RuntimeContext *rt, EXCEPTION_POINTERS *ep) {
+    if (atomic_exchange_explicit(&g_in_fault_dump, true, memory_order_acq_rel)) {
+        return;
+    }
+    write_fatal_exception_report(rt, ep, stderr);
+    if (rt && rt->config.user_data_dir && *rt->config.user_data_dir) {
+        char cpath[700];
+        snprintf(cpath, sizeof(cpath), "%s/last_crash_report.txt", rt->config.user_data_dir);
+        FILE *cfp = fopen(cpath, "wb");
+        if (cfp) {
+            write_fatal_exception_report(rt, ep, cfp);
+            fclose(cfp);
+            fprintf(stderr, "CrashReport: %s\n", cpath);
+            fflush(stderr);
+        }
+    }
     atomic_store_explicit(&g_in_fault_dump, false, memory_order_release);
+}
+
+static bool is_guest_module_addr(const RuntimeContext *ctx, uint64_t addr) {
+    if (!ctx) return false;
+    for (size_t i = 0; i < ctx->modmgr.module_count; ++i) {
+        const LoadedModule *m = &ctx->modmgr.modules[i];
+        if (m->active && m->base_addr != 0 &&
+            addr >= m->base_addr && addr < m->base_addr + m->mapped_size) {
+            return true;
+        }
+    }
+    return false;
 }
 
 void runtime_dump_live_threads(RuntimeContext *ctx, FILE *fp) {
     if (!ctx || !fp) return;
     fprintf(fp, "\n================ MLB17 LIVE THREAD SNAPSHOT ================\n");
     fprintf(fp, "PM4 Stats  : pkts=%llu draws=%llu dispatches=%llu eop=%llu eos=%llu "
-                "wdata=%llu ib=%llu acquire=%llu unknown=%llu\n",
+                "wdata=%llu ib=%llu acquire=%llu unknown=%llu err=%llu zpad=%llu\n",
             (unsigned long long)ctx->pm4.stats.packets,
             (unsigned long long)ctx->pm4.stats.draw_calls,
             (unsigned long long)ctx->pm4.stats.compute_dispatches,
@@ -440,7 +545,34 @@ void runtime_dump_live_threads(RuntimeContext *ctx, FILE *fp) {
             (unsigned long long)ctx->pm4.stats.write_data_ops,
             (unsigned long long)ctx->pm4.stats.indirect_buffers,
             (unsigned long long)ctx->pm4.stats.acquire_mem_ops,
-            (unsigned long long)ctx->pm4.stats.unknown_opcodes);
+            (unsigned long long)ctx->pm4.stats.unknown_opcodes,
+            (unsigned long long)ctx->pm4.stats.stream_errors,
+            (unsigned long long)ctx->pm4.stats.zero_pad_dwords);
+    if (ctx->pm4.stats.unknown_opcodes > 0) {
+        fprintf(fp, "PM4 Unknown: last_op=0x%02x hdr=0x%08x\n",
+                ctx->pm4.last_unknown_op,
+                ctx->pm4.last_unknown_hdr);
+    }
+    if (ctx->pm4.stats.stream_errors > 0) {
+        if (ctx->pm4.has_first_err) {
+            const Pm4ErrRecord *er = &ctx->pm4.first_err;
+            fprintf(fp, "PM4 FirstErr: rc=%d hdr=0x%08x pos=%u/%u @%u:",
+                    er->rc, er->hdr, er->pos, er->dw_count, er->ctx_start);
+            for (uint32_t i = 0; i < er->ctx_len; ++i) {
+                fprintf(fp, " %08x", er->ctx[i]);
+            }
+            fprintf(fp, "\n");
+        }
+        {
+            const Pm4ErrRecord *er = &ctx->pm4.last_err_rec;
+            fprintf(fp, "PM4 LastErr: rc=%d hdr=0x%08x pos=%u/%u @%u:",
+                    er->rc, er->hdr, er->pos, er->dw_count, er->ctx_start);
+            for (uint32_t i = 0; i < er->ctx_len; ++i) {
+                fprintf(fp, " %08x", er->ctx[i]);
+            }
+            fprintf(fp, "\n");
+        }
+    }
     fprintf(fp, "VideoOut   : flips=%llu cur_buf=%d last_arg=%lld\n",
             (unsigned long long)ctx->video_out.ports[0].flip_count,
             ctx->video_out.ports[0].current_buffer,
@@ -451,6 +583,54 @@ void runtime_dump_live_threads(RuntimeContext *ctx, FILE *fp) {
             (unsigned long long)atomic_load(&ctx->stats.veh_vmem_faults),
             (unsigned long long)atomic_load(&ctx->stats.veh_bss_faults),
             (unsigned long long)atomic_load(&ctx->stats.veh_unhandled_faults));
+    {
+        uint32_t mapped_cq = 0;
+        uint64_t total_dd = 0;
+        for (uint32_t i = 0; i < GNM_MAX_COMPUTE_QUEUES; ++i) {
+            const GnmComputeQueue *q = &ctx->gnm.queues[i];
+            if (q->mapped) mapped_cq++;
+            total_dd += q->ding_dongs;
+        }
+        fprintf(fp, "GnmDriver  : submits=%llu submit_flips=%llu sub_err=%llu max_dcbs=%u last_dcbs=%u "
+                    "dma=%llu mapped_cq=%u ding_dongs=%llu last_eop=0x%llx (0x%llx)\n",
+                (unsigned long long)ctx->gnm.submit_count,
+                (unsigned long long)ctx->gnm.submit_flip_count,
+                (unsigned long long)ctx->gnm.submit_errors,
+                ctx->gnm.max_dcb_count,
+                ctx->gnm.last_dcb_count,
+                (unsigned long long)ctx->pm4.stats.dma_transfers,
+                mapped_cq,
+                (unsigned long long)total_dd,
+                (unsigned long long)ctx->pm4.last_eop_addr,
+                (unsigned long long)ctx->pm4.last_eop_data);
+        fprintf(fp, "GnmStages  : es=%llu gs=%llu hs=%llu ls=%llu\n",
+                (unsigned long long)ctx->gnm.es_binds,
+                (unsigned long long)ctx->gnm.gs_binds,
+                (unsigned long long)ctx->gnm.hs_binds,
+                (unsigned long long)ctx->gnm.ls_binds);
+        if (ctx->pm4.recent_eop_head > 0) {
+            uint32_t head = ctx->pm4.recent_eop_head;
+            uint32_t cnt = (head < PM4_RECENT_EOPS) ? head : PM4_RECENT_EOPS;
+            uint32_t start = head - cnt;
+            fprintf(fp, "Recent EOPs:");
+            for (uint32_t i = 0; i < cnt; ++i) {
+                const Pm4EopRecord *rec = &ctx->pm4.recent_eops[(start + i) % PM4_RECENT_EOPS];
+                fprintf(fp, " (0x%llx=0x%llx)",
+                        (unsigned long long)rec->addr,
+                        (unsigned long long)rec->data);
+            }
+            fprintf(fp, "\n");
+        }
+        for (uint32_t i = 0; i < GNM_MAX_COMPUTE_QUEUES; ++i) {
+            const GnmComputeQueue *q = &ctx->gnm.queues[i];
+            if (q->mapped || q->ding_dongs > 0) {
+                fprintf(fp, "  CQ[%u]     : mapped=%d pipe=%u q=%u ring=%p sz_dw=%u rd_ptr=%p ding_dongs=%llu\n",
+                        i, q->mapped ? 1 : 0, q->pipe_id, q->queue_id,
+                        q->ring_base, q->ring_size_dw, (const void *)q->read_ptr,
+                        (unsigned long long)q->ding_dongs);
+            }
+        }
+    }
     VfsStats vfs_snap;
     memset(&vfs_snap, 0, sizeof(vfs_snap));
     if (ctx->vfs.initialized) {
@@ -490,7 +670,7 @@ void runtime_dump_live_threads(RuntimeContext *ctx, FILE *fp) {
     fprintf(fp, "Tracked threads (excluding sampler): %zu\n", count);
     for (size_t i = 0; i < count; ++i) {
         HANDLE th = (HANDLE)snap[i].os_handle;
-        char report[2048];
+        char report[4096];
         int pos = 0;
 
         if (SuspendThread(th) == (DWORD)-1) {
@@ -542,6 +722,20 @@ void runtime_dump_live_threads(RuntimeContext *ctx, FILE *fp) {
                 if (next_fp <= fp_cur || (next_fp - fp_cur) > 0x100000ULL) break;
                 fp_cur = next_fp;
             }
+            int guest_hits = 0;
+            for (int k = 0; k < 256 && guest_hits < 8 && pos < (int)sizeof(report) - 128; ++k) {
+                uint64_t sp = (uint64_t)c.Rsp + (uint64_t)k * 8u;
+                if (!is_readable_range(sp, 8)) break;
+                uint64_t val = *(const uint64_t *)(uintptr_t)sp;
+                if (is_guest_module_addr(ctx, val)) {
+                    char gsym[128];
+                    runtime_format_addr(ctx, val, gsym, sizeof(gsym));
+                    pos += snprintf(report + pos, sizeof(report) - (size_t)pos,
+                                    "          [GSTK+0x%03x] %s (0x%016llx)\n",
+                                    k * 8, gsym, (unsigned long long)val);
+                    guest_hits++;
+                }
+            }
         }
         ResumeThread(th);
 
@@ -555,6 +749,10 @@ void runtime_dump_live_threads(RuntimeContext *ctx, FILE *fp) {
     fprintf(fp, "============================================================\n");
     if (ctx->watchdog_cb) {
         ctx->watchdog_cb(ctx->watchdog_cb_udata, fp);
+    }
+    if (diag_is_enabled()) {
+        diag_dump_text_report(fp);
+        diag_flush_outputs();
     }
     fflush(fp);
 }
@@ -577,15 +775,20 @@ static LONG CALLBACK runtime_veh_handler(EXCEPTION_POINTERS *ep) {
 
     /* 0. Demand-paged VMem and module BSS commits (Windows overcommit emulation) */
     if (er->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && er->NumberParameters >= 2) {
-        uintptr_t fault_va = (uintptr_t)er->ExceptionInformation[1];
-        bool is_write = (er->ExceptionInformation[0] == 1);
-        if (hle_vmem_handle_page_fault(&rt->vmem, fault_va, is_write)) {
-            atomic_fetch_add_explicit(&rt->stats.veh_vmem_faults, 1, memory_order_relaxed);
-            return EXCEPTION_CONTINUE_EXECUTION;
-        }
-        if (modmgr_handle_page_fault(&rt->modmgr, fault_va, is_write)) {
-            atomic_fetch_add_explicit(&rt->stats.veh_bss_faults, 1, memory_order_relaxed);
-            return EXCEPTION_CONTINUE_EXECUTION;
+        ULONG_PTR access = er->ExceptionInformation[0];
+        if (access == 0u || access == 1u) {
+            uintptr_t fault_va = (uintptr_t)er->ExceptionInformation[1];
+            bool is_write = (access == 1u);
+            if (hle_vmem_handle_page_fault(&rt->vmem, fault_va, is_write)) {
+                atomic_fetch_add_explicit(&rt->stats.veh_vmem_faults, 1, memory_order_relaxed);
+                diag_mem_record_veh_event(DIAG_VEH_VMEM_FAULT);
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
+            if (modmgr_handle_page_fault(&rt->modmgr, fault_va, is_write)) {
+                atomic_fetch_add_explicit(&rt->stats.veh_bss_faults, 1, memory_order_relaxed);
+                diag_mem_record_veh_event(DIAG_VEH_BSS_FAULT);
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
         }
     }
 
@@ -614,6 +817,7 @@ static LONG CALLBACK runtime_veh_handler(EXCEPTION_POINTERS *ep) {
                 }
                 c->Rip += info.length;
                 atomic_fetch_add_explicit(&rt->stats.veh_fs_emulated, 1, memory_order_relaxed);
+                diag_mem_record_veh_event(DIAG_VEH_FS_EMULATED);
                 return EXCEPTION_CONTINUE_EXECUTION;
             }
         }
@@ -651,6 +855,7 @@ static LONG CALLBACK runtime_veh_handler(EXCEPTION_POINTERS *ep) {
                         dst->High = (LONGLONG)d[1];
                         c->Rip += site->length;
                         atomic_fetch_add_explicit(&rt->stats.veh_sse4a_emulated, 1, memory_order_relaxed);
+                        diag_mem_record_veh_event(DIAG_VEH_SSE4A_EMULATED);
                         return EXCEPTION_CONTINUE_EXECUTION;
                     }
                 }
@@ -666,6 +871,7 @@ static LONG CALLBACK runtime_veh_handler(EXCEPTION_POINTERS *ep) {
     case EXCEPTION_INT_DIVIDE_BY_ZERO:
     case EXCEPTION_STACK_OVERFLOW:
         atomic_fetch_add_explicit(&rt->stats.veh_unhandled_faults, 1, memory_order_relaxed);
+        diag_mem_record_veh_event(DIAG_VEH_UNHANDLED);
         dump_fatal_exception(rt, ep);
         break;
     default:
@@ -771,6 +977,10 @@ bool runtime_init(RuntimeContext *ctx, const RuntimeConfig *cfg) {
     if (plat_mutex_init(&ctx->threads_lock)) {
         ctx->threads_lock_init = true;
     }
+    atomic_store(&ctx->pm4_anomaly_count, 0u);
+    if (ctx->config.user_data_dir && *ctx->config.user_data_dir) {
+        pm4_set_anomaly_callback(&ctx->pm4, pm4_anomaly_writer, ctx);
+    }
     if (ctx->config.pm4_dump_path && *ctx->config.pm4_dump_path) {
         if (plat_mutex_init(&ctx->pm4_dump_lock)) {
             ctx->pm4_dump_lock_init = true;
@@ -802,6 +1012,7 @@ bool runtime_init(RuntimeContext *ctx, const RuntimeConfig *cfg) {
     hle_kernel_attach(&ctx->modmgr, &ctx->vmem, &ctx->vfs);
     hle_video_out_attach(&ctx->video_out);
     hle_gnm_attach(&ctx->gnm);
+    diag_set_addr_formatter((DiagAddrFormatFn)runtime_format_addr, ctx);
 
     g_active_rt = ctx;
     hle_thread_set_lifecycle_hooks(runtime_init_current_thread_tcb,
@@ -1064,6 +1275,7 @@ bool runtime_is_guest_mapped(void *ctx, uintptr_t guest_addr, uint64_t size) {
     if (rt->vmem.initialized && rt->vmem.arena_base != NULL) {
         uintptr_t abase = (uintptr_t)rt->vmem.arena_base;
         if (guest_addr >= abase && guest_addr < abase + rt->vmem.arena_size) {
+            diag_mem_record_veh_event(DIAG_VEH_INVALID_RANGE);
             return false;
         }
     }
@@ -1120,6 +1332,8 @@ void runtime_destroy(RuntimeContext *ctx) {
         plat_mutex_destroy(&ctx->pm4_dump_lock);
         ctx->pm4_dump_lock_init = false;
     }
+
+    pm4_set_anomaly_callback(&ctx->pm4, NULL, NULL);
 
     if (ctx->threads_lock_init) {
 #ifdef _WIN32
