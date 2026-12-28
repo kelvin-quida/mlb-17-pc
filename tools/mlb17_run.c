@@ -570,6 +570,7 @@ int main(int argc, char **argv) {
     }
 
     if (use_bbgpu) {
+        set_env_if_unset("BB_MLB_TEMPORAL", "1");
         if (!bbgpu_bridge_init(&bbgpu, &rt,
                                "MLB The Show 17 (bbgpu)",
                                "CUSA06387",

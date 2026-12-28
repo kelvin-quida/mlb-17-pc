@@ -198,10 +198,38 @@ static void cb_thread_attach_host(void *udata, const char *name) {
 
 static void cb_restart(void *udata) {
     (void)udata;
-    LOG_WARN_MSG(LOG_CAT_VK, "bbgpu requested restart (not implemented; exiting cleanly)");
     if (g_active_bridge && g_active_bridge->flush_pipeline_cache_fn) {
         g_active_bridge->flush_pipeline_cache_fn();
     }
+#ifdef _WIN32
+    char exe[MAX_PATH];
+    exe[0] = '\0';
+    DWORD n = GetModuleFileNameA(NULL, exe, MAX_PATH);
+    const char *raw_cmd = GetCommandLineA();
+    if (n > 0 && n < MAX_PATH && raw_cmd && raw_cmd[0]) {
+        size_t len = strlen(raw_cmd) + 1u;
+        char *cmd_buf = (char *)malloc(len);
+        if (cmd_buf) {
+            memcpy(cmd_buf, raw_cmd, len);
+            STARTUPINFOA si;
+            PROCESS_INFORMATION pi;
+            memset(&si, 0, sizeof(si));
+            memset(&pi, 0, sizeof(pi));
+            si.cb = (DWORD)sizeof(si);
+            BOOL ok = CreateProcessA(exe, cmd_buf, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi);
+            free(cmd_buf);
+            if (ok) {
+                CloseHandle(pi.hThread);
+                CloseHandle(pi.hProcess);
+                LOG_INFO_MSG(LOG_CAT_VK, "Restarting process: %s", exe);
+                _Exit(0);
+            }
+            LOG_WARN_MSG(LOG_CAT_VK, "CreateProcessA restart failed (winerr=%lu)",
+                         (unsigned long)GetLastError());
+        }
+    }
+#endif
+    LOG_WARN_MSG(LOG_CAT_VK, "bbgpu requested restart (fallback exit)");
     _Exit(0);
 }
 
