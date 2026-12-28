@@ -11,6 +11,7 @@
 #define AUDIO_MAX_PORTS 32u
 #define AUDIO3D_MAX_PORTS 4u
 #define AUDIO3D_MAX_OBJS  512u
+#define AUDIO3D_QUEUE_DEPTH 8u
 #define AUDIO_STACK_FRAMES 2048u
 
 #define ORBIS_AUDIO_OUT_ERROR_INVALID_PORT ((int32_t)0x80260003)
@@ -18,6 +19,26 @@
 #define ORBIS_AUDIO3D_ERROR_INVALID_PORT   ((int32_t)0x80EA0002)
 #define ORBIS_AUDIO3D_ERROR_INVALID_PARAM  ((int32_t)0x80EA0004)
 #define ORBIS_AUDIO3D_ERROR_FULL           ((int32_t)0x80EA0006)
+
+typedef struct OrbisAudio3dAttribute {
+    uint32_t id;
+    uint32_t pad;
+    const void *value;
+    uint64_t size;
+} OrbisAudio3dAttribute;
+
+typedef struct OrbisAudio3dPcm {
+    uint32_t format;
+    uint32_t pad;
+    const void *samples;
+    uint32_t count;
+} OrbisAudio3dPcm;
+
+typedef struct Audio3dObjectState {
+    bool used;
+    float gain;
+    uint32_t passthrough;
+} Audio3dObjectState;
 
 static _Atomic int g_ao_lock = 0;
 static HleAudioBackend g_backend;
@@ -38,12 +59,40 @@ static struct {
 } g_ao[AUDIO_MAX_PORTS];
 
 static struct {
+    _Atomic int lock;
     bool open;
     uint32_t granularity;
+    uint32_t rate;
     uint32_t queue_depth;
-    uint32_t next_obj;
-    bool objs[AUDIO3D_MAX_OBJS];
+    uint64_t next_push_ns;
+    int32_t out_handle;
+    Audio3dObjectState objs[AUDIO3D_MAX_OBJS];
+    float mix[AUDIO_STACK_FRAMES * 2u];
+    float queue[AUDIO3D_QUEUE_DEPTH][AUDIO_STACK_FRAMES * 2u];
+    uint32_t queue_head;
+    uint32_t queue_count;
 } g_a3d[AUDIO3D_MAX_PORTS];
+
+static void a3d_lock(uint32_t idx) {
+    while (atomic_exchange_explicit(&g_a3d[idx].lock, 1, memory_order_acquire) != 0) {
+        plat_thread_yield();
+    }
+}
+
+static void a3d_unlock(uint32_t idx) {
+    atomic_store_explicit(&g_a3d[idx].lock, 0, memory_order_release);
+}
+
+static bool a3d_objects_enabled(void) {
+    static _Atomic int cached = -1;
+    int v = atomic_load_explicit(&cached, memory_order_relaxed);
+    if (v < 0) {
+        const char *e = getenv("BB_AUDIO3D_OBJECTS");
+        v = !(e && e[0] == '0') ? 1 : 0;
+        atomic_store_explicit(&cached, v, memory_order_relaxed);
+    }
+    return v != 0;
+}
 
 static void ao_lock(void) {
     while (atomic_exchange_explicit(&g_ao_lock, 1, memory_order_acquire) != 0) {
@@ -437,27 +486,53 @@ static PS4_ABI int32_t a3d_port_open(int32_t uid, const OrbisAudio3dOpenParamete
     (void)uid;
     if (!p || !out_port) return ORBIS_AUDIO3D_ERROR_INVALID_PARAM;
     for (uint32_t i = 0; i < AUDIO3D_MAX_PORTS; ++i) {
+        a3d_lock(i);
         if (!g_a3d[i].open) {
-            memset(&g_a3d[i], 0, sizeof(g_a3d[i]));
             g_a3d[i].open = true;
             g_a3d[i].granularity = p->granularity ? p->granularity : 256u;
+            g_a3d[i].rate = p->rate ? p->rate : 48000u;
             g_a3d[i].queue_depth = p->queue_depth ? p->queue_depth : 2u;
-            *out_port = i + 1;
+            g_a3d[i].next_push_ns = 0u;
+            g_a3d[i].out_handle = 0;
+            g_a3d[i].queue_head = 0u;
+            g_a3d[i].queue_count = 0u;
+            memset(g_a3d[i].objs, 0, sizeof(g_a3d[i].objs));
+            memset(g_a3d[i].mix, 0, sizeof(g_a3d[i].mix));
+            uint32_t gran = g_a3d[i].granularity;
+            (void)gran;
+            a3d_unlock(i);
+            *out_port = i + 1u;
             LOG_DEBUG_MSG(LOG_CAT_HLE, "sceAudio3dPortOpen(uid=0x%x gran=%u rate=%u max_obj=%u q=%u) -> %u",
-                          (unsigned)uid, p->granularity, p->rate, p->max_objects, p->queue_depth, *out_port);
+                          (unsigned)uid, gran, p->rate, p->max_objects, p->queue_depth, *out_port);
             return ORBIS_OK;
         }
+        a3d_unlock(i);
     }
     return ORBIS_AUDIO3D_ERROR_FULL;
 }
 static PS4_ABI int32_t a3d_port_close(uint32_t port) {
-    if (port < 1 || port > AUDIO3D_MAX_PORTS || !g_a3d[port - 1].open) return ORBIS_AUDIO3D_ERROR_INVALID_PORT;
-    g_a3d[port - 1].open = false;
+    if (port < 1u || port > AUDIO3D_MAX_PORTS) return ORBIS_AUDIO3D_ERROR_INVALID_PORT;
+    uint32_t idx = port - 1u;
+    a3d_lock(idx);
+    if (!g_a3d[idx].open) {
+        a3d_unlock(idx);
+        return ORBIS_AUDIO3D_ERROR_INVALID_PORT;
+    }
+    int32_t out_h = g_a3d[idx].out_handle;
+    g_a3d[idx].out_handle = 0;
+    g_a3d[idx].open = false;
+    g_a3d[idx].queue_head = 0u;
+    g_a3d[idx].queue_count = 0u;
+    memset(g_a3d[idx].objs, 0, sizeof(g_a3d[idx].objs));
+    memset(g_a3d[idx].mix, 0, sizeof(g_a3d[idx].mix));
+    a3d_unlock(idx);
+    /* Close internal AudioOut port outside the Audio3d lock to preserve lock ordering. */
+    if (out_h > 0) (void)ao_close(out_h);
     return ORBIS_OK;
 }
 static PS4_ABI int32_t a3d_port_attrs_supported(uint32_t port, uint32_t *caps, uint32_t *count) {
     static const uint32_t k_supported[] = { 1, 2, 3, 4, 5, 6, 7 };
-    if (port < 1 || port > AUDIO3D_MAX_PORTS || !g_a3d[port - 1].open) return ORBIS_AUDIO3D_ERROR_INVALID_PORT;
+    if (port < 1u || port > AUDIO3D_MAX_PORTS || !g_a3d[port - 1u].open) return ORBIS_AUDIO3D_ERROR_INVALID_PORT;
     if (!count) return ORBIS_AUDIO3D_ERROR_INVALID_PARAM;
     if (caps) memcpy(caps, k_supported, sizeof(k_supported));
     *count = (uint32_t)(sizeof(k_supported) / sizeof(k_supported[0]));
@@ -465,40 +540,216 @@ static PS4_ABI int32_t a3d_port_attrs_supported(uint32_t port, uint32_t *caps, u
 }
 static PS4_ABI int32_t a3d_port_set_attr(uint32_t port, uint32_t attr_id, const void *val, size_t sz) {
     (void)attr_id; (void)val; (void)sz;
-    return (port >= 1 && port <= AUDIO3D_MAX_PORTS && g_a3d[port - 1].open)
+    return (port >= 1u && port <= AUDIO3D_MAX_PORTS && g_a3d[port - 1u].open)
         ? ORBIS_OK : ORBIS_AUDIO3D_ERROR_INVALID_PORT;
 }
 static PS4_ABI int32_t a3d_port_advance(uint32_t port) {
-    return (port >= 1 && port <= AUDIO3D_MAX_PORTS && g_a3d[port - 1].open)
-        ? ORBIS_OK : ORBIS_AUDIO3D_ERROR_INVALID_PORT;
+    if (port < 1u || port > AUDIO3D_MAX_PORTS) return ORBIS_AUDIO3D_ERROR_INVALID_PORT;
+    uint32_t idx = port - 1u;
+    a3d_lock(idx);
+    if (!g_a3d[idx].open) {
+        a3d_unlock(idx);
+        return ORBIS_AUDIO3D_ERROR_INVALID_PORT;
+    }
+    if (!a3d_objects_enabled()) {
+        a3d_unlock(idx);
+        return ORBIS_OK;
+    }
+    uint32_t gran = g_a3d[idx].granularity;
+    if (gran > AUDIO_STACK_FRAMES) gran = AUDIO_STACK_FRAMES;
+    if (g_a3d[idx].queue_count == AUDIO3D_QUEUE_DEPTH) {
+        g_a3d[idx].queue_head = (g_a3d[idx].queue_head + 1u) % AUDIO3D_QUEUE_DEPTH;
+        g_a3d[idx].queue_count--;
+    }
+    uint32_t slot_idx = (g_a3d[idx].queue_head + g_a3d[idx].queue_count) % AUDIO3D_QUEUE_DEPTH;
+    float *slot = g_a3d[idx].queue[slot_idx];
+    for (uint32_t s = 0u; s < gran * 2u; ++s) {
+        slot[s] = clamp_sample(g_a3d[idx].mix[s]);
+    }
+    g_a3d[idx].queue_count++;
+    memset(g_a3d[idx].mix, 0, sizeof(float) * gran * 2u);
+    a3d_unlock(idx);
+    return ORBIS_OK;
 }
 static PS4_ABI int32_t a3d_port_push(uint32_t port, uint32_t blocking) {
-    (void)blocking;
-    return (port >= 1 && port <= AUDIO3D_MAX_PORTS && g_a3d[port - 1].open)
-        ? ORBIS_OK : ORBIS_AUDIO3D_ERROR_INVALID_PORT;
+    if (port < 1u || port > AUDIO3D_MAX_PORTS) return ORBIS_AUDIO3D_ERROR_INVALID_PORT;
+    uint32_t idx = port - 1u;
+
+    a3d_lock(idx);
+    if (!g_a3d[idx].open) {
+        a3d_unlock(idx);
+        return ORBIS_AUDIO3D_ERROR_INVALID_PORT;
+    }
+    uint32_t gran = g_a3d[idx].granularity;
+    uint32_t rate = g_a3d[idx].rate ? g_a3d[idx].rate : 48000u;
+    int32_t out_h = g_a3d[idx].out_handle;
+    a3d_unlock(idx);
+
+    if (a3d_objects_enabled() && gran <= AUDIO_STACK_FRAMES && (gran & 0xffu) == 0u) {
+        if (out_h == 0) {
+            /* Open internal stereo f32 AudioOut port outside the Audio3d lock. */
+            int32_t opened = ao_open(255, 0, 0, gran, rate, ORBIS_AUDIO_OUT_FMT_FLOAT_STEREO);
+            int32_t to_close = 0;
+            a3d_lock(idx);
+            if (!g_a3d[idx].open) {
+                to_close = opened;
+                out_h = -1;
+            } else if (g_a3d[idx].out_handle == 0) {
+                g_a3d[idx].out_handle = (opened > 0) ? opened : -1;
+                out_h = g_a3d[idx].out_handle;
+            } else {
+                to_close = opened;
+                out_h = g_a3d[idx].out_handle;
+            }
+            a3d_unlock(idx);
+            if (to_close > 0) (void)ao_close(to_close);
+        }
+
+        static const float k_silence[AUDIO_STACK_FRAMES * 2u] = { 0 };
+        float buf[AUDIO_STACK_FRAMES * 2u];
+        const float *data = k_silence;
+        a3d_lock(idx);
+        if (!g_a3d[idx].open) {
+            a3d_unlock(idx);
+            return ORBIS_AUDIO3D_ERROR_INVALID_PORT;
+        }
+        if (g_a3d[idx].queue_count > 0u) {
+            memcpy(buf, g_a3d[idx].queue[g_a3d[idx].queue_head], sizeof(float) * gran * 2u);
+            g_a3d[idx].queue_head = (g_a3d[idx].queue_head + 1u) % AUDIO3D_QUEUE_DEPTH;
+            g_a3d[idx].queue_count--;
+            data = buf;
+        }
+        a3d_unlock(idx);
+
+        if (out_h > 0) {
+            if (blocking != 0u) {
+                (void)ao_output(out_h, data);
+                a3d_lock(idx);
+                g_a3d[idx].next_push_ns = 0u;
+                a3d_unlock(idx);
+                return ORBIS_OK;
+            } else {
+                (void)submit_port_buffer(out_h, data, NULL, NULL, NULL, NULL);
+                return ORBIS_OK;
+            }
+        }
+    }
+
+    uint64_t period = ((uint64_t)gran * 1000000000ULL) / (uint64_t)rate;
+    uint64_t now = plat_time_ns();
+    uint64_t sleep_ns = 0u;
+    a3d_lock(idx);
+    uint64_t *next = &g_a3d[idx].next_push_ns;
+    if (*next < now || *next > now + period * 8u) *next = now;
+    if (blocking != 0u && *next > now) {
+        sleep_ns = *next - now;
+    }
+    *next += period;
+    a3d_unlock(idx);
+    if (sleep_ns > 0u) plat_sleep_ns(sleep_ns);
+    return ORBIS_OK;
 }
 static PS4_ABI int32_t a3d_obj_reserve(uint32_t port, uint32_t *out_obj) {
-    if (port < 1 || port > AUDIO3D_MAX_PORTS || !g_a3d[port - 1].open) return ORBIS_AUDIO3D_ERROR_INVALID_PORT;
+    if (port < 1u || port > AUDIO3D_MAX_PORTS) return ORBIS_AUDIO3D_ERROR_INVALID_PORT;
     if (!out_obj) return ORBIS_AUDIO3D_ERROR_INVALID_PARAM;
+    uint32_t idx = port - 1u;
+    a3d_lock(idx);
+    if (!g_a3d[idx].open) {
+        a3d_unlock(idx);
+        return ORBIS_AUDIO3D_ERROR_INVALID_PORT;
+    }
     for (uint32_t i = 0; i < AUDIO3D_MAX_OBJS; ++i) {
-        if (!g_a3d[port - 1].objs[i]) {
-            g_a3d[port - 1].objs[i] = true;
-            *out_obj = i + 1;
+        if (!g_a3d[idx].objs[i].used) {
+            g_a3d[idx].objs[i].used = true;
+            g_a3d[idx].objs[i].gain = 1.0f;
+            g_a3d[idx].objs[i].passthrough = 0u;
+            *out_obj = i + 1u;
+            a3d_unlock(idx);
             return ORBIS_OK;
         }
     }
+    a3d_unlock(idx);
     return ORBIS_AUDIO3D_ERROR_FULL;
 }
 static PS4_ABI int32_t a3d_obj_unreserve(uint32_t port, uint32_t obj) {
-    if (port < 1 || port > AUDIO3D_MAX_PORTS || !g_a3d[port - 1].open) return ORBIS_AUDIO3D_ERROR_INVALID_PORT;
-    if (obj < 1 || obj > AUDIO3D_MAX_OBJS) return ORBIS_AUDIO3D_ERROR_INVALID_PARAM;
-    g_a3d[port - 1].objs[obj - 1] = false;
+    if (port < 1u || port > AUDIO3D_MAX_PORTS) return ORBIS_AUDIO3D_ERROR_INVALID_PORT;
+    if (obj < 1u || obj > AUDIO3D_MAX_OBJS) return ORBIS_AUDIO3D_ERROR_INVALID_PARAM;
+    uint32_t idx = port - 1u;
+    a3d_lock(idx);
+    if (!g_a3d[idx].open) {
+        a3d_unlock(idx);
+        return ORBIS_AUDIO3D_ERROR_INVALID_PORT;
+    }
+    g_a3d[idx].objs[obj - 1u].used = false;
+    g_a3d[idx].objs[obj - 1u].gain = 1.0f;
+    g_a3d[idx].objs[obj - 1u].passthrough = 0u;
+    a3d_unlock(idx);
     return ORBIS_OK;
 }
-static PS4_ABI int32_t a3d_obj_set_attrs(uint32_t port, uint32_t obj, uint32_t num, const void *attrs) {
-    (void)num; (void)attrs;
-    if (port < 1 || port > AUDIO3D_MAX_PORTS || !g_a3d[port - 1].open) return ORBIS_AUDIO3D_ERROR_INVALID_PORT;
-    if (obj < 1 || obj > AUDIO3D_MAX_OBJS) return ORBIS_AUDIO3D_ERROR_INVALID_PARAM;
+static PS4_ABI int32_t a3d_obj_set_attrs(uint32_t port, uint32_t obj, uint32_t num, const void *attrs_raw) {
+    if (port < 1u || port > AUDIO3D_MAX_PORTS) return ORBIS_AUDIO3D_ERROR_INVALID_PORT;
+    if (num > 0u && !attrs_raw) return ORBIS_AUDIO3D_ERROR_INVALID_PARAM;
+    if (obj < 1u || obj > AUDIO3D_MAX_OBJS) return ORBIS_AUDIO3D_ERROR_INVALID_PARAM;
+    uint32_t idx = port - 1u;
+    a3d_lock(idx);
+    if (!g_a3d[idx].open) {
+        a3d_unlock(idx);
+        return ORBIS_AUDIO3D_ERROR_INVALID_PORT;
+    }
+    if (!a3d_objects_enabled() || num == 0u) {
+        a3d_unlock(idx);
+        return ORBIS_OK;
+    }
+    Audio3dObjectState *o = &g_a3d[idx].objs[obj - 1u];
+    if (!o->used) {
+        o->used = true;
+        o->gain = 1.0f;
+        o->passthrough = 0u;
+    }
+    const OrbisAudio3dAttribute *attrs = (const OrbisAudio3dAttribute *)attrs_raw;
+    uint32_t gran = g_a3d[idx].granularity;
+    if (gran > AUDIO_STACK_FRAMES) gran = AUDIO_STACK_FRAMES;
+
+    /* Pass 1: apply gain (5), passthrough (6), and reset (7) before mixing PCM. */
+    for (uint32_t i = 0u; i < num; ++i) {
+        const OrbisAudio3dAttribute *a = &attrs[i];
+        if (a->id == 5u && a->value && a->size >= 4u) {
+            float g = 1.0f;
+            memcpy(&g, a->value, 4u);
+            if (isfinite(g) && g >= 0.0f && g <= 16.0f) o->gain = g;
+        } else if (a->id == 6u && a->value && a->size >= 4u) {
+            uint32_t pt = 0u;
+            memcpy(&pt, a->value, 4u);
+            o->passthrough = pt;
+        } else if (a->id == 7u) {
+            o->gain = 1.0f;
+            o->passthrough = 0u;
+        }
+    }
+    /* Pass 2: mix PCM buffers (1) into the current stereo granule. */
+    for (uint32_t i = 0u; i < num; ++i) {
+        const OrbisAudio3dAttribute *a = &attrs[i];
+        if (a->id != 1u || !a->value || a->size < sizeof(OrbisAudio3dPcm)) continue;
+        const OrbisAudio3dPcm *pcm = (const OrbisAudio3dPcm *)a->value;
+        if (!pcm->samples || pcm->count == 0u) continue;
+        uint32_t n = (pcm->count < gran) ? pcm->count : gran;
+        float left = (o->passthrough == 2u) ? 0.0f : (o->passthrough == 1u ? o->gain : o->gain * 0.70710678f);
+        float right = (o->passthrough == 1u) ? 0.0f : (o->passthrough == 2u ? o->gain : o->gain * 0.70710678f);
+        for (uint32_t s = 0u; s < n; ++s) {
+            float v = 0.0f;
+            if ((pcm->format & 1u) != 0u) {
+                memcpy(&v, (const unsigned char *)pcm->samples + (size_t)s * 4u, 4u);
+            } else {
+                int16_t w = 0;
+                memcpy(&w, (const unsigned char *)pcm->samples + (size_t)s * 2u, 2u);
+                v = (float)w / 32768.0f;
+            }
+            if (!isfinite(v)) continue;
+            g_a3d[idx].mix[s * 2u + 0u] += v * left;
+            g_a3d[idx].mix[s * 2u + 1u] += v * right;
+        }
+    }
+    a3d_unlock(idx);
     return ORBIS_OK;
 }
 static PS4_ABI int32_t a3d_ao_open(uint32_t port, int32_t uid, int32_t type, int32_t idx, uint32_t len, uint32_t freq, uint32_t param) {

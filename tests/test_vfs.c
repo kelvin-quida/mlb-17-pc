@@ -195,6 +195,100 @@ int main(void) {
         hle_vmem_destroy(&vm);
     }
 
+    /* Regression tests: directory open/fstat/getdirentries/getdents/lseek,
+     * overwrite-rename, and ftruncate/truncate. */
+    {
+        NidRegistry reg3;
+        TEST_CHECK(nid_registry_init(&reg3, 512));
+        TEST_CHECK(hle_register_kernel_ext_symbols(&reg3) > 0);
+        hle_kernel_attach(NULL, NULL, &vfs);
+
+        char gd_nid[12], gents_nid[12], dfstat_nid[12], ftr_nid[12], tr_nid[12];
+        nid_from_name("sceKernelGetdirentries", gd_nid);
+        nid_from_name("sceKernelGetdents", gents_nid);
+        nid_from_name("sceKernelFstat", dfstat_nid);
+        nid_from_name("sceKernelFtruncate", ftr_nid);
+        nid_from_name("sceKernelTruncate", tr_nid);
+
+        typedef PS4_ABI int32_t (*FnGetdirentries)(int32_t, char *, uint64_t, int64_t *);
+        typedef PS4_ABI int32_t (*FnGetdents)(int32_t, char *, uint64_t);
+        typedef PS4_ABI int32_t (*FnDirFstat)(int32_t, OrbisKernelStat *);
+        typedef PS4_ABI int32_t (*FnFtruncate)(int32_t, int64_t);
+        typedef PS4_ABI int32_t (*FnTruncate)(const char *, int64_t);
+
+        FnGetdirentries fn_gd = (FnGetdirentries)(uintptr_t)nid_registry_resolve(&reg3, "libkernel", "libkernel", gd_nid, NULL);
+        FnGetdents fn_gents = (FnGetdents)(uintptr_t)nid_registry_resolve(&reg3, "libkernel", "libkernel", gents_nid, NULL);
+        FnDirFstat fn_dfstat = (FnDirFstat)(uintptr_t)nid_registry_resolve(&reg3, "libkernel", "libkernel", dfstat_nid, NULL);
+        FnFtruncate fn_ftr = (FnFtruncate)(uintptr_t)nid_registry_resolve(&reg3, "libkernel", "libkernel", ftr_nid, NULL);
+        FnTruncate fn_tr = (FnTruncate)(uintptr_t)nid_registry_resolve(&reg3, "libkernel", "libkernel", tr_nid, NULL);
+        TEST_CHECK(fn_gd != NULL && fn_gents != NULL && fn_dfstat != NULL && fn_ftr != NULL && fn_tr != NULL);
+
+        TEST_CHECK(hle_vfs_mkdir(&vfs, "/savedata0/subdir") == ORBIS_OK);
+        int32_t f1 = hle_vfs_open(&vfs, "/savedata0/alpha.txt", ORBIS_O_RDWR | ORBIS_O_CREAT | ORBIS_O_TRUNC, 0644);
+        int32_t f2 = hle_vfs_open(&vfs, "/savedata0/beta.tx4", ORBIS_O_RDWR | ORBIS_O_CREAT | ORBIS_O_TRUNC, 0644);
+        TEST_CHECK(f1 >= 3 && f2 >= 3);
+        TEST_CHECK(hle_vfs_write(&vfs, f1, "0123456789ABCDEF", 16) == 16);
+        TEST_CHECK(fn_ftr(f1, 10) == ORBIS_OK);
+        VfsStat st_tr;
+        TEST_CHECK(hle_vfs_fstat(&vfs, f1, &st_tr) == ORBIS_OK && st_tr.size == 10u);
+        TEST_CHECK(hle_vfs_close(&vfs, f1) == ORBIS_OK);
+        TEST_CHECK(fn_tr("/savedata0/alpha.txt", 4) == ORBIS_OK);
+        TEST_CHECK(hle_vfs_stat(&vfs, "/savedata0/alpha.txt", &st_tr) == ORBIS_OK && st_tr.size == 4u);
+        TEST_CHECK(hle_vfs_write(&vfs, f2, "XYZ", 3) == 3);
+        TEST_CHECK(hle_vfs_close(&vfs, f2) == ORBIS_OK);
+
+        /* Opening a regular file with ORBIS_O_DIRECTORY must fail with ENOTDIR. */
+        TEST_CHECK(hle_vfs_open(&vfs, "/savedata0/alpha.txt", ORBIS_O_RDONLY | ORBIS_O_DIRECTORY, 0)
+                   == ORBIS_KERNEL_ERROR_ENOTDIR);
+
+        /* Open directory with ORBIS_O_DIRECTORY and verify fstat + getdirentries. */
+        int32_t dfd = hle_vfs_open(&vfs, "/savedata0", ORBIS_O_RDONLY | ORBIS_O_DIRECTORY, 0);
+        TEST_CHECK(dfd >= 3);
+
+        OrbisKernelStat dst;
+        TEST_CHECK(fn_dfstat(dfd, &dst) == ORBIS_OK);
+        TEST_CHECK(dst.st_mode == (uint16_t)(0x4000u | 0755u));
+
+        char dbuf[1024];
+        int64_t basep = -1;
+        int32_t nbytes = fn_gd(dfd, dbuf, sizeof(dbuf), &basep);
+        TEST_CHECK(nbytes > 0 && basep == 0);
+
+        bool saw_alpha = false, saw_beta = false, saw_sub = false;
+        int32_t off = 0;
+        while (off < nbytes) {
+            uint16_t reclen = 0;
+            memcpy(&reclen, dbuf + off + 4, 2);
+            uint8_t dtype = (uint8_t)dbuf[off + 6];
+            uint8_t namlen = (uint8_t)dbuf[off + 7];
+            const char *name = dbuf + off + 8;
+            TEST_CHECK(reclen >= 16 && (reclen & 7u) == 0u);
+            TEST_CHECK(name[namlen] == '\0' && strlen(name) == namlen);
+            if (strcmp(name, "alpha.txt") == 0) { TEST_CHECK(dtype == ORBIS_DT_REG); saw_alpha = true; }
+            if (strcmp(name, "beta.tx4") == 0)  { TEST_CHECK(dtype == ORBIS_DT_REG); saw_beta = true; }
+            if (strcmp(name, "subdir") == 0)    { TEST_CHECK(dtype == ORBIS_DT_DIR); saw_sub = true; }
+            off += reclen;
+        }
+        TEST_CHECK(off == nbytes && saw_alpha && saw_beta && saw_sub);
+        TEST_CHECK(fn_gd(dfd, dbuf, sizeof(dbuf), &basep) == 0); /* EOF */
+
+        /* Rewind directory cursor and re-read via sceKernelGetdents. */
+        TEST_CHECK(hle_vfs_lseek(&vfs, dfd, 0, ORBIS_SEEK_SET) == 0);
+        int32_t nbytes2 = fn_gents(dfd, dbuf, sizeof(dbuf));
+        TEST_CHECK(nbytes2 == nbytes);
+        TEST_CHECK(hle_vfs_close(&vfs, dfd) == ORBIS_OK);
+
+        /* Overwrite-rename must replace existing destination on Windows. */
+        TEST_CHECK(hle_vfs_rename(&vfs, "/savedata0/beta.tx4", "/savedata0/alpha.txt") == ORBIS_OK);
+        TEST_CHECK(hle_vfs_stat(&vfs, "/savedata0/alpha.txt", &st_tr) == ORBIS_OK && st_tr.size == 3u);
+
+        TEST_CHECK(hle_vfs_unlink(&vfs, "/savedata0/alpha.txt") == ORBIS_OK);
+        TEST_CHECK(hle_vfs_unlink(&vfs, "/savedata0/subdir") == ORBIS_OK || test_rmdir("test_vfs_tmp_rw/subdir") == 0);
+
+        hle_kernel_attach(NULL, NULL, NULL);
+        nid_registry_destroy(&reg3);
+    }
+
     hle_vfs_destroy(&vfs);
     (void)test_rmdir(root_rw);
     (void)test_rmdir(root_ro);

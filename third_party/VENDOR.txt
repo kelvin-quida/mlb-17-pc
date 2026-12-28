@@ -23,7 +23,22 @@ and commit hashes are preserved strictly.
    - License: MIT
    - Role: Host/device Vulkan buffer and image memory management with heap budget queries.
 
-4. **Reference Architecture Origin**
+4. **LibAtrac9** (`third_party/LibAtrac9`)
+   - Upstream: https://github.com/Thealexbarney/LibAtrac9.git
+   - License: MIT
+   - Role: Pure-C ATRAC9 decoder backing `libSceAjm` (`codec == 1`) and `sceAjmDecAt9ParseConfigData`.
+
+5. **minimp3** (`third_party/minimp3`)
+   - Upstream: https://github.com/lieff/minimp3
+   - License: CC0 / Public Domain
+   - Role: Single-header pure-C MP3 decoder backing `libSceAjm` (`codec == 0`).
+
+6. **stb_image** (`third_party/stb/stb_image.h`)
+   - Upstream: https://github.com/nothings/stb
+   - License: Public Domain / MIT
+   - Role: PNG and JPEG decoder backing `libScePngDec` and `libSceJpegDec`.
+
+7. **Reference Architecture Origin**
    - `ChronoRixun/show24-pc`, tag `show23-0.2.0`, commit `f27ab5fc7a0e8a1f8b6026a00ca6161cfba7f090` (GPL-2.0-or-later)
    - `shadps4-emu/shadPS4`, commit `b4e7ae776071ceb1dd35004577a8719481e1d258` (GPL-2.0-or-later)
-   - Reference for SSE4a patching contract, 64-bit texture size overflow guards, implausible `T#` checks, and GCN -> SPIR-V design.
+   - Reference for SSE4a patching contract, 64-bit texture size overflow guards, implausible `T#` checks, GCN -> SPIR-V design, VFS directory listing, AJM/Audio3d, and ImageDec ABI.

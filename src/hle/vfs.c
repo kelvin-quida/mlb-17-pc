@@ -13,6 +13,7 @@
 #ifdef _WIN32
 #include <direct.h>
 #include <io.h>
+#include <windows.h>
 #define vfs_open_raw   _open
 #define vfs_close_raw  _close
 #define vfs_read_raw   _read
@@ -24,6 +25,7 @@
 #define vfs_unlink_raw _unlink
 typedef struct __stat64 host_stat_t;
 #else
+#include <dirent.h>
 #include <unistd.h>
 #define vfs_open_raw   open
 #define vfs_close_raw  close
@@ -36,6 +38,133 @@ typedef struct __stat64 host_stat_t;
 #define vfs_unlink_raw unlink
 typedef struct stat host_stat_t;
 #endif
+
+struct VfsDirListing {
+    char *names;
+    size_t *offsets;
+    uint8_t *types;
+    size_t count;
+};
+
+static void vfs_free_listing(VfsDirListing *l) {
+    if (!l) return;
+    free(l->names);
+    free(l->offsets);
+    free(l->types);
+    free(l);
+}
+
+static bool vfs_listing_push(VfsDirListing *l, size_t *cap_entries,
+                             size_t *bytes_used, size_t *cap_names,
+                             const char *name, uint8_t dtype) {
+    size_t n = strlen(name) + 1u;
+    if (l->count == *cap_entries) {
+        size_t new_cap = (*cap_entries > 0u) ? (*cap_entries * 2u) : 64u;
+        size_t *no = (size_t *)realloc(l->offsets, new_cap * sizeof(size_t));
+        if (!no) return false;
+        l->offsets = no;
+        uint8_t *nt = (uint8_t *)realloc(l->types, new_cap);
+        if (!nt) return false;
+        l->types = nt;
+        *cap_entries = new_cap;
+    }
+    if (*bytes_used + n > *cap_names) {
+        size_t new_bytes = (*bytes_used + n) * 2u;
+        char *nn = (char *)realloc(l->names, new_bytes);
+        if (!nn) return false;
+        l->names = nn;
+        *cap_names = new_bytes;
+    }
+    memcpy(l->names + *bytes_used, name, n);
+    l->offsets[l->count] = *bytes_used;
+    l->types[l->count] = dtype;
+    l->count++;
+    *bytes_used += n;
+    return true;
+}
+
+static VfsDirListing *vfs_list_directory(const char *host_path) {
+    VfsDirListing *l = (VfsDirListing *)calloc(1, sizeof(*l));
+    if (!l) return NULL;
+    size_t cap_entries = 0u, bytes_used = 0u, cap_names = 0u;
+
+#ifdef _WIN32
+    char pattern[1024];
+    size_t plen = strlen(host_path);
+    if (plen == 0u || plen + 3u >= sizeof(pattern)) {
+        vfs_free_listing(l);
+        return NULL;
+    }
+    memcpy(pattern, host_path, plen + 1u);
+    if (pattern[plen - 1u] != '\\' && pattern[plen - 1u] != '/') {
+        pattern[plen++] = '\\';
+    }
+    pattern[plen++] = '*';
+    pattern[plen] = '\0';
+
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA(pattern, &fd);
+    if (h == INVALID_HANDLE_VALUE) {
+        DWORD err = GetLastError();
+        if (err == ERROR_FILE_NOT_FOUND) {
+            (void)vfs_listing_push(l, &cap_entries, &bytes_used, &cap_names, ".", ORBIS_DT_DIR);
+            (void)vfs_listing_push(l, &cap_entries, &bytes_used, &cap_names, "..", ORBIS_DT_DIR);
+            return l;
+        }
+        vfs_free_listing(l);
+        return NULL;
+    }
+    bool saw_dot = false, saw_dotdot = false;
+    do {
+        if (strcmp(fd.cFileName, ".") == 0) saw_dot = true;
+        else if (strcmp(fd.cFileName, "..") == 0) saw_dotdot = true;
+        uint8_t dtype = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+                            ? (uint8_t)ORBIS_DT_DIR
+                            : (uint8_t)ORBIS_DT_REG;
+        if (!vfs_listing_push(l, &cap_entries, &bytes_used, &cap_names, fd.cFileName, dtype)) {
+            FindClose(h);
+            vfs_free_listing(l);
+            return NULL;
+        }
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+    if (!saw_dot) {
+        (void)vfs_listing_push(l, &cap_entries, &bytes_used, &cap_names, ".", ORBIS_DT_DIR);
+    }
+    if (!saw_dotdot) {
+        (void)vfs_listing_push(l, &cap_entries, &bytes_used, &cap_names, "..", ORBIS_DT_DIR);
+    }
+    return l;
+#else
+    DIR *d = opendir(host_path);
+    if (!d) {
+        vfs_free_listing(l);
+        return NULL;
+    }
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL) {
+        uint8_t dtype = ORBIS_DT_UNKNOWN;
+        if (e->d_type == DT_DIR) dtype = ORBIS_DT_DIR;
+        else if (e->d_type == DT_REG) dtype = ORBIS_DT_REG;
+        else {
+            char child[1024];
+            snprintf(child, sizeof(child), "%s/%s", host_path, e->d_name);
+            host_stat_t st;
+            if (vfs_stat_raw(child, &st) == 0) {
+                if (st.st_mode & S_IFDIR) dtype = ORBIS_DT_DIR;
+                else if (st.st_mode & S_IFREG) dtype = ORBIS_DT_REG;
+            }
+        }
+        if (!vfs_listing_push(l, &cap_entries, &bytes_used, &cap_names, e->d_name, dtype)) {
+            closedir(d);
+            vfs_free_listing(l);
+            return NULL;
+        }
+    }
+    closedir(d);
+    return l;
+#endif
+}
 
 int32_t hle_vfs_init(VfsContext *vfs) {
     if (!vfs) return ORBIS_KERNEL_ERROR_EINVAL;
@@ -50,8 +179,15 @@ void hle_vfs_destroy(VfsContext *vfs) {
     if (!vfs || !vfs->initialized) return;
     plat_mutex_lock(&vfs->lock);
     for (size_t i = 0; i < VFS_MAX_FDS; ++i) {
-        if (vfs->fds[i].active && vfs->fds[i].host_fd >= 0) {
-            vfs_close_raw(vfs->fds[i].host_fd);
+        if (vfs->fds[i].active) {
+            if (vfs->fds[i].is_dir) {
+                vfs_free_listing(vfs->fds[i].dir);
+                vfs->fds[i].dir = NULL;
+                vfs->fds[i].is_dir = false;
+                vfs->fds[i].dir_pos = 0u;
+            } else if (vfs->fds[i].host_fd >= 0) {
+                vfs_close_raw(vfs->fds[i].host_fd);
+            }
             vfs->fds[i].active = false;
             vfs->fds[i].host_fd = -1;
         }
@@ -195,9 +331,59 @@ int32_t hle_vfs_open(VfsContext *vfs, const char *guest_path, int32_t flags, int
     if (rc != ORBIS_OK) return rc;
 
     int acc = flags & 3;
-    bool wants_write = (acc == ORBIS_O_WRONLY || acc == ORBIS_O_RDWR ||
-                        (flags & ORBIS_O_CREAT) || (flags & ORBIS_O_TRUNC));
-    if (ro && wants_write) return ORBIS_KERNEL_ERROR_EROFS;
+    bool wants_write_no_creat = (acc == ORBIS_O_WRONLY || acc == ORBIS_O_RDWR ||
+                                 (flags & ORBIS_O_TRUNC) || (flags & ORBIS_O_APPEND));
+    if (ro && wants_write_no_creat) return ORBIS_KERNEL_ERROR_EROFS;
+
+    host_stat_t st;
+    int stat_rc = vfs_stat_raw(host_path, &st);
+    int stat_err = (stat_rc != 0) ? errno : 0;
+
+    /* FreeBSD semantics: O_CREAT on a read-only mount opens an existing file read-only. */
+    if (ro && (flags & ORBIS_O_CREAT)) {
+        if (stat_rc != 0) return ORBIS_KERNEL_ERROR_EROFS;
+        flags &= ~ORBIS_O_CREAT;
+    }
+
+    if (stat_rc == 0 && (st.st_mode & S_IFDIR) != 0) {
+        if (acc != ORBIS_O_RDONLY) {
+            diag_io_record_vfs(DIAG_VFS_OPEN, guest_path, 0u, 0u, true, false);
+            return ORBIS_KERNEL_ERROR_EISDIR;
+        }
+        VfsDirListing *dir = vfs_list_directory(host_path);
+        if (!dir) {
+            diag_io_record_vfs(DIAG_VFS_OPEN, guest_path, 0u, 0u, true, false);
+            return ORBIS_KERNEL_ERROR_EACCES;
+        }
+        plat_mutex_lock(&vfs->lock);
+        for (int32_t i = 3; i < (int32_t)VFS_MAX_FDS; ++i) {
+            if (!vfs->fds[i].active) {
+                vfs->fds[i].active = true;
+                vfs->fds[i].host_fd = -1;
+                vfs->fds[i].read_only = ro;
+                vfs->fds[i].is_dir = true;
+                vfs->fds[i].dir = dir;
+                vfs->fds[i].dir_pos = 0u;
+                strncpy(vfs->fds[i].guest_path, guest_path, sizeof(vfs->fds[i].guest_path) - 1);
+                vfs->fds[i].guest_path[sizeof(vfs->fds[i].guest_path) - 1] = '\0';
+                vfs->stats.opens++;
+                plat_mutex_unlock(&vfs->lock);
+                diag_io_record_vfs(DIAG_VFS_OPEN, guest_path, 0u, 0u, false, false);
+                return i;
+            }
+        }
+        plat_mutex_unlock(&vfs->lock);
+        vfs_free_listing(dir);
+        return ORBIS_KERNEL_ERROR_EMFILE;
+    }
+
+    if (flags & ORBIS_O_DIRECTORY) {
+        diag_io_record_vfs(DIAG_VFS_OPEN, guest_path, 0u, 0u, true, false);
+        if (stat_rc != 0) {
+            return orbis_kernel_err_from_host(stat_err ? stat_err : ENOENT);
+        }
+        return ORBIS_KERNEL_ERROR_ENOTDIR;
+    }
 
     int hflags = 0;
 #ifdef _WIN32
@@ -209,6 +395,7 @@ int32_t hle_vfs_open(VfsContext *vfs, const char *guest_path, int32_t flags, int
     if (flags & ORBIS_O_CREAT)  hflags |= O_CREAT;
     if (flags & ORBIS_O_TRUNC)  hflags |= O_TRUNC;
     if (flags & ORBIS_O_APPEND) hflags |= O_APPEND;
+    if (flags & ORBIS_O_EXCL)   hflags |= O_EXCL;
 
     int hfd = vfs_open_raw(host_path, hflags, 0644);
     if (hfd < 0) {
@@ -222,7 +409,11 @@ int32_t hle_vfs_open(VfsContext *vfs, const char *guest_path, int32_t flags, int
             vfs->fds[i].active = true;
             vfs->fds[i].host_fd = hfd;
             vfs->fds[i].read_only = ro;
+            vfs->fds[i].is_dir = false;
+            vfs->fds[i].dir = NULL;
+            vfs->fds[i].dir_pos = 0u;
             strncpy(vfs->fds[i].guest_path, guest_path, sizeof(vfs->fds[i].guest_path) - 1);
+            vfs->fds[i].guest_path[sizeof(vfs->fds[i].guest_path) - 1] = '\0';
             vfs->stats.opens++;
             plat_mutex_unlock(&vfs->lock);
             diag_io_record_vfs(DIAG_VFS_OPEN, guest_path, 0u, 0u, false, false);
@@ -243,11 +434,20 @@ int32_t hle_vfs_close(VfsContext *vfs, int32_t fd) {
         plat_mutex_unlock(&vfs->lock);
         return ORBIS_KERNEL_ERROR_EBADF;
     }
+    bool is_dir = vfs->fds[fd].is_dir;
+    VfsDirListing *dir = vfs->fds[fd].dir;
     int hfd = vfs->fds[fd].host_fd;
     vfs->fds[fd].active = false;
     vfs->fds[fd].host_fd = -1;
+    vfs->fds[fd].is_dir = false;
+    vfs->fds[fd].dir = NULL;
+    vfs->fds[fd].dir_pos = 0u;
     plat_mutex_unlock(&vfs->lock);
-    if (vfs_close_raw(hfd) != 0) return orbis_kernel_err_from_host(errno);
+    if (is_dir) {
+        vfs_free_listing(dir);
+    } else if (vfs_close_raw(hfd) != 0) {
+        return orbis_kernel_err_from_host(errno);
+    }
     plat_mutex_lock(&vfs->lock);
     vfs->stats.closes++;
     plat_mutex_unlock(&vfs->lock);
@@ -262,6 +462,10 @@ int64_t hle_vfs_read(VfsContext *vfs, int32_t fd, void *buf, uint64_t size) {
     if (!vfs->fds[fd].active) {
         plat_mutex_unlock(&vfs->lock);
         return ORBIS_KERNEL_ERROR_EBADF;
+    }
+    if (vfs->fds[fd].is_dir) {
+        plat_mutex_unlock(&vfs->lock);
+        return ORBIS_KERNEL_ERROR_EISDIR;
     }
     int hfd = vfs->fds[fd].host_fd;
     char gpath[128];
@@ -298,6 +502,10 @@ int64_t hle_vfs_pread(VfsContext *vfs, int32_t fd, void *buf, uint64_t size, int
     if (!vfs->fds[fd].active) {
         plat_mutex_unlock(&vfs->lock);
         return ORBIS_KERNEL_ERROR_EBADF;
+    }
+    if (vfs->fds[fd].is_dir) {
+        plat_mutex_unlock(&vfs->lock);
+        return ORBIS_KERNEL_ERROR_EISDIR;
     }
     int hfd = vfs->fds[fd].host_fd;
     char gpath[128];
@@ -341,6 +549,10 @@ int64_t hle_vfs_write(VfsContext *vfs, int32_t fd, const void *buf, uint64_t siz
         plat_mutex_unlock(&vfs->lock);
         return ORBIS_KERNEL_ERROR_EBADF;
     }
+    if (vfs->fds[fd].is_dir) {
+        plat_mutex_unlock(&vfs->lock);
+        return ORBIS_KERNEL_ERROR_EBADF;
+    }
     if (vfs->fds[fd].read_only) {
         plat_mutex_unlock(&vfs->lock);
         return ORBIS_KERNEL_ERROR_EROFS;
@@ -371,6 +583,15 @@ int64_t hle_vfs_lseek(VfsContext *vfs, int32_t fd, int64_t offset, int32_t whenc
     if (!vfs->fds[fd].active) {
         plat_mutex_unlock(&vfs->lock);
         return ORBIS_KERNEL_ERROR_EBADF;
+    }
+    if (vfs->fds[fd].is_dir) {
+        if (whence == ORBIS_SEEK_SET && offset >= 0) {
+            vfs->fds[fd].dir_pos = (size_t)offset;
+            plat_mutex_unlock(&vfs->lock);
+            return offset;
+        }
+        plat_mutex_unlock(&vfs->lock);
+        return ORBIS_KERNEL_ERROR_EINVAL;
     }
     int hfd = vfs->fds[fd].host_fd;
     plat_mutex_unlock(&vfs->lock);
@@ -405,10 +626,24 @@ int32_t hle_vfs_fstat(VfsContext *vfs, int32_t fd, VfsStat *out) {
         plat_mutex_unlock(&vfs->lock);
         return ORBIS_KERNEL_ERROR_EBADF;
     }
+    bool is_dir = vfs->fds[fd].is_dir;
+    char gpath[512];
+    if (is_dir) {
+        strncpy(gpath, vfs->fds[fd].guest_path, sizeof(gpath) - 1);
+        gpath[sizeof(gpath) - 1] = '\0';
+    }
     int hfd = vfs->fds[fd].host_fd;
     plat_mutex_unlock(&vfs->lock);
+
     host_stat_t st;
-    if (vfs_fstat_raw(hfd, &st) != 0) return orbis_kernel_err_from_host(errno);
+    if (is_dir) {
+        char host_path[512];
+        int32_t rc = hle_vfs_translate(vfs, gpath, host_path, sizeof(host_path), NULL);
+        if (rc != ORBIS_OK) return rc;
+        if (vfs_stat_raw(host_path, &st) != 0) return orbis_kernel_err_from_host(errno);
+    } else {
+        if (vfs_fstat_raw(hfd, &st) != 0) return orbis_kernel_err_from_host(errno);
+    }
     out->size = (uint64_t)st.st_size;
     out->mode = (uint32_t)st.st_mode;
     out->mtime_sec = (int64_t)st.st_mtime;
@@ -417,6 +652,106 @@ int32_t hle_vfs_fstat(VfsContext *vfs, int32_t fd, VfsStat *out) {
     vfs->stats.fstats++;
     plat_mutex_unlock(&vfs->lock);
     return ORBIS_OK;
+}
+
+int32_t hle_vfs_getdirentries(VfsContext *vfs, int32_t fd, char *buf, uint64_t size, int64_t *basep) {
+    if (!vfs || !vfs->initialized || fd < 3 || fd >= (int32_t)VFS_MAX_FDS) {
+        return ORBIS_KERNEL_ERROR_EBADF;
+    }
+    if (!buf) return ORBIS_KERNEL_ERROR_EFAULT;
+    plat_mutex_lock(&vfs->lock);
+    VfsFdEntry *e = &vfs->fds[fd];
+    if (!e->active) {
+        plat_mutex_unlock(&vfs->lock);
+        return ORBIS_KERNEL_ERROR_EBADF;
+    }
+    if (!e->is_dir || !e->dir) {
+        plat_mutex_unlock(&vfs->lock);
+        return ORBIS_KERNEL_ERROR_EINVAL;
+    }
+    if (basep) *basep = (int64_t)e->dir_pos;
+    uint64_t written = 0u;
+    while (e->dir_pos < e->dir->count) {
+        const char *name = e->dir->names + e->dir->offsets[e->dir_pos];
+        size_t n = strlen(name);
+        if (n > 255u) n = 255u;
+        uint16_t reclen = (uint16_t)((8u + n + 1u + 7u) & ~(size_t)7u);
+        if (written + reclen > size) {
+            if (written == 0u) {
+                plat_mutex_unlock(&vfs->lock);
+                return ORBIS_KERNEL_ERROR_EINVAL;
+            }
+            break;
+        }
+        char *p = buf + written;
+        memset(p, 0, reclen);
+        uint32_t d_fileno = (uint32_t)(e->dir_pos + 1u);
+        memcpy(p + 0, &d_fileno, 4u);
+        memcpy(p + 4, &reclen, 2u);
+        p[6] = (char)e->dir->types[e->dir_pos];
+        p[7] = (char)n;
+        memcpy(p + 8, name, n);
+        written += reclen;
+        e->dir_pos++;
+    }
+    plat_mutex_unlock(&vfs->lock);
+    return (int32_t)written;
+}
+
+int32_t hle_vfs_ftruncate(VfsContext *vfs, int32_t fd, int64_t length) {
+    if (!vfs || !vfs->initialized || fd < 3 || fd >= (int32_t)VFS_MAX_FDS) {
+        return ORBIS_KERNEL_ERROR_EBADF;
+    }
+    if (length < 0) return ORBIS_KERNEL_ERROR_EINVAL;
+    plat_mutex_lock(&vfs->lock);
+    if (!vfs->fds[fd].active) {
+        plat_mutex_unlock(&vfs->lock);
+        return ORBIS_KERNEL_ERROR_EBADF;
+    }
+    if (vfs->fds[fd].is_dir) {
+        plat_mutex_unlock(&vfs->lock);
+        return ORBIS_KERNEL_ERROR_EISDIR;
+    }
+    if (vfs->fds[fd].read_only) {
+        plat_mutex_unlock(&vfs->lock);
+        return ORBIS_KERNEL_ERROR_EROFS;
+    }
+    int hfd = vfs->fds[fd].host_fd;
+    plat_mutex_unlock(&vfs->lock);
+#ifdef _WIN32
+    errno_t err = _chsize_s(hfd, length);
+    return (err == 0) ? ORBIS_OK : orbis_kernel_err_from_host((int)err);
+#else
+    return (ftruncate(hfd, (off_t)length) == 0) ? ORBIS_OK : orbis_kernel_err_from_host(errno);
+#endif
+}
+
+int32_t hle_vfs_truncate(VfsContext *vfs, const char *guest_path, int64_t length) {
+    if (!vfs || !vfs->initialized || !guest_path || length < 0) {
+        return ORBIS_KERNEL_ERROR_EINVAL;
+    }
+    char host_path[512];
+    bool ro = false;
+    int32_t rc = hle_vfs_translate(vfs, guest_path, host_path, sizeof(host_path), &ro);
+    if (rc != ORBIS_OK) return rc;
+    if (ro) return ORBIS_KERNEL_ERROR_EROFS;
+    host_stat_t st;
+    if (vfs_stat_raw(host_path, &st) != 0) return orbis_kernel_err_from_host(errno);
+    if ((st.st_mode & S_IFDIR) != 0) return ORBIS_KERNEL_ERROR_EISDIR;
+    int hflags = O_RDWR;
+#ifdef _WIN32
+    hflags |= _O_BINARY;
+#endif
+    int hfd = vfs_open_raw(host_path, hflags, 0);
+    if (hfd < 0) return orbis_kernel_err_from_host(errno);
+#ifdef _WIN32
+    errno_t err = _chsize_s(hfd, length);
+    int32_t res = (err == 0) ? ORBIS_OK : orbis_kernel_err_from_host((int)err);
+#else
+    int32_t res = (ftruncate(hfd, (off_t)length) == 0) ? ORBIS_OK : orbis_kernel_err_from_host(errno);
+#endif
+    vfs_close_raw(hfd);
+    return res;
 }
 
 int32_t hle_vfs_mkdir(VfsContext *vfs, const char *guest_path) {
@@ -450,6 +785,19 @@ int32_t hle_vfs_rename(VfsContext *vfs, const char *old_guest, const char *new_g
     rc = hle_vfs_translate(vfs, new_guest, new_host, sizeof(new_host), &ro2);
     if (rc != ORBIS_OK) return rc;
     if (ro1 || ro2) return ORBIS_KERNEL_ERROR_EROFS;
+#ifdef _WIN32
+    /* POSIX rename replaces an existing target; the Windows CRT's fails. */
+    if (!MoveFileExA(old_host, new_host, MOVEFILE_REPLACE_EXISTING)) {
+        DWORD err = GetLastError();
+        if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) return ORBIS_KERNEL_ERROR_ENOENT;
+        if (err == ERROR_ACCESS_DENIED || err == ERROR_SHARING_VIOLATION) return ORBIS_KERNEL_ERROR_EACCES;
+        if (err == ERROR_ALREADY_EXISTS || err == ERROR_FILE_EXISTS) return ORBIS_KERNEL_ERROR_EEXIST;
+        if (err == ERROR_DIR_NOT_EMPTY) return ORBIS_KERNEL_ERROR_ENOTEMPTY;
+        return ORBIS_KERNEL_ERROR_EIO;
+    }
+    return ORBIS_OK;
+#else
     if (rename(old_host, new_host) != 0) return orbis_kernel_err_from_host(errno);
     return ORBIS_OK;
+#endif
 }

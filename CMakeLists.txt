@@ -202,6 +202,21 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/pm4.c")
     target_link_libraries(mlb17_pm4 PUBLIC mlb17_core)
 endif()
 
+# LibAtrac9 pure-C ATRAC9 decoder (MIT) for libSceAjm
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/LibAtrac9/C/src/libatrac9.c")
+    file(GLOB LIBATRAC9_SOURCES CONFIGURE_DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/third_party/LibAtrac9/C/src/*.c"
+    )
+    add_library(lib_atrac9 STATIC ${LIBATRAC9_SOURCES})
+    target_include_directories(lib_atrac9 PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/third_party/LibAtrac9/C/src")
+    if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
+        target_compile_options(lib_atrac9 PRIVATE -w)
+    endif()
+    if(NOT WIN32)
+        target_link_libraries(lib_atrac9 PUBLIC m)
+    endif()
+endif()
+
 # HLE runtime library (Step 4+)
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/hle/vmem.c")
     add_library(mlb17_hle STATIC
@@ -224,7 +239,14 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/hle/vmem.c")
         src/hle/dialogs_aux.c
     )
     target_include_directories(mlb17_hle PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_include_directories(mlb17_hle PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party/minimp3
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party/stb
+    )
     target_link_libraries(mlb17_hle PUBLIC mlb17_core mlb17_loader mlb17_pm4)
+    if(TARGET lib_atrac9)
+        target_link_libraries(mlb17_hle PRIVATE lib_atrac9)
+    endif()
 endif()
 
 # Host SDL3 audio output backend (kept separate so mlb17_hle stays SDL3-free)

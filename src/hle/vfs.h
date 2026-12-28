@@ -12,19 +12,25 @@ extern "C" {
 #endif
 
 /* PS4/FreeBSD open flags subset */
-#define ORBIS_O_RDONLY 0x0000
-#define ORBIS_O_WRONLY 0x0001
-#define ORBIS_O_RDWR   0x0002
-#define ORBIS_O_CREAT  0x0200
-#define ORBIS_O_TRUNC  0x0400
-#define ORBIS_O_APPEND 0x0008
+#define ORBIS_O_RDONLY    0x0000
+#define ORBIS_O_WRONLY    0x0001
+#define ORBIS_O_RDWR      0x0002
+#define ORBIS_O_APPEND    0x0008
+#define ORBIS_O_CREAT     0x0200
+#define ORBIS_O_TRUNC     0x0400
+#define ORBIS_O_EXCL      0x0800
+#define ORBIS_O_DIRECTORY 0x20000
+
+#define ORBIS_DT_UNKNOWN  0u
+#define ORBIS_DT_DIR      4u
+#define ORBIS_DT_REG      8u
 
 #define ORBIS_SEEK_SET 0
 #define ORBIS_SEEK_CUR 1
 #define ORBIS_SEEK_END 2
 
 #define VFS_MAX_MOUNTS 16u
-#define VFS_MAX_FDS    128u
+#define VFS_MAX_FDS    512u
 
 typedef struct VfsMount {
     char guest_prefix[64];
@@ -33,11 +39,16 @@ typedef struct VfsMount {
     bool active;
 } VfsMount;
 
+typedef struct VfsDirListing VfsDirListing;
+
 typedef struct VfsFdEntry {
     int host_fd;
     char guest_path[512];
     bool read_only;
     bool active;
+    bool is_dir;
+    VfsDirListing *dir;
+    size_t dir_pos;
 } VfsFdEntry;
 
 typedef struct VfsStat {
@@ -90,6 +101,9 @@ int64_t hle_vfs_write(VfsContext *vfs, int32_t fd, const void *buf, uint64_t siz
 int64_t hle_vfs_lseek(VfsContext *vfs, int32_t fd, int64_t offset, int32_t whence);
 int32_t hle_vfs_stat(VfsContext *vfs, const char *guest_path, VfsStat *out);
 int32_t hle_vfs_fstat(VfsContext *vfs, int32_t fd, VfsStat *out);
+int32_t hle_vfs_getdirentries(VfsContext *vfs, int32_t fd, char *buf, uint64_t size, int64_t *basep);
+int32_t hle_vfs_ftruncate(VfsContext *vfs, int32_t fd, int64_t length);
+int32_t hle_vfs_truncate(VfsContext *vfs, const char *guest_path, int64_t length);
 int32_t hle_vfs_mkdir(VfsContext *vfs, const char *guest_path);
 int32_t hle_vfs_unlink(VfsContext *vfs, const char *guest_path);
 int32_t hle_vfs_rename(VfsContext *vfs, const char *old_guest, const char *new_guest);

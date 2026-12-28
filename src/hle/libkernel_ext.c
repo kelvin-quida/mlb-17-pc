@@ -662,14 +662,10 @@ static PS4_ABI int32_t k_fstat(int32_t fd, void *out) {
 }
 static PS4_ABI int32_t k_fsync(int32_t fd) { (void)fd; return ORBIS_OK; }
 static PS4_ABI int32_t k_ftruncate(int32_t fd, int64_t sz) {
-    (void)fd; (void)sz;
-    DIAG_API_TRACK("libkernel", "sceKernelFtruncate", DIAG_API_STUB, ORBIS_KERNEL_ERROR_ENOSYS);
-    return ORBIS_KERNEL_ERROR_ENOSYS;
+    return g_vfs ? hle_vfs_ftruncate(g_vfs, fd, sz) : ORBIS_KERNEL_ERROR_ENOSYS;
 }
 static PS4_ABI int32_t k_truncate(const char *p, int64_t sz) {
-    (void)p; (void)sz;
-    DIAG_API_TRACK("libkernel", "sceKernelTruncate", DIAG_API_STUB, ORBIS_KERNEL_ERROR_ENOSYS);
-    return ORBIS_KERNEL_ERROR_ENOSYS;
+    return g_vfs ? hle_vfs_truncate(g_vfs, p, sz) : ORBIS_KERNEL_ERROR_ENOSYS;
 }
 static PS4_ABI int32_t k_rmdir(const char *p) { return k_unlink(p); }
 static PS4_ABI int32_t k_fcntl(int32_t fd, int32_t cmd, int64_t arg) {
@@ -678,10 +674,14 @@ static PS4_ABI int32_t k_fcntl(int32_t fd, int32_t cmd, int64_t arg) {
     return 0;
 }
 static PS4_ABI int32_t k_getdirentries(int32_t fd, char *buf, uint64_t sz, int64_t *basep) {
-    (void)fd; (void)buf; (void)sz;
-    if (basep) *basep = 0;
-    DIAG_API_TRACK("libkernel", "sceKernelGetdirentries", DIAG_API_STUB, 0);
-    return 0;
+    k_ensure_guest_buf(buf, sz, true);
+    int32_t rc = g_vfs ? hle_vfs_getdirentries(g_vfs, fd, buf, sz, basep) : ORBIS_KERNEL_ERROR_ENOSYS;
+    LOG_DEBUG_MSG(LOG_CAT_VFS, "sceKernelGetdirentries(fd=%d sz=%llu) -> %d",
+                  fd, (unsigned long long)sz, rc);
+    return rc;
+}
+static PS4_ABI int32_t k_getdents(int32_t fd, char *buf, uint64_t sz) {
+    return k_getdirentries(fd, buf, sz, NULL);
 }
 
 /* ---- Sync & Pthread wrappers (backed by hle_mutex / hle_cond / hle_rwlock / hle_sema / hle_equeue) ---- */
@@ -1157,10 +1157,11 @@ size_t hle_register_kernel_ext_symbols(NidRegistry *reg) {
         { "libkernel", "sceKernelStat",                 NULL, (void *)&k_stat, 0 },
         { "libkernel", "sceKernelFstat",                NULL, (void *)&k_fstat, 0 },
         { "libkernel", "sceKernelFsync",                NULL, (void *)&k_fsync, 0 },
-        { "libkernel", "sceKernelFtruncate",            NULL, (void *)&k_ftruncate, NID_SYM_STUB },
-        { "libkernel", "sceKernelTruncate",             NULL, (void *)&k_truncate, NID_SYM_STUB },
+        { "libkernel", "sceKernelFtruncate",            NULL, (void *)&k_ftruncate, 0 },
+        { "libkernel", "sceKernelTruncate",             NULL, (void *)&k_truncate, 0 },
         { "libkernel", "sceKernelFcntl",                NULL, (void *)&k_fcntl, NID_SYM_STUB },
-        { "libkernel", "sceKernelGetdirentries",        NULL, (void *)&k_getdirentries, NID_SYM_STUB },
+        { "libkernel", "sceKernelGetdirentries",        NULL, (void *)&k_getdirentries, 0 },
+        { "libkernel", "sceKernelGetdents",             NULL, (void *)&k_getdents, 0 },
 
         /* Equeue & Sema */
         { "libkernel", "sceKernelCreateEqueue",         NULL, (void *)&k_eq_create, 0 },

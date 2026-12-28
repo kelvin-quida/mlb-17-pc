@@ -62,7 +62,7 @@ int main(void) {
     NidRegistry reg;
     TEST_CHECK(nid_registry_init(&reg, 128));
     TEST_CHECK(hle_register_audio_symbols(&reg) == 27u);
-    TEST_CHECK(hle_register_ajm_symbols(&reg) == 15u);
+    TEST_CHECK(hle_register_ajm_symbols(&reg) == 19u);
 
     /* AudioOut open/output/state/close */
     typedef int32_t (PS4_ABI *AoOpenFn)(int32_t, int32_t, int32_t, uint32_t, uint32_t, uint32_t);
@@ -204,102 +204,225 @@ int main(void) {
         hle_audio_set_backend(NULL);
     }
 
-    /* Audio3d default params (Im+jOoa5WAI) + object reserve */
-    typedef int32_t (PS4_ABI *A3dDefFn)(OrbisAudio3dOpenParameters *);
-    typedef int32_t (PS4_ABI *A3dOpenFn)(int32_t, const OrbisAudio3dOpenParameters *, uint32_t *);
-    typedef int32_t (PS4_ABI *A3dResFn)(uint32_t, uint32_t *);
-    typedef int32_t (PS4_ABI *A3dUnresFn)(uint32_t, uint32_t);
-    typedef int32_t (PS4_ABI *A3dCloseFn)(uint32_t);
-    A3dDefFn a3d_def = (A3dDefFn)must_get(&reg, "libSceAudio3d", "Im+jOoa5WAI");
-    A3dOpenFn a3d_open = (A3dOpenFn)must_get(&reg, "libSceAudio3d", "XeDDK0xJWQA");
-    A3dResFn a3d_res = (A3dResFn)must_get(&reg, "libSceAudio3d", "jO2tec4dJ2M");
-    A3dUnresFn a3d_unres = (A3dUnresFn)must_get(&reg, "libSceAudio3d", "1HXxo-+1qCw");
-    A3dCloseFn a3d_close = (A3dCloseFn)must_get(&reg, "libSceAudio3d", "OyVqOeVNtSk");
+    /* Audio3d default params, object reserve, mixing, advance, push, and cleanup */
+    {
+        typedef int32_t (PS4_ABI *A3dDefFn)(OrbisAudio3dOpenParameters *);
+        typedef int32_t (PS4_ABI *A3dOpenFn)(int32_t, const OrbisAudio3dOpenParameters *, uint32_t *);
+        typedef int32_t (PS4_ABI *A3dResFn)(uint32_t, uint32_t *);
+        typedef int32_t (PS4_ABI *A3dUnresFn)(uint32_t, uint32_t);
+        typedef int32_t (PS4_ABI *A3dSetAttrsFn)(uint32_t, uint32_t, uint32_t, const void *);
+        typedef int32_t (PS4_ABI *A3dAdvFn)(uint32_t);
+        typedef int32_t (PS4_ABI *A3dPushFn)(uint32_t, uint32_t);
+        typedef int32_t (PS4_ABI *A3dCloseFn)(uint32_t);
 
-    OrbisAudio3dOpenParameters op;
-    TEST_CHECK(a3d_def(&op) == ORBIS_OK && op.rate == 48000);
-    uint32_t p3d = 0, obj = 0;
-    TEST_CHECK(a3d_open(0x10000001, &op, &p3d) == ORBIS_OK && p3d >= 1);
-    TEST_CHECK(a3d_res(p3d, &obj) == ORBIS_OK && obj >= 1);
-    TEST_CHECK(a3d_unres(p3d, obj) == ORBIS_OK);
+        A3dDefFn a3d_def = (A3dDefFn)must_get(&reg, "libSceAudio3d", "Im+jOoa5WAI");
+        A3dOpenFn a3d_open = (A3dOpenFn)must_get(&reg, "libSceAudio3d", "XeDDK0xJWQA");
+        A3dResFn a3d_res = (A3dResFn)must_get(&reg, "libSceAudio3d", "jO2tec4dJ2M");
+        A3dUnresFn a3d_unres = (A3dUnresFn)must_get(&reg, "libSceAudio3d", "1HXxo-+1qCw");
+        A3dSetAttrsFn a3d_set = (A3dSetAttrsFn)must_get(&reg, "libSceAudio3d", "4uyHN9q4ZeU");
+        A3dAdvFn a3d_adv = (A3dAdvFn)must_get(&reg, "libSceAudio3d", "lw0qrdSjZt8");
+        A3dPushFn a3d_push = (A3dPushFn)must_get(&reg, "libSceAudio3d", "VEVhZ9qd4ZY");
+        A3dCloseFn a3d_close = (A3dCloseFn)must_get(&reg, "libSceAudio3d", "OyVqOeVNtSk");
 
-    /* Reserve and unreserve 128 Audio3d objects */
-    uint32_t objs[128];
-    for (int i = 0; i < 128; ++i) {
-        objs[i] = 0;
-        TEST_CHECK(a3d_res(p3d, &objs[i]) == ORBIS_OK && objs[i] >= 1);
+        MockAudioState ms3d;
+        memset(&ms3d, 0, sizeof(ms3d));
+        HleAudioBackend be3d = {
+            .udata = &ms3d,
+            .open_port = mock_open,
+            .close_port = mock_close,
+            .submit_stereo_f32 = mock_submit,
+            .pace_port = mock_pace
+        };
+        hle_audio_set_backend(&be3d);
+
+        OrbisAudio3dOpenParameters op;
+        TEST_CHECK(a3d_def(&op) == ORBIS_OK && op.rate == 48000);
+        uint32_t p3d = 0, obj = 0;
+        TEST_CHECK(a3d_open(0x10000001, &op, &p3d) == ORBIS_OK && p3d >= 1);
+        TEST_CHECK(a3d_res(p3d, &obj) == ORBIS_OK && obj >= 1);
+        TEST_CHECK(a3d_unres(p3d, obj) == ORBIS_OK);
+
+        /* Reserve and unreserve 128 Audio3d objects */
+        uint32_t objs[128];
+        for (int i = 0; i < 128; ++i) {
+            objs[i] = 0;
+            TEST_CHECK(a3d_res(p3d, &objs[i]) == ORBIS_OK && objs[i] >= 1);
+        }
+        for (int i = 0; i < 128; ++i) {
+            TEST_CHECK(a3d_unres(p3d, objs[i]) == ORBIS_OK);
+        }
+
+        /* Mix two passthrough objects (L=0.5, R=0.25) -> advance -> push */
+        typedef struct { uint32_t id, pad; const void *value; uint64_t size; } A3dAttr;
+        typedef struct { uint32_t format, pad; const void *samples; uint32_t count; } A3dPcm;
+        uint32_t obj_l = 0, obj_r = 0;
+        TEST_CHECK(a3d_res(p3d, &obj_l) == ORBIS_OK && a3d_res(p3d, &obj_r) == ORBIS_OK);
+
+        float ones[256];
+        for (int i = 0; i < 256; ++i) ones[i] = 1.0f;
+        float gain_l = 0.5f, gain_r = 0.25f;
+        uint32_t pt_l = 1u, pt_r = 2u;
+        A3dPcm pcm = { 1u /* float */, 0u, ones, 256u };
+
+        A3dAttr attrs_l[3] = {
+            { 5u, 0u, &gain_l, sizeof(gain_l) },
+            { 6u, 0u, &pt_l, sizeof(pt_l) },
+            { 1u, 0u, &pcm, sizeof(pcm) }
+        };
+        A3dAttr attrs_r[3] = {
+            { 5u, 0u, &gain_r, sizeof(gain_r) },
+            { 6u, 0u, &pt_r, sizeof(pt_r) },
+            { 1u, 0u, &pcm, sizeof(pcm) }
+        };
+        TEST_CHECK(a3d_set(p3d, obj_l, 3u, attrs_l) == ORBIS_OK);
+        TEST_CHECK(a3d_set(p3d, obj_r, 3u, attrs_r) == ORBIS_OK);
+        TEST_CHECK(a3d_adv(p3d) == ORBIS_OK);
+        TEST_CHECK(a3d_push(p3d, 1u) == ORBIS_OK);
+        TEST_CHECK(ms3d.open_count == 1u && ms3d.submit_count == 1u && ms3d.pace_count == 1u);
+        TEST_CHECK(approx_eq(ms3d.last_l, 0.5f, 1e-4f) && approx_eq(ms3d.last_r, 0.25f, 1e-4f));
+
+        TEST_CHECK(a3d_close(p3d) == ORBIS_OK);
+        TEST_CHECK(ms3d.close_count == 1u);
+        hle_audio_set_backend(NULL);
     }
-    for (int i = 0; i < 128; ++i) {
-        TEST_CHECK(a3d_unres(p3d, objs[i]) == ORBIS_OK);
-    }
-    TEST_CHECK(a3d_close(p3d) == ORBIS_OK);
 
-    /* AJM MP3 frame parser: MPEG-1 Layer III, 128 kbps, 44.1 kHz, Stereo (FF FB 90 00) */
+    /* AJM MP3 frame parser: real PS4 layout (MPEG-1 Layer III, 128 kbps, 44.1 kHz, Stereo) */
     typedef int32_t (PS4_ABI *Mp3ParseFn)(const uint8_t *, uint32_t, int32_t, OrbisAjmMp3FrameInfo *);
     Mp3ParseFn mp3 = (Mp3ParseFn)must_get(&reg, "libSceAjm", "eDFeTyi+G3Y");
     const uint8_t frame_ok[4] = { 0xFF, 0xFB, 0x90, 0x00 };
     OrbisAjmMp3FrameInfo info;
     TEST_CHECK(mp3(frame_ok, 4, 0, &info) == ORBIS_OK);
-    TEST_CHECK(info.sample_rate == 44100 && info.bitrate_kbps == 128);
-    TEST_CHECK(info.channels == 2 && info.frame_bytes == 417 && info.samples_per_frame == 1152);
+    TEST_CHECK(info.sample_rate == 44100u && info.bitrate == 128000u);
+    TEST_CHECK(info.num_channels == 2u && info.frame_size == 417u && info.samples_per_channel == 1152u);
 
     const uint8_t frame_bad[4] = { 0x00, 0x00, 0x00, 0x00 };
     TEST_CHECK(mp3(frame_bad, 4, 0, &info) != ORBIS_OK);
 
-    /* Regression test: libSceAjm batch ABI signatures (inline, control, start, wait) */
+    /* AJM ATRAC9 config parser + real void* batch builders + LibAtrac9 init/decode */
     {
+        char at9_parse_nid[12], run_nid[12], codec_nid[12], cancel_nid[12];
+        nid_from_name("sceAjmDecAt9ParseConfigData", at9_parse_nid);
+        nid_from_name("sceAjmBatchJobRunBufferRa", run_nid);
+        nid_from_name("sceAjmInstanceCodecType", codec_nid);
+        nid_from_name("sceAjmBatchCancel", cancel_nid);
+
+        typedef int32_t (PS4_ABI *At9ParseFn)(const uint8_t *, OrbisAjmAt9CodecInfo *);
         typedef int32_t (PS4_ABI *AjmInitFn)(int64_t, uint32_t *);
         typedef int32_t (PS4_ABI *AjmFinFn)(uint32_t);
-        typedef int32_t (PS4_ABI *AjmInlineFn)(void *, const void *, size_t, const void **);
-        typedef int32_t (PS4_ABI *AjmCtrlFn)(void *, uint32_t, uint64_t, const void *, size_t, void *, size_t, void *);
-        typedef int32_t (PS4_ABI *AjmStartFn)(uint32_t, const void *, size_t, int32_t, void *, uint32_t *);
+        typedef int32_t (PS4_ABI *AjmModRegFn)(uint32_t, uint32_t, int64_t);
+        typedef int32_t (PS4_ABI *AjmInstCreateFn)(uint32_t, uint32_t, uint64_t, uint32_t *);
+        typedef int32_t (PS4_ABI *AjmInstDestroyFn)(uint32_t, uint32_t);
+        typedef uint32_t (PS4_ABI *AjmCodecTypeFn)(uint32_t);
+        typedef void *(PS4_ABI *AjmInlineFn)(void *, const void *, uint64_t, const void **);
+        typedef void *(PS4_ABI *AjmCtrlFn)(void *, uint32_t, uint64_t, const void *, uint64_t, void *, uint64_t, void *);
+        typedef void *(PS4_ABI *AjmRunFn)(void *, uint32_t, uint64_t, const void *, uint64_t, void *, uint64_t, void *, uint64_t, void *);
+        typedef int32_t (PS4_ABI *AjmStartFn)(uint32_t, const void *, uint32_t, int32_t, void *, uint32_t *);
         typedef int32_t (PS4_ABI *AjmWaitFn)(uint32_t, uint32_t, uint32_t, void *);
+        typedef int32_t (PS4_ABI *AjmCancelFn)(uint32_t, uint32_t);
 
+        At9ParseFn at9_parse = (At9ParseFn)must_get(&reg, "libSceAjm", at9_parse_nid);
         AjmInitFn ajm_init = (AjmInitFn)must_get(&reg, "libSceAjm", "dl+4eHSzUu4");
         AjmFinFn ajm_fin = (AjmFinFn)must_get(&reg, "libSceAjm", "MHur6qCsUus");
+        AjmModRegFn ajm_mod = (AjmModRegFn)must_get(&reg, "libSceAjm", "Q3dyFuwGn64");
+        AjmInstCreateFn ajm_create = (AjmInstCreateFn)must_get(&reg, "libSceAjm", "AxoDrINp4J8");
+        AjmInstDestroyFn ajm_destroy = (AjmInstDestroyFn)must_get(&reg, "libSceAjm", "RbLbuKv8zho");
+        AjmCodecTypeFn ajm_ctype = (AjmCodecTypeFn)must_get(&reg, "libSceAjm", codec_nid);
         AjmInlineFn ajm_inline = (AjmInlineFn)must_get(&reg, "libSceAjm", "stlghnic3Jc");
         AjmCtrlFn ajm_ctrl = (AjmCtrlFn)must_get(&reg, "libSceAjm", "dmDybN--Fn8");
+        AjmRunFn ajm_run = (AjmRunFn)must_get(&reg, "libSceAjm", run_nid);
         AjmStartFn ajm_start = (AjmStartFn)must_get(&reg, "libSceAjm", "fFFkk0xfGWs");
         AjmWaitFn ajm_wait = (AjmWaitFn)must_get(&reg, "libSceAjm", "-qLsfDAywIY");
+        AjmCancelFn ajm_cancel = (AjmCancelFn)must_get(&reg, "libSceAjm", cancel_nid);
+
+        /* 48 kHz (idx 7), stereo (idx 1), frame_bytes = 128 ((0x0F<<3)|(0xE0>>5))+1, 1 frame/superframe */
+        const uint8_t at9_cfg[8] = { 0xFE, 0x72, 0x0F, 0xE0, 0, 0, 0, 0 };
+        OrbisAjmAt9CodecInfo at9_info;
+        TEST_CHECK(at9_parse(at9_cfg, &at9_info) == ORBIS_OK);
+        TEST_CHECK(at9_info.sample_rate == 48000u && at9_info.channels == 2u);
+        TEST_CHECK(at9_info.frames_in_super_frame == 1u && at9_info.frame_samples == 256u);
+        TEST_CHECK(at9_info.frame_bytes == 128u);
 
         uint32_t ctx = 0;
-        TEST_CHECK(ajm_init(0, &ctx) == ORBIS_OK && ctx >= 1);
+        TEST_CHECK(ajm_init(0, &ctx) == ORBIS_OK && ctx >= 1u);
+        TEST_CHECK(ajm_mod(ctx, 0u /* MP3 */, 0) == ORBIS_OK);
+        TEST_CHECK(ajm_mod(ctx, 1u /* ATRAC9 */, 0) == ORBIS_OK);
 
-        uint8_t batch_buf[0x60];
+        uint32_t inst = 0;
+        /* flags: version=1, 2ch, format=S16 (0) */
+        TEST_CHECK(ajm_create(ctx, 1u, (1u) | (2u << 3) | (0u << 7), &inst) == ORBIS_OK);
+        TEST_CHECK(ajm_ctype(inst) == 1u);
+
+        /* Control batch: initialize ATRAC9 decoder via LibAtrac9 */
+        uint8_t batch_buf[512];
         memset(batch_buf, 0, sizeof(batch_buf));
-        const uint8_t payload[16] = { 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16 };
-        const void *out_addr = NULL;
-        TEST_CHECK(ajm_inline(batch_buf, payload, sizeof(payload), &out_addr) == ORBIS_OK);
-        TEST_CHECK(out_addr != NULL && out_addr == (const void *)(batch_buf + 8));
-        TEST_CHECK(memcmp(out_addr, payload, sizeof(payload)) == 0);
+        const void *inline_cfg = NULL;
+        uint8_t *cur = (uint8_t *)ajm_inline(batch_buf, at9_cfg, sizeof(at9_cfg), &inline_cfg);
+        TEST_CHECK(cur == batch_buf + 16 && inline_cfg == batch_buf + 8);
 
-        uint8_t sideband_out[48];
-        memset(sideband_out, 0xAA, sizeof(sideband_out));
-        TEST_CHECK(ajm_ctrl(batch_buf + 0x18, 0x80008001u, 0x80000ULL,
-                            out_addr, sizeof(payload), sideband_out, sizeof(sideband_out), NULL) == ORBIS_OK);
-        for (size_t i = 0; i < sizeof(sideband_out); ++i) {
-            TEST_CHECK(sideband_out[i] == 0);
-        }
+        uint8_t sideband_ctrl[16];
+        memset(sideband_ctrl, 0xAA, sizeof(sideband_ctrl));
+        /* CONTROL_INITIALIZE = bit 14 */
+        cur = (uint8_t *)ajm_ctrl(cur, inst, (1ULL << 14), inline_cfg, sizeof(at9_cfg),
+                                  sideband_ctrl, sizeof(sideband_ctrl), NULL);
+        TEST_CHECK(cur > batch_buf + 16);
 
         uint8_t batch_err[32];
-        memset(batch_err, 0xFF, sizeof(batch_err));
         uint32_t batch_id = 0;
-        TEST_CHECK(ajm_start(ctx, batch_buf, 0x58, 0x28, batch_err, &batch_id) == ORBIS_OK);
-        TEST_CHECK(batch_id >= 1);
-        for (size_t i = 0; i < sizeof(batch_err); ++i) {
-            TEST_CHECK(batch_err[i] == 0);
-        }
-
-        memset(batch_err, 0xFF, sizeof(batch_err));
+        TEST_CHECK(ajm_start(ctx, batch_buf, (uint32_t)(cur - batch_buf), 0, batch_err, &batch_id) == ORBIS_OK);
         TEST_CHECK(ajm_wait(ctx, batch_id, 0, batch_err) == ORBIS_OK);
-        for (size_t i = 0; i < sizeof(batch_err); ++i) {
-            TEST_CHECK(batch_err[i] == 0);
-        }
+        uint32_t ctrl_res = 0;
+        memcpy(&ctrl_res, sideband_ctrl, 4);
+        TEST_CHECK(ctrl_res == 0u);
 
+        /* Run batch: query format + stream + codec_info sidebands with 1 superframe */
+        uint8_t in_frame[128] = { 0 };
+        uint8_t out_pcm[256 * 2 * 2] = { 0 };
+        uint8_t sb_run[8 + 16 + 24 + 16];
+        memset(sb_run, 0xAA, sizeof(sb_run));
+        uint64_t run_flags = (1ULL << 11) | (1ULL << 46) | (1ULL << 47); /* codec info | format | stream */
+        uint8_t *end_run = (uint8_t *)ajm_run(batch_buf, inst, run_flags,
+                                              in_frame, sizeof(in_frame),
+                                              out_pcm, sizeof(out_pcm),
+                                              sb_run, sizeof(sb_run), NULL);
+        TEST_CHECK(end_run > batch_buf);
+        TEST_CHECK(ajm_start(ctx, batch_buf, (uint32_t)(end_run - batch_buf), 0, batch_err, &batch_id) == ORBIS_OK);
+        TEST_CHECK(ajm_cancel(ctx, batch_id) == ORBIS_OK);
+        TEST_CHECK(ajm_wait(ctx, batch_id, 0, batch_err) == ORBIS_OK);
+
+        /* Verify format sideband reports 48kHz stereo from LibAtrac9 */
+        uint32_t fmt_ch = 0, fmt_sr = 0;
+        memcpy(&fmt_ch, sb_run + 8 + 16 + 0, 4);
+        memcpy(&fmt_sr, sb_run + 8 + 16 + 8, 4);
+        TEST_CHECK(fmt_ch == 2u && fmt_sr == 48000u);
+
+        /* Also verify MP3 instance creation + minimp3 decode path executes cleanly */
+        uint32_t mp3_inst = 0;
+        TEST_CHECK(ajm_create(ctx, 0u, (1u) | (2u << 3) | (0u << 7), &mp3_inst) == ORBIS_OK);
+        TEST_CHECK(ajm_ctype(mp3_inst) == 0u);
+        uint8_t mp3_in[417];
+        memset(mp3_in, 0, sizeof(mp3_in));
+        memcpy(mp3_in, frame_ok, 4);
+        uint8_t mp3_pcm[1152 * 2 * 2] = { 0 };
+        uint8_t sb_mp3[8 + 16 + 24];
+        memset(sb_mp3, 0xAA, sizeof(sb_mp3));
+        uint64_t mp3_flags = (1ULL << 46) | (1ULL << 47);
+        uint8_t *end_mp3 = (uint8_t *)ajm_run(batch_buf, mp3_inst, mp3_flags,
+                                              mp3_in, sizeof(mp3_in),
+                                              mp3_pcm, sizeof(mp3_pcm),
+                                              sb_mp3, sizeof(sb_mp3), NULL);
+        TEST_CHECK(ajm_start(ctx, batch_buf, (uint32_t)(end_mp3 - batch_buf), 0, batch_err, &batch_id) == ORBIS_OK);
+        TEST_CHECK(ajm_wait(ctx, batch_id, 0, batch_err) == ORBIS_OK);
+        uint32_t mp3_in_used = 0, mp3_sr = 0;
+        memcpy(&mp3_in_used, sb_mp3 + 8, 4);
+        memcpy(&mp3_sr, sb_mp3 + 8 + 16 + 8, 4);
+        TEST_CHECK(mp3_in_used == 417u && mp3_sr == 44100u);
+
+        TEST_CHECK(ajm_destroy(ctx, mp3_inst) == ORBIS_OK);
+        TEST_CHECK(ajm_destroy(ctx, inst) == ORBIS_OK);
         TEST_CHECK(ajm_fin(ctx) == ORBIS_OK);
     }
 
     nid_registry_destroy(&reg);
-    LOG_INFO_MSG(LOG_CAT_HLE, "test_hle_audio_ajm PASSED (42/42 NIDs)");
+    LOG_INFO_MSG(LOG_CAT_HLE, "test_hle_audio_ajm PASSED (46/46 NIDs)");
     return 0;
 }

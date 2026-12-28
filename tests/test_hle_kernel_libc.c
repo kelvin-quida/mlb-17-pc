@@ -29,7 +29,7 @@ int main(void) {
 
     size_t k_cnt = hle_register_kernel_ext_symbols(&reg);
     size_t lc_cnt = hle_register_libc_internal_symbols(&reg);
-    TEST_CHECK(k_cnt == 166u);   /* 147 libkernel + 19 libScePosix */
+    TEST_CHECK(k_cnt == 167u);   /* 148 libkernel + 19 libScePosix */
     TEST_CHECK(lc_cnt == 17u);   /* 16 libSceLibcInternal + 1 Ext */
 
     /* Test sceKernelUuidCreate (Xjoosiw+XPI) RFC 4122 v4 bits & uniqueness */
