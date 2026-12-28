@@ -12,10 +12,11 @@ Instead of slowly interpreting the PS4's x86-64 CPU, `mlb-17-pc` loads and execu
 - **Graphics (GCN → Vulkan 1.3):** PM4 command processor, GCN → SPIR-V shader recompiler (via `sirit`), Vulkan Memory Allocator (VMA), persistent buffer caching, and dynamic depth rendering.
 - **Input & Audio (SDL3):** Keyboard and USB/Bluetooth gamepad support, plus real-time PCM audio output with 7.1-to-stereo downmixing.
 
-## What Works in `v0.2.0`
+## What Works in `v0.3.0`
 
 - Clean boot of `eboot.bin` and bundled modules (`libc.prx`, `libSceFios2.prx`, `ffmpeg.prx`) with **Windows red-zone stack protection**.
-- **Two Vulkan 1.3 renderers:** the new default **`bbgpu`** backend (based on shadPS4/ChronoRixun) and the upgraded built-in **`native`** (`VideoCore`) renderer (`--renderer native`).
+- **Two Vulkan 1.3 renderers:** the default **`bbgpu`** backend (based on shadPS4/ChronoRixun) and the built-in **`native`** (`VideoCore`) renderer (`--renderer native`).
+- **Live In-Game Graphics Menu (`Insert` / `L3+R3`):** switch between **FSR 3.1**, **FSR 1 (Spatial)**, **TAA**, and **Off** (original 4x MSAA), with **real internal resolution scaling on MLB 17's 4x MSAA scene**, **FSR 3.1 Frame Generation**, live **Sharpness**, **Output resolution** (`720p`–`4K`), and **Fullscreen (`Alt+Enter`)**.
 - **Optional Unlocked FPS (`--unlock-fps`):** unlocks gameplay frame rate on an 8192 Hz delta-time grid with `Immediate` present and a live FPS counter, while keeping menus, loading screens, and FMVs safely capped at 60 FPS.
 - **Opening FMV video** played in real time on the Vulkan swapchain.
 - **Real-time PCM audio** via SDL3 routed to your default Windows playback device.
@@ -34,7 +35,7 @@ Instead of slowly interpreting the PS4's x86-64 CPU, `mlb-17-pc` loads and execu
 
 ## Quick Start (Prebuilt Release)
 
-1. Download and extract `mlb17-pc-v0.2.0-win64.zip` from the **Releases** tab.
+1. Download and extract `mlb17-pc-v0.3.0-win64.zip` from the **Releases** tab.
 2. Open PowerShell or Command Prompt inside the extracted folder (keep the `bbgpu\` folder and `SDL3.dll` next to `mlb17-run.exe`).
 3. Run the executable pointing to your extracted game folder (the folder containing `eboot.bin`):
 
@@ -58,6 +59,8 @@ Save data and temporary files are automatically stored in `mlb17_userdata\` next
 | Options | `Tab` or `P` | Start / Menu |
 | L1 / R1 | `Q` / `E` | LB / RB |
 | L2 / R2 | `1` / `3` | LT / RT |
+| In-game graphics menu | `Insert` | `L3 + R3` |
+| Toggle fullscreen | `Alt + Enter` | — |
 | Close window | `Esc` | — |
 
 ## Building from Source
@@ -77,17 +80,17 @@ cmake --build --preset windows-prod
 ctest --preset windows-prod --output-on-failure
 ```
 
-To build the Windows distribution archive (`dist\mlb17-pc-v0.2.0-win64.zip` + `SHA256SUMS.txt`):
+To build the Windows distribution archive (`dist\mlb17-pc-v0.3.0-win64.zip` + `SHA256SUMS.txt`):
 
 ```powershell
-.\tools\package_dist.ps1 -Version 0.2.0 -Build
+.\tools\package_dist.ps1 -Version 0.3.0 -Build
 ```
 
 ## Documentation & License
 
 - Architecture & technical audit: [docs/ARCHITECTURE_AND_AUDIT.md](docs/ARCHITECTURE_AND_AUDIT.md)
 - Diagnostics & profiling guide: [docs/COMPATIBILITY_PROFILING_AND_DIAGNOSTICS.md](docs/COMPATIBILITY_PROFILING_AND_DIAGNOSTICS.md)
-- Release notes (`v0.2.0`): [docs/RELEASE_NOTES_v0.2.0.md](docs/RELEASE_NOTES_v0.2.0.md)
-- Previous release notes (`v0.1.0`): [docs/RELEASE_NOTES_v0.1.0.md](docs/RELEASE_NOTES_v0.1.0.md)
+- Release notes (`v0.3.0`): [docs/RELEASE_NOTES_v0.3.0.md](docs/RELEASE_NOTES_v0.3.0.md)
+- Previous release notes: [v0.2.0](docs/RELEASE_NOTES_v0.2.0.md) · [v0.1.0](docs/RELEASE_NOTES_v0.1.0.md)
 - Zip installation guide: [docs/INSTALL_README.md](docs/INSTALL_README.md)
 - License: **GPL-2.0-or-later** ([LICENSE](LICENSE)) — credits and reference projects in [NOTICE.md](NOTICE.md).

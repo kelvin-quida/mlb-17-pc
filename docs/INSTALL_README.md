@@ -1,6 +1,6 @@
-# Installation & Setup Guide — MLB The Show 17 for PC (`v0.2.0`)
+# Installation & Setup Guide — MLB The Show 17 for PC (`v0.3.0`)
 
-Thank you for downloading `mlb17-pc-v0.2.0-win64`! Follow the steps below to install and run *MLB The Show 17* (`CUSA06387`) on Windows 64-bit.
+Thank you for downloading `mlb17-pc-v0.3.0-win64`! Follow the steps below to install and run *MLB The Show 17* (`CUSA06387`) on Windows 64-bit.
 
 ---
 
@@ -24,7 +24,7 @@ Keep all files and subfolders together in the same directory:
 - `SDL3.dll` — required library for windowing, gamepads, and audio (**do not delete or move**)
 - `bbgpu\` — default Vulkan graphics renderer and its runtime DLLs (**keep next to `mlb17-run.exe`**)
 - `README.md` — this installation guide
-- `RELEASE_NOTES.md` — what is new and known limitations in `v0.2.0`
+- `RELEASE_NOTES.md` — what is new and known limitations in `v0.3.0`
 - `LICENSE` & `NOTICE.md` — open-source license and credits
 
 ---
@@ -44,7 +44,7 @@ Keep all files and subfolders together in the same directory:
 
 ## 4. How to Run
 
-1. Open the folder where you extracted `mlb17-pc-v0.2.0-win64`.
+1. Open the folder where you extracted `mlb17-pc-v0.3.0-win64`.
 2. Click the File Explorer address bar, type `powershell`, and press **Enter**.
 3. Run the command below, replacing `C:\path\to\CUSA06387` with the full path to your game folder:
 
@@ -68,6 +68,12 @@ Keep all files and subfolders together in the same directory:
   ```powershell
   .\mlb17-run.exe "C:\path\to\CUSA06387" --stage eboot --window --profile full --timeout-ms 0
   ```
+
+### In-Game Graphics Menu (`Insert` or `L3 + R3`)
+While playing with the default `bbgpu` renderer, press **`Insert`** on your keyboard (or **`L3 + R3`** on your controller) to open the live settings overlay:
+- Switch upscalers (**Off** = original 4x MSAA, **FSR 3.1**, **FSR 1 Spatial**, or **TAA**) and resolution presets (**Native AA**, **Quality**, **Balanced**, **Performance**, **Ultra Performance**) live.
+- Adjust **Sharpness**, **Output resolution** (`720p`–`4K`), **Frame Generation (FSR 3.1)**, and **Fullscreen** (`Alt + Enter`).
+- Changes save automatically to `bbport.ini` next to `mlb17-run.exe`.
 
 ### Optional: Create a One-Click Launcher (`.bat`)
 If you prefer double-clicking to start the game, create a file named `Play_MLB17.bat` in this same folder with the following content (adjusting the path to your game):
@@ -97,6 +103,8 @@ You can use either a **keyboard** or any **SDL3-compatible USB/Bluetooth control
 | Options | `Tab` or `P` | Start / Menu |
 | L1 / R1 | `Q` / `E` | LB / RB |
 | L2 / R2 | `1` / `3` | LT / RT |
+| In-game graphics menu | `Insert` | `L3 + R3` |
+| Toggle fullscreen | `Alt + Enter` | — |
 | Close game window | `Esc` | — |
 
 ---
@@ -116,7 +124,7 @@ You can use either a **keyboard** or any **SDL3-compatible USB/Bluetooth control
 To verify your download matches the official release, compare the output of:
 
 ```powershell
-Get-FileHash -Algorithm SHA256 "mlb17-pc-v0.2.0-win64.zip"
+Get-FileHash -Algorithm SHA256 "mlb17-pc-v0.3.0-win64.zip"
 ```
 
 with the hash listed in `SHA256SUMS.txt` on the GitHub Release page.
