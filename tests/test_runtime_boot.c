@@ -467,10 +467,79 @@ static void test_nid_override(void) {
     nid_registry_destroy(&reg);
 }
 
+static void test_eboot_fps_pacer_patch(void) {
+    /* Verify gameplay allowlist vs capped menu/loading/FMV callers */
+    TEST_CHECK(runtime_fps_pacer_caller_is_gameplay(0x9d696dULL));
+    TEST_CHECK(runtime_fps_pacer_caller_is_gameplay(0x9d687fULL));
+    TEST_CHECK(runtime_fps_pacer_caller_is_gameplay(0x961443ULL));
+    TEST_CHECK(!runtime_fps_pacer_caller_is_gameplay(0x606cefULL));
+    TEST_CHECK(!runtime_fps_pacer_caller_is_gameplay(0x61f972ULL));
+    TEST_CHECK(!runtime_fps_pacer_caller_is_gameplay(0x52a623ULL));
+    TEST_CHECK(!runtime_fps_pacer_caller_is_gameplay(0x144276ULL));
+    TEST_CHECK(!runtime_fps_pacer_caller_is_gameplay(0x10a99f6ULL));
+    TEST_CHECK(!runtime_fps_pacer_caller_is_gameplay(0ULL));
+
+    static const uint64_t k_seg_sz = 0x1675210ULL;
+    static const uint8_t k_sig_gate[21] = {
+        0x48, 0x8b, 0x05, 0x4a, 0x3b, 0xb5, 0x0c,
+        0x48, 0x85, 0xc0,
+        0x74, 0x65,
+        0x83, 0xb8, 0xa4, 0x02, 0x00, 0x00, 0x01,
+        0x75, 0x5c
+    };
+    static const uint8_t k_sig_imm_neg[6] = { 0x41, 0xb8, 0x0f, 0x74, 0x5a, 0xba };
+    static const uint8_t k_sig_imm_step[5] = { 0xb9, 0x89, 0x88, 0x88, 0x3c };
+    static const uint8_t k_sig_pool[20] = {
+        0xbd, 0x37, 0x86, 0x35,
+        0x89, 0x88, 0x88, 0x3c,
+        0x00, 0x00, 0x80, 0x3f,
+        0x0f, 0x74, 0x5a, 0xba,
+        0x00, 0x24, 0x74, 0x49
+    };
+
+    uint8_t *buf = (uint8_t *)calloc(1, (size_t)k_seg_sz);
+    TEST_CHECK(buf != NULL);
+
+    memcpy(buf + 0x5296efULL, k_sig_gate, sizeof(k_sig_gate));
+    memcpy(buf + 0x5298b3ULL, k_sig_imm_neg, sizeof(k_sig_imm_neg));
+    memcpy(buf + 0x5298e9ULL, k_sig_imm_step, sizeof(k_sig_imm_step));
+    memcpy(buf + 0x16751fcULL, k_sig_pool, sizeof(k_sig_pool));
+
+    /* Corrupt one pool byte -> patch must fail without mutating anything */
+    buf[0x167520cULL] ^= 0xffu;
+    TEST_CHECK(!runtime_patch_eboot_fps_pacer(buf, 0ULL, k_seg_sz, 0x10000000ULL));
+    TEST_CHECK(memcmp(buf + 0x5296efULL, k_sig_gate, sizeof(k_sig_gate)) == 0);
+    TEST_CHECK(memcmp(buf + 0x5298b3ULL, k_sig_imm_neg, sizeof(k_sig_imm_neg)) == 0);
+    TEST_CHECK(memcmp(buf + 0x5298e9ULL, k_sig_imm_step, sizeof(k_sig_imm_step)) == 0);
+    buf[0x167520cULL] ^= 0xffu;
+
+    /* Valid signatures -> all 4 sites patched cleanly */
+    TEST_CHECK(runtime_patch_eboot_fps_pacer(buf, 0ULL, k_seg_sz, 0x10000000ULL));
+
+    static const uint8_t k_exp_gate_head[6] = { 0x48, 0x8b, 0x75, 0x08, 0x48, 0xb8 };
+    static const uint8_t k_exp_gate_tail[7] = { 0xff, 0xd0, 0x89, 0xc7, 0xeb, 0x5d, 0x90 };
+    TEST_CHECK(memcmp(buf + 0x5296efULL, k_exp_gate_head, sizeof(k_exp_gate_head)) == 0);
+    TEST_CHECK(memcmp(buf + 0x5296efULL + 14, k_exp_gate_tail, sizeof(k_exp_gate_tail)) == 0);
+
+    static const uint8_t k_exp_inv_8192[4] = { 0x00, 0x00, 0x00, 0x39 };
+    static const uint8_t k_exp_neg_clamp[4] = { 0x00, 0x00, 0x00, 0xb7 };
+    static const uint8_t k_exp_zero[4] = { 0x00, 0x00, 0x00, 0x00 };
+    TEST_CHECK(memcmp(buf + 0x5298b3ULL + 2, k_exp_neg_clamp, 4) == 0);
+    TEST_CHECK(memcmp(buf + 0x5298e9ULL + 1, k_exp_inv_8192, 4) == 0);
+    TEST_CHECK(memcmp(buf + 0x16751fcULL, k_sig_pool, 4) == 0);        /* 1e-6f preserved */
+    TEST_CHECK(memcmp(buf + 0x1675200ULL, k_exp_inv_8192, 4) == 0);    /* 1/8192f */
+    TEST_CHECK(memcmp(buf + 0x1675204ULL, k_sig_pool + 8, 4) == 0);    /* 1.0f preserved */
+    TEST_CHECK(memcmp(buf + 0x1675208ULL, k_exp_neg_clamp, 4) == 0);   /* -1/131072f */
+    TEST_CHECK(memcmp(buf + 0x167520cULL, k_exp_zero, 4) == 0);        /* 0.0f */
+
+    free(buf);
+}
+
 int main(void) {
     log_init(LOG_INFO, false);
     test_nid_override();
     test_cpu_fs_helpers();
+    test_eboot_fps_pacer_patch();
     test_runtime_gs_veh_and_vfs();
     test_runtime_variant2_tls_offset();
     test_runtime_demand_paging();

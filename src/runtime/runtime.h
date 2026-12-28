@@ -49,6 +49,7 @@ typedef struct RuntimeConfig {
     bool patch_sse4a;
     bool patch_red_zone;
     bool enable_veh;
+    bool unlock_fps;
     RuntimeBootStage max_stage;
 } RuntimeConfig;
 
@@ -70,6 +71,7 @@ typedef struct RuntimeStats {
     bool fios2_initialized;
     bool ffmpeg_initialized;
     bool eboot_entered;
+    bool eboot_fps_unlocked;
 } RuntimeStats;
 
 typedef void (*RuntimeWatchdogCallback)(void *udata, FILE *fp);
@@ -134,6 +136,9 @@ void runtime_dump_live_threads(RuntimeContext *ctx, FILE *fp);
 void runtime_set_watchdog_callback(RuntimeContext *ctx, RuntimeWatchdogCallback fn, void *udata);
 void runtime_attach_bbgpu(RuntimeContext *ctx, BbGpuBridge *br);
 bool runtime_is_guest_mapped(void *ctx, uintptr_t guest_addr, uint64_t size);
+bool runtime_fps_pacer_caller_is_gameplay(uint64_t caller_rva);
+bool runtime_patch_eboot_fps_pacer(uint8_t *seg_data, uint64_t seg_vaddr,
+                                   uint64_t seg_filesz, uint64_t eboot_base);
 PS4_ABI void runtime_unresolved_import_trap(void);
 
 #ifdef __cplusplus

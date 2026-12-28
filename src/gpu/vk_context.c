@@ -168,6 +168,35 @@ static bool create_swapchain_locked(VkContext *ctx, int fallback_w, int fallback
         img_count = scaps.maxImageCount;
     }
 
+    VkPresentModeKHR chosen_present = VK_PRESENT_MODE_FIFO_KHR;
+    if (ctx->unlock_fps) {
+        uint32_t pm_count = 0;
+        vkGetPhysicalDeviceSurfacePresentModesKHR(ctx->phys_device, ctx->surface, &pm_count, NULL);
+        VkPresentModeKHR *pms = pm_count
+            ? (VkPresentModeKHR *)calloc(pm_count, sizeof(VkPresentModeKHR))
+            : NULL;
+        if (pms) {
+            vkGetPhysicalDeviceSurfacePresentModesKHR(ctx->phys_device, ctx->surface, &pm_count, pms);
+            static const VkPresentModeKHR k_prefs[] = {
+                VK_PRESENT_MODE_IMMEDIATE_KHR,
+                VK_PRESENT_MODE_MAILBOX_KHR,
+                VK_PRESENT_MODE_FIFO_RELAXED_KHR,
+                VK_PRESENT_MODE_FIFO_KHR
+            };
+            bool picked = false;
+            for (size_t p = 0; p < sizeof(k_prefs) / sizeof(k_prefs[0]) && !picked; ++p) {
+                for (uint32_t i = 0; i < pm_count; ++i) {
+                    if (pms[i] == k_prefs[p]) {
+                        chosen_present = k_prefs[p];
+                        picked = true;
+                        break;
+                    }
+                }
+            }
+            free(pms);
+        }
+    }
+
     VkSwapchainKHR old_swapchain = ctx->swapchain;
     VkSwapchainCreateInfoKHR swci = {
         .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
@@ -181,10 +210,12 @@ static bool create_swapchain_locked(VkContext *ctx, int fallback_w, int fallback
         .imageSharingMode = VK_SHARING_MODE_EXCLUSIVE,
         .preTransform = scaps.currentTransform,
         .compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,
-        .presentMode = VK_PRESENT_MODE_FIFO_KHR,
+        .presentMode = chosen_present,
         .clipped = VK_TRUE,
         .oldSwapchain = old_swapchain
     };
+    LOG_INFO_MSG(LOG_CAT_VK, "Swapchain present mode: %s (unlock_fps=%d)",
+                 present_mode_str(chosen_present), ctx->unlock_fps ? 1 : 0);
     VkSwapchainKHR new_swapchain = VK_NULL_HANDLE;
     r = vkCreateSwapchainKHR(ctx->device, &swci, NULL, &new_swapchain);
     if (r != VK_SUCCESS) {
@@ -267,6 +298,10 @@ bool vk_ctx_init_ex(VkContext *ctx, bool headless, const char *window_title, int
     if (!ctx) return false;
     memset(ctx, 0, sizeof(*ctx));
     ctx->headless = headless;
+    ctx->unlock_fps = (opts && opts->unlock_fps);
+    const char *env_unlock = getenv("MLB17_UNLOCK_FPS");
+    if (env_unlock && strcmp(env_unlock, "1") == 0) ctx->unlock_fps = true;
+    ctx->title_lock_init = plat_mutex_init(&ctx->title_lock);
 
     bool want_val = opts ? opts->enable_validation : false;
     bool want_gpu_val = opts ? opts->enable_gpu_assisted : false;
@@ -837,6 +872,7 @@ void vk_ctx_destroy(VkContext *ctx) {
         vkDestroyDevice(ctx->device, NULL);
     }
     if (ctx->queue_lock_init) plat_mutex_destroy(&ctx->queue_lock);
+    if (ctx->title_lock_init) plat_mutex_destroy(&ctx->title_lock);
     if (ctx->surface && ctx->instance) {
         vkDestroySurfaceKHR(ctx->instance, ctx->surface, NULL);
     }
@@ -894,8 +930,33 @@ static void handle_sdl_event(VkContext *ctx, const SDL_Event *ev) {
     }
 }
 
+static void apply_pending_title(VkContext *ctx) {
+    if (!ctx || !ctx->sdl_initialized || ctx->headless || !ctx->sdl_window || !ctx->title_dirty) {
+        return;
+    }
+    char buf[160];
+    if (ctx->title_lock_init) plat_mutex_lock(&ctx->title_lock);
+    strncpy(buf, ctx->pending_title, sizeof(buf) - 1);
+    buf[sizeof(buf) - 1] = '\0';
+    ctx->title_dirty = 0;
+    if (ctx->title_lock_init) plat_mutex_unlock(&ctx->title_lock);
+    if (buf[0] != '\0') {
+        SDL_SetWindowTitle((SDL_Window *)ctx->sdl_window, buf);
+    }
+}
+
+void vk_ctx_set_window_title(VkContext *ctx, const char *title) {
+    if (!ctx || ctx->headless || !ctx->sdl_window || !title) return;
+    if (ctx->title_lock_init) plat_mutex_lock(&ctx->title_lock);
+    strncpy(ctx->pending_title, title, sizeof(ctx->pending_title) - 1);
+    ctx->pending_title[sizeof(ctx->pending_title) - 1] = '\0';
+    ctx->title_dirty = 1;
+    if (ctx->title_lock_init) plat_mutex_unlock(&ctx->title_lock);
+}
+
 bool vk_ctx_poll_events(VkContext *ctx) {
     if (!ctx || !ctx->sdl_initialized) return true;
+    apply_pending_title(ctx);
     SDL_Event ev;
     while (SDL_PollEvent(&ev)) {
         handle_sdl_event(ctx, &ev);
@@ -905,6 +966,7 @@ bool vk_ctx_poll_events(VkContext *ctx) {
 
 bool vk_ctx_wait_events(VkContext *ctx, int timeout_ms) {
     if (!ctx || !ctx->sdl_initialized) return true;
+    apply_pending_title(ctx);
     SDL_Event ev;
     if (SDL_WaitEventTimeout(&ev, timeout_ms)) {
         handle_sdl_event(ctx, &ev);

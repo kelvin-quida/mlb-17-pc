@@ -64,6 +64,8 @@ static PS4_ABI int32_t k_elf_phdr_match_addr(void *info, void *addr) {
 }
 static PS4_ABI void k_exit(int32_t code) {
     void *caller = __builtin_return_address(0);
+    fprintf(stderr, "\n[GUEST EXIT] Guest _exit(%d) called from %p\n", code, caller);
+    fflush(stderr);
     LOG_WARN_MSG(LOG_CAT_HLE, "Guest _exit(%d) called from %p", code, caller);
     log_flush();
     exit(code);

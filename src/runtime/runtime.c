@@ -47,6 +47,206 @@ static _Thread_local uint8_t *tl_tcb_raw = NULL;
 static _Thread_local uint8_t *tl_tcb_ptr = NULL;
 static _Thread_local uint64_t tl_tcb_static_size = 0;
 
+static _Atomic uint64_t g_eboot_fps_base = 0;
+static _Atomic uint64_t g_pacer_logged_rvas[16];
+
+#ifdef _WIN32
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002u
+#endif
+static _Thread_local LONGLONG tl_menu_next_qpc = 0;
+static _Thread_local HANDLE tl_menu_timer = NULL;
+static _Thread_local bool tl_menu_timer_inited = false;
+#else
+static _Thread_local uint64_t tl_menu_next_ns = 0;
+#endif
+
+bool runtime_fps_pacer_caller_is_gameplay(uint64_t caller_rva) {
+    return caller_rva == 0x9d696dULL || /* GAME::WaitForFrame (vtable +0xe0 @ 0x19092b8) */
+           caller_rva == 0x9d687fULL || /* GAME render/callback loop (0x9d62e0) */
+           caller_rva == 0x961443ULL;   /* HRDERBY / TRAIN / Practice 3D gameplay */
+}
+
+static void pacer_log_caller_once(uint64_t rva, bool unlocked) {
+    uint64_t key = (rva != 0ULL) ? rva : UINT64_MAX;
+    for (size_t i = 0; i < 16; ++i) {
+        uint64_t cur = atomic_load_explicit(&g_pacer_logged_rvas[i], memory_order_relaxed);
+        if (cur == key) return;
+        if (cur == 0ULL) {
+            uint64_t expected = 0ULL;
+            if (atomic_compare_exchange_strong_explicit(
+                    &g_pacer_logged_rvas[i], &expected, key,
+                    memory_order_acq_rel, memory_order_relaxed)) {
+                LOG_INFO_MSG(LOG_CAT_LOADER,
+                             "UnlockFPS pacer caller eboot+0x%llx -> %s",
+                             (unsigned long long)rva,
+                             unlocked ? "UNLOCKED (gameplay)" : "60 FPS (menu/loading/FMV)");
+                return;
+            }
+            if (expected == key) return;
+        }
+    }
+}
+
+static PS4_ABI int32_t runtime_fps_pacer_pre_hook(int32_t min_ticks, uint64_t caller_ret) {
+    uint64_t base = atomic_load_explicit(&g_eboot_fps_base, memory_order_relaxed);
+    uint64_t rva = (base != 0ULL && caller_ret >= base) ? (caller_ret - base) : 0ULL;
+    bool unlocked = (rva != 0ULL) && runtime_fps_pacer_caller_is_gameplay(rva);
+    pacer_log_caller_once(rva, unlocked);
+
+    if (unlocked) {
+#ifdef _WIN32
+        tl_menu_next_qpc = 0;
+#else
+        tl_menu_next_ns = 0;
+#endif
+        return min_ticks;
+    }
+
+#ifdef _WIN32
+    static _Atomic LONGLONG s_qpc_freq = 0;
+    LONGLONG qpc_freq = atomic_load_explicit(&s_qpc_freq, memory_order_relaxed);
+    if (qpc_freq == 0) {
+        LARGE_INTEGER f;
+        QueryPerformanceFrequency(&f);
+        qpc_freq = (f.QuadPart > 0) ? f.QuadPart : 10000000LL;
+        atomic_store_explicit(&s_qpc_freq, qpc_freq, memory_order_relaxed);
+    }
+    if (!tl_menu_timer_inited) {
+        tl_menu_timer = CreateWaitableTimerExW(NULL, NULL,
+                                                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                                TIMER_ALL_ACCESS);
+        if (!tl_menu_timer) {
+            tl_menu_timer = CreateWaitableTimerW(NULL, TRUE, NULL);
+        }
+        tl_menu_timer_inited = true;
+    }
+    const LONGLONG period_qpc = qpc_freq / 60;
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    if (tl_menu_next_qpc == 0 || (now.QuadPart - tl_menu_next_qpc) > period_qpc * 2) {
+        tl_menu_next_qpc = now.QuadPart + period_qpc;
+        return min_ticks;
+    }
+    while (now.QuadPart < tl_menu_next_qpc) {
+        const LONGLONG rem_qpc = tl_menu_next_qpc - now.QuadPart;
+        const LONGLONG rem_us = (rem_qpc * 1000000LL) / qpc_freq;
+        if (rem_us > 1500 && tl_menu_timer) {
+            LARGE_INTEGER due;
+            due.QuadPart = -((rem_us - 500) * 10LL);
+            if (SetWaitableTimer(tl_menu_timer, &due, 0, NULL, NULL, FALSE)) {
+                WaitForSingleObject(tl_menu_timer, 20);
+            } else {
+                Sleep(1);
+            }
+        } else if (rem_us > 2000) {
+            Sleep(1);
+        } else {
+            SwitchToThread();
+        }
+        QueryPerformanceCounter(&now);
+    }
+    tl_menu_next_qpc += period_qpc;
+#else
+    const uint64_t period_ns = 16666667ULL;
+    uint64_t now_ns = plat_time_ns();
+    if (tl_menu_next_ns == 0 || (now_ns > tl_menu_next_ns && (now_ns - tl_menu_next_ns) > period_ns * 2ULL)) {
+        tl_menu_next_ns = now_ns + period_ns;
+        return min_ticks;
+    }
+    while (now_ns < tl_menu_next_ns) {
+        uint64_t rem_ns = tl_menu_next_ns - now_ns;
+        if (rem_ns > 1500000ULL) {
+            plat_sleep_ns(rem_ns - 500000ULL);
+        } else {
+            plat_sleep_ns(0);
+        }
+        now_ns = plat_time_ns();
+    }
+    tl_menu_next_ns += period_ns;
+#endif
+    return min_ticks;
+}
+
+bool runtime_patch_eboot_fps_pacer(uint8_t *seg_data, uint64_t seg_vaddr,
+                                   uint64_t seg_filesz, uint64_t eboot_base) {
+    static const uint64_t k_gate_rva = 0x5296efULL;
+    static const uint64_t k_imm_neg_rva = 0x5298b3ULL;
+    static const uint64_t k_imm_step_rva = 0x5298e9ULL;
+    static const uint64_t k_pool_rva = 0x16751fcULL;
+    static const uint64_t k_pool_end_rva = 0x1675210ULL;
+
+    static const uint8_t k_sig_gate[21] = {
+        0x48, 0x8b, 0x05, 0x4a, 0x3b, 0xb5, 0x0c,
+        0x48, 0x85, 0xc0,
+        0x74, 0x65,
+        0x83, 0xb8, 0xa4, 0x02, 0x00, 0x00, 0x01,
+        0x75, 0x5c
+    };
+    static const uint8_t k_sig_imm_neg[6] = {
+        0x41, 0xb8, 0x0f, 0x74, 0x5a, 0xba /* mov r8d, -0.05/60f */
+    };
+    static const uint8_t k_sig_imm_step[5] = {
+        0xb9, 0x89, 0x88, 0x88, 0x3c /* mov ecx, 1/60f */
+    };
+    static const uint8_t k_sig_pool[20] = {
+        0xbd, 0x37, 0x86, 0x35, /* 1e-6f */
+        0x89, 0x88, 0x88, 0x3c, /* 1/60f @ 0x1675200 */
+        0x00, 0x00, 0x80, 0x3f, /* 1.0f @ 0x1675204 */
+        0x0f, 0x74, 0x5a, 0xba, /* -0.05/60f @ 0x1675208 */
+        0x00, 0x24, 0x74, 0x49  /* 1000000.0f @ 0x167520c */
+    };
+
+    if (!seg_data || seg_vaddr > k_gate_rva || seg_filesz < (k_pool_end_rva - seg_vaddr)) {
+        return false;
+    }
+
+    uint8_t *gate = seg_data + (k_gate_rva - seg_vaddr);
+    uint8_t *imm_neg = seg_data + (k_imm_neg_rva - seg_vaddr);
+    uint8_t *imm_step = seg_data + (k_imm_step_rva - seg_vaddr);
+    uint8_t *pool = seg_data + (k_pool_rva - seg_vaddr);
+
+    if (memcmp(gate, k_sig_gate, sizeof(k_sig_gate)) != 0 ||
+        memcmp(imm_neg, k_sig_imm_neg, sizeof(k_sig_imm_neg)) != 0 ||
+        memcmp(imm_step, k_sig_imm_step, sizeof(k_sig_imm_step)) != 0 ||
+        memcmp(pool, k_sig_pool, sizeof(k_sig_pool)) != 0) {
+        return false;
+    }
+
+    /* Redirect gate @ 0x5296ef to pre-hook, then jump to normal path @ 0x529760. */
+    static const uint8_t k_inv_8192[4] = { 0x00, 0x00, 0x00, 0x39 };       /* 1/8192f (0x39000000) */
+    static const uint8_t k_neg_clamp[4] = { 0x00, 0x00, 0x00, 0xb7 };      /* -1/131072f (0xb7000000) */
+    static const uint8_t k_zero_f[4] = { 0x00, 0x00, 0x00, 0x00 };         /* 0.0f (skip usleep loop) */
+
+    uint64_t hook_addr = (uint64_t)(uintptr_t)&runtime_fps_pacer_pre_hook;
+    gate[0] = 0x48; /* mov rsi, [rbp+8] (caller return address) */
+    gate[1] = 0x8b;
+    gate[2] = 0x75;
+    gate[3] = 0x08;
+    gate[4] = 0x48; /* movabs rax, hook_addr */
+    gate[5] = 0xb8;
+    memcpy(gate + 6, &hook_addr, 8);
+    gate[14] = 0xff; /* call rax */
+    gate[15] = 0xd0;
+    gate[16] = 0x89; /* mov edi, eax (restore min_ticks) */
+    gate[17] = 0xc7;
+    gate[18] = 0xeb; /* jmp rel8 +0x5d -> 0x529760 */
+    gate[19] = 0x5d;
+    gate[20] = 0x90; /* nop */
+
+    memcpy(imm_neg + 2, k_neg_clamp, 4);
+    memcpy(imm_step + 1, k_inv_8192, 4);
+    memcpy(pool + 4, k_inv_8192, 4);
+    memcpy(pool + 12, k_neg_clamp, 4);
+    memcpy(pool + 16, k_zero_f, 4);
+
+    for (size_t i = 0; i < 16; ++i) {
+        atomic_store_explicit(&g_pacer_logged_rvas[i], 0ULL, memory_order_relaxed);
+    }
+    atomic_store_explicit(&g_eboot_fps_base, eboot_base, memory_order_release);
+    return true;
+}
+
 static void track_current_thread(RuntimeContext *rt) {
 #ifdef _WIN32
     if (!rt || !rt->threads_lock_init) return;
@@ -311,6 +511,16 @@ void runtime_teardown_current_thread_tcb(void) {
     }
 #endif
     modmgr_tls_reset_current_thread();
+#ifdef _WIN32
+    if (tl_menu_timer) {
+        CloseHandle(tl_menu_timer);
+        tl_menu_timer = NULL;
+    }
+    tl_menu_timer_inited = false;
+    tl_menu_next_qpc = 0;
+#else
+    tl_menu_next_ns = 0;
+#endif
     free(tl_tcb_raw);
     tl_tcb_raw = NULL;
     tl_tcb_ptr = NULL;
@@ -1133,6 +1343,18 @@ bool runtime_prepare_modules(RuntimeContext *ctx) {
                     return false;
                 }
             }
+
+            if (ctx->config.unlock_fps && strcmp(mod->name, "eboot") == 0 &&
+                seg->vaddr <= 0x5296efULL && seg->filesz >= (0x1675210ULL - seg->vaddr)) {
+                if (runtime_patch_eboot_fps_pacer(code, seg->vaddr, seg->filesz, mod->base_addr)) {
+                    ctx->stats.eboot_fps_unlocked = true;
+                    LOG_INFO_MSG(LOG_CAT_LOADER,
+                                 "UnlockFPS eboot: patched Display Engine frame pacer (8192 Hz dt grid, gameplay unlocked, menus/loading/FMV capped at 60 FPS)");
+                } else {
+                    LOG_WARN_MSG(LOG_CAT_LOADER,
+                                 "UnlockFPS eboot: signature mismatch in frame pacer (0x5296ef/0x5298b3/0x5298e9/0x16751fc); skipping guest patch");
+                }
+            }
         }
 
         if (ctx->config.patch_red_zone) {
@@ -1447,6 +1669,7 @@ void runtime_destroy(RuntimeContext *ctx) {
 #endif
 
     if (g_active_rt == ctx) g_active_rt = NULL;
+    atomic_store_explicit(&g_eboot_fps_base, 0ULL, memory_order_release);
     ctx->initialized = false;
     ctx->modules_prepared = false;
 }

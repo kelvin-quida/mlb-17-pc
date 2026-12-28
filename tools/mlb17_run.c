@@ -42,6 +42,16 @@ static bool parse_renderer(const char *s, RuntimeRendererBackend *out) {
     return false;
 }
 
+static void set_env_if_unset(const char *name, const char *val) {
+    if (!name || !val || getenv(name) != NULL) return;
+#ifdef _WIN32
+    (void)_putenv_s(name, val);
+    (void)SetEnvironmentVariableA(name, val);
+#else
+    (void)setenv(name, val, 0);
+#endif
+}
+
 typedef struct FlipCtx {
     RuntimeContext *rt;
     VkContext *vk;
@@ -56,6 +66,13 @@ typedef struct FlipCtx {
     uint64_t flip_seen;
     bool dumped_once;
     bool use_window;
+    bool unlock_fps;
+    uint64_t fps_last_ns;
+    uint64_t fps_title_ns;
+    uint64_t fps_title_frames;
+    uint64_t fps_log_ns;
+    uint64_t fps_log_frames;
+    double fps_log_worst_ms;
 } FlipCtx;
 
 static void print_gpu_stats(FILE *fp, const RuntimeContext *rt, const VideoCore *vc) {
@@ -200,6 +217,39 @@ static void on_video_out_flip(void *udata,
     FlipCtx *fc = (FlipCtx *)udata;
     if (!fc) return;
     fc->flip_seen++;
+    if (fc->unlock_fps && fc->use_window && fc->vk && fc->vk->initialized) {
+        uint64_t now = plat_time_ns();
+        if (fc->fps_last_ns > 0 && now > fc->fps_last_ns) {
+            double ms = (double)(now - fc->fps_last_ns) / 1e6;
+            if (ms < 1000.0 && ms > fc->fps_log_worst_ms) fc->fps_log_worst_ms = ms;
+        }
+        fc->fps_last_ns = now;
+        if (fc->fps_title_ns == 0) {
+            fc->fps_title_ns = now;
+            fc->fps_log_ns = now;
+        }
+        fc->fps_title_frames++;
+        fc->fps_log_frames++;
+        if (now - fc->fps_title_ns >= 500000000ULL) {
+            double elapsed_s = (double)(now - fc->fps_title_ns) / 1e9;
+            double fps = elapsed_s > 0.0 ? (double)fc->fps_title_frames / elapsed_s : 0.0;
+            char title_buf[160];
+            snprintf(title_buf, sizeof(title_buf),
+                     "MLB The Show 17 (native - UNLOCKED) | %.1f FPS", fps);
+            vk_ctx_set_window_title(fc->vk, title_buf);
+            fc->fps_title_ns = now;
+            fc->fps_title_frames = 0;
+        }
+        if (now - fc->fps_log_ns >= 5000000000ULL) {
+            double elapsed_s = (double)(now - fc->fps_log_ns) / 1e9;
+            double fps = elapsed_s > 0.0 ? (double)fc->fps_log_frames / elapsed_s : 0.0;
+            printf("Frame rate: %.1f FPS, slowest frame %.1f ms\n", fps, fc->fps_log_worst_ms);
+            fflush(stdout);
+            fc->fps_log_ns = now;
+            fc->fps_log_frames = 0;
+            fc->fps_log_worst_ms = 0.0;
+        }
+    }
     if (fc->vk && fc->vk->initialized && rdoc_is_available()) {
         if (fc->rdoc_capturing) {
             fc->rdoc_captured_frames++;
@@ -302,8 +352,9 @@ int main(int argc, char **argv) {
                 "Usage: %s <ps4_game_dir> [--user-dir <dir>] "
                 "[--stage link|libc|prx|eboot] [--log debug|info|warn|error] "
                 "[--timeout-ms <ms>] [--dump-pm4 <path>] [--dump-frame <path.ppm>] "
-                "[--dump-frame-index <N>] [--auto-press-flip <N>] [--gpu] [--window] [--no-fs-patch] [--no-red-zone-patch]\n"
+                "[--dump-frame-index <N>] [--auto-press-flip <N>] [--gpu] [--window] [--unlock-fps] [--no-fs-patch] [--no-red-zone-patch]\n"
                 "Renderer   : [--renderer bbgpu|native] [--bbgpu-dll <path>] (default: bbgpu; env MLB17_RENDERER)\n"
+                "             (env MLB17_UNLOCK_FPS=1 enables --unlock-fps: Immediate present, no VBlank/FPS cap)\n"
                 "Diagnostics: [--profile off|light|full] [--diag-dir <dir>] [--trace-out <path.json>] "
                 "[--diag-interval-ms <ms>] [--vk-validation] [--no-vk-validation] [--vk-gpu-validation] "
                 "[--rdoc-capture-frame <N>] [--rdoc-capture-count <K>]\n",
@@ -318,6 +369,11 @@ int main(int argc, char **argv) {
     LogLevel log_level = LOG_INFO;
     bool use_window = false;
     bool use_gpu = false;
+    bool unlock_fps = false;
+    const char *env_unlock = getenv("MLB17_UNLOCK_FPS");
+    if (env_unlock && strcmp(env_unlock, "1") == 0) {
+        unlock_fps = true;
+    }
     RuntimeRendererBackend renderer = RUNTIME_RENDERER_BBGPU;
     bool renderer_explicit = false;
     const char *bbgpu_dll_path = NULL;
@@ -334,7 +390,7 @@ int main(int argc, char **argv) {
     uint64_t auto_press_flip = 0u;
     uint64_t rdoc_capture_frame = 0u;
     uint32_t rdoc_capture_count = 1u;
-    VkContextOptions vk_opts = { false, false, false };
+    VkContextOptions vk_opts = { false, false, false, false };
     DiagConfig diag_cfg;
     diag_config_default(&diag_cfg);
     char diag_dir_buf[640];
@@ -393,6 +449,8 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[i], "--window") == 0) {
             use_window = true;
             use_gpu = true;
+        } else if (strcmp(argv[i], "--unlock-fps") == 0) {
+            unlock_fps = true;
         } else if (strcmp(argv[i], "--renderer") == 0 && i + 1 < argc) {
             if (!parse_renderer(argv[++i], &renderer)) {
                 fprintf(stderr, "Invalid --renderer value: %s (expected bbgpu|native)\n", argv[i]);
@@ -428,6 +486,17 @@ int main(int argc, char **argv) {
         char rdoc_tmpl[700];
         snprintf(rdoc_tmpl, sizeof(rdoc_tmpl), "%s/mlb17_capture", diag_cfg.output_dir);
         rdoc_set_capture_template(rdoc_tmpl);
+    }
+
+    if (unlock_fps) {
+        cfg.unlock_fps = true;
+        vk_opts.unlock_fps = true;
+        set_env_if_unset("BB_UNLOCK_FPS", "1");
+        set_env_if_unset("BB_PRESENT_MODE", "Immediate");
+        set_env_if_unset("BB_VBLANK_HZ", "0");
+        set_env_if_unset("BB_FPS_LIMIT", "0");
+        set_env_if_unset("BB_SHOW_FPS", "1");
+        set_env_if_unset("BB_FPS_LOG", "1");
     }
 
     if (use_gpu && dump_frame_path && !renderer_explicit) {
@@ -531,7 +600,14 @@ int main(int argc, char **argv) {
         .rdoc_captured_frames = 0u,
         .flip_seen = 0u,
         .dumped_once = false,
-        .use_window = use_window
+        .use_window = use_window,
+        .unlock_fps = unlock_fps,
+        .fps_last_ns = 0u,
+        .fps_title_ns = 0u,
+        .fps_title_frames = 0u,
+        .fps_log_ns = 0u,
+        .fps_log_frames = 0u,
+        .fps_log_worst_ms = 0.0
     };
     runtime_set_watchdog_callback(&rt, on_watchdog, &flip_ctx);
     pm4_set_mapping_callback(&rt.pm4, runtime_is_guest_mapped, &rt);
@@ -566,6 +642,9 @@ int main(int argc, char **argv) {
            use_bbgpu ? "bbgpu (shadPS4/ChronoRixun) [default; pass --renderer native to switch]"
          : use_native_gpu ? "native (built-in VideoCore)"
          : "headless (no GPU)");
+    printf("FPS Limit  : %s\n",
+           unlock_fps ? "UNLOCKED (gameplay 8192 Hz dt grid, menus/loading/FMV 60 FPS, Immediate present)"
+                      : "default (60 Hz / VSync)");
     printf("Diag       : mode=%s dir=%s tracy=%d vvl=%d rdoc=%d\n",
            diag_mode_name(diag_get_mode()),
            diag_cfg.output_dir,
@@ -593,6 +672,13 @@ int main(int argc, char **argv) {
            rt.stats.fs_patch_total.tcb_sites_patched,
            rt.stats.fs_patch_total.canary_sites_patched,
            rt.stats.fs_patch_total.other_fs_sites);
+    if (unlock_fps) {
+        printf("UnlockFPS  : eboot_patched=%d (%s)\n",
+               rt.stats.eboot_fps_unlocked ? 1 : 0,
+               rt.stats.eboot_fps_unlocked
+                   ? "gameplay unlocked (8192 Hz dt grid), menus/loading/FMV 60 FPS"
+                   : "present unlocked only");
+    }
     fflush(stdout);
 
     int rc = 0;

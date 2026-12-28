@@ -200,7 +200,7 @@ static void test_vk_validation_init(void) {
     diag_init(&cfg);
 
     VkContext vk;
-    VkContextOptions opts = { true, false, true };
+    VkContextOptions opts = { true, false, true, false };
     bool ok = vk_ctx_init_ex(&vk, true, "diag_test", 320, 240, &opts);
     TEST_CHECK(ok);
     TEST_CHECK(vk.caps.has_debug_utils || !vk.caps.validation_enabled);

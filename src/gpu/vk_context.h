@@ -15,6 +15,7 @@ typedef struct VkContextOptions {
     bool enable_validation;
     bool enable_gpu_assisted;
     bool enable_debug_utils;
+    bool unlock_fps;
 } VkContextOptions;
 
 typedef struct VkCaps {
@@ -107,8 +108,13 @@ typedef struct VkContext {
     bool sdl_initialized;
     bool quit_requested;
     bool headless;
+    bool unlock_fps;
     bool device_lost;
     bool initialized;
+    char pending_title[160];
+    volatile int title_dirty;
+    PlatMutex title_lock;
+    bool title_lock_init;
     PlatMutex queue_lock;
     bool queue_lock_init;
 } VkContext;
@@ -133,6 +139,7 @@ void vk_ctx_set_object_name(const VkContext *ctx, VkObjectType type, uint64_t ha
 void vk_ctx_check_result(VkResult res, const char *op);
 bool vk_ctx_poll_events(VkContext *ctx);
 bool vk_ctx_wait_events(VkContext *ctx, int timeout_ms);
+void vk_ctx_set_window_title(VkContext *ctx, const char *title);
 void vk_ctx_poll_pad_state(VkContext *ctx, VkPadState *out);
 bool vk_ctx_present_rgba8(VkContext *ctx,
                           const void *pixels,
