@@ -12,17 +12,18 @@ Instead of slowly interpreting the PS4's x86-64 CPU, `mlb-17-pc` loads and execu
 - **Graphics (GCN → Vulkan 1.3):** PM4 command processor, GCN → SPIR-V shader recompiler (via `sirit`), Vulkan Memory Allocator (VMA), persistent buffer caching, and dynamic depth rendering.
 - **Input & Audio (SDL3):** Keyboard and USB/Bluetooth gamepad support, plus real-time PCM audio output with 7.1-to-stereo downmixing.
 
-## What Works in `v0.1.0`
+## What Works in `v0.2.0`
 
-- Clean boot of `eboot.bin` and bundled modules (`libc.prx`, `libSceFios2.prx`, `ffmpeg.prx`) with zero unhandled faults.
+- Clean boot of `eboot.bin` and bundled modules (`libc.prx`, `libSceFios2.prx`, `ffmpeg.prx`) with **Windows red-zone stack protection**.
+- **Two Vulkan 1.3 renderers:** the new default **`bbgpu`** backend (based on shadPS4/ChronoRixun) and the upgraded built-in **`native`** (`VideoCore`) renderer (`--renderer native`).
+- **Optional Unlocked FPS (`--unlock-fps`):** unlocks gameplay frame rate on an 8192 Hz delta-time grid with `Immediate` present and a live FPS counter, while keeping menus, loading screens, and FMVs safely capped at 60 FPS.
 - **Opening FMV video** played in real time on the Vulkan swapchain.
 - **Real-time PCM audio** via SDL3 routed to your default Windows playback device.
-- Legal notices, auto-save/loading screens, and the experience level selector (`VETERAN PLAYER` / `NOVICE PLAYER`).
-- **Full interactive Main Menu** (*Road to the Show*, *Diamond Dynasty*, *Franchise*, *Play Now*, *My Locker*, *Mini Modes*).
-- **Responsive, resizable window** (clicking, dragging, maximizing, and resizing no longer trigger Windows `(Not Responding)` freezes).
-- Support for **keyboards** and **SDL3-compatible gamepads** (tested with Xbox 360 Controller).
+- Legal notices, auto-save/loading screens, experience level selector, and **interactive Main Menu** (*Road to the Show*, *Diamond Dynasty*, *Franchise*, *Play Now*, *My Locker*, *Mini Modes*).
+- **Responsive, resizable window** and **keyboard / SDL3 gamepad** support.
+- **Built-in diagnostics suite:** `--profile light|full`, `--vk-validation`, RenderDoc capture (`--rdoc-capture-frame`), and JSON/text/Perfetto trace exports.
 
-> **Current limitations:** 3D in-stadium gameplay has not been validated yet; PS4 hardware-compressed audio (`libSceAjm` ATRAC9/MP3) is not decoded yet; online features are strictly disabled (offline mode only).
+> **Current limitations:** Project is in early active development (`0.x`); PS4 hardware-compressed audio (`libSceAjm` ATRAC9/MP3) is not decoded yet; online features are strictly disabled (offline mode only).
 
 ## Requirements
 
@@ -33,13 +34,15 @@ Instead of slowly interpreting the PS4's x86-64 CPU, `mlb-17-pc` loads and execu
 
 ## Quick Start (Prebuilt Release)
 
-1. Download and extract `mlb17-pc-v0.1.0-win64.zip` from the **Releases** tab.
-2. Open PowerShell or Command Prompt inside the extracted folder (see the included `README.md` inside the zip for detailed installation instructions).
+1. Download and extract `mlb17-pc-v0.2.0-win64.zip` from the **Releases** tab.
+2. Open PowerShell or Command Prompt inside the extracted folder (keep the `bbgpu\` folder and `SDL3.dll` next to `mlb17-run.exe`).
 3. Run the executable pointing to your extracted game folder (the folder containing `eboot.bin`):
 
 ```powershell
 .\mlb17-run.exe "C:\path\to\CUSA06387" --stage eboot --window --timeout-ms 0
 ```
+
+Optional flags: `--unlock-fps` (unlock gameplay FPS, keep menus/loading/FMV at 60 FPS), `--renderer bbgpu|native` (switch graphics backend), and `--profile light|full` (write diagnostic reports).
 
 Save data and temporary files are automatically stored in `mlb17_userdata\` next to the executable. Your original game folder is only ever accessed **read-only**.
 
@@ -74,15 +77,17 @@ cmake --build --preset windows-prod
 ctest --preset windows-prod --output-on-failure
 ```
 
-To build the Windows distribution archive (`dist\mlb17-pc-v0.1.0-win64.zip` + `SHA256SUMS.txt`):
+To build the Windows distribution archive (`dist\mlb17-pc-v0.2.0-win64.zip` + `SHA256SUMS.txt`):
 
 ```powershell
-.\tools\package_dist.ps1 -Version 0.1.0 -Build
+.\tools\package_dist.ps1 -Version 0.2.0 -Build
 ```
 
 ## Documentation & License
 
 - Architecture & technical audit: [docs/ARCHITECTURE_AND_AUDIT.md](docs/ARCHITECTURE_AND_AUDIT.md)
-- Release notes (`v0.1.0`): [docs/RELEASE_NOTES_v0.1.0.md](docs/RELEASE_NOTES_v0.1.0.md)
+- Diagnostics & profiling guide: [docs/COMPATIBILITY_PROFILING_AND_DIAGNOSTICS.md](docs/COMPATIBILITY_PROFILING_AND_DIAGNOSTICS.md)
+- Release notes (`v0.2.0`): [docs/RELEASE_NOTES_v0.2.0.md](docs/RELEASE_NOTES_v0.2.0.md)
+- Previous release notes (`v0.1.0`): [docs/RELEASE_NOTES_v0.1.0.md](docs/RELEASE_NOTES_v0.1.0.md)
 - Zip installation guide: [docs/INSTALL_README.md](docs/INSTALL_README.md)
 - License: **GPL-2.0-or-later** ([LICENSE](LICENSE)) — credits and reference projects in [NOTICE.md](NOTICE.md).

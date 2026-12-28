@@ -1,6 +1,6 @@
-# Installation & Setup Guide — MLB The Show 17 for PC (`v0.1.0`)
+# Installation & Setup Guide — MLB The Show 17 for PC (`v0.2.0`)
 
-Thank you for downloading `mlb17-pc-v0.1.0-win64`! Follow the steps below to install and run *MLB The Show 17* (`CUSA06387`) on Windows 64-bit.
+Thank you for downloading `mlb17-pc-v0.2.0-win64`! Follow the steps below to install and run *MLB The Show 17* (`CUSA06387`) on Windows 64-bit.
 
 ---
 
@@ -17,13 +17,14 @@ Thank you for downloading `mlb17-pc-v0.1.0-win64`! Follow the steps below to ins
 
 ## 2. Files in This Folder
 
-Keep all files together in the same folder:
+Keep all files and subfolders together in the same directory:
 
 - `mlb17-run.exe` — launches the game
 - `mlb17-inspect.exe` — optional read-only inspection tool for game files
 - `SDL3.dll` — required library for windowing, gamepads, and audio (**do not delete or move**)
+- `bbgpu\` — default Vulkan graphics renderer and its runtime DLLs (**keep next to `mlb17-run.exe`**)
 - `README.md` — this installation guide
-- `RELEASE_NOTES.md` — what works and known limitations in `v0.1.0`
+- `RELEASE_NOTES.md` — what is new and known limitations in `v0.2.0`
 - `LICENSE` & `NOTICE.md` — open-source license and credits
 
 ---
@@ -43,7 +44,7 @@ Keep all files together in the same folder:
 
 ## 4. How to Run
 
-1. Open the folder where you extracted `mlb17-pc-v0.1.0-win64`.
+1. Open the folder where you extracted `mlb17-pc-v0.2.0-win64`.
 2. Click the File Explorer address bar, type `powershell`, and press **Enter**.
 3. Run the command below, replacing `C:\path\to\CUSA06387` with the full path to your game folder:
 
@@ -52,6 +53,21 @@ Keep all files together in the same folder:
 ```
 
 > **Tip:** If your folder path contains spaces, keep the double quotes `"..."` around it.
+
+### Useful Launch Options
+
+- **Unlock FPS (gameplay unlocked, menus/loading/FMV capped at 60 FPS):**
+  ```powershell
+  .\mlb17-run.exe "C:\path\to\CUSA06387" --stage eboot --window --unlock-fps --timeout-ms 0
+  ```
+- **Use the built-in renderer (`native`) instead of `bbgpu`:**
+  ```powershell
+  .\mlb17-run.exe "C:\path\to\CUSA06387" --stage eboot --window --renderer native --timeout-ms 0
+  ```
+- **Save diagnostic logs for a bug report:**
+  ```powershell
+  .\mlb17-run.exe "C:\path\to\CUSA06387" --stage eboot --window --profile full --timeout-ms 0
+  ```
 
 ### Optional: Create a One-Click Launcher (`.bat`)
 If you prefer double-clicking to start the game, create a file named `Play_MLB17.bat` in this same folder with the following content (adjusting the path to your game):
@@ -63,7 +79,7 @@ pause
 ```
 
 ### Where Save Data Is Stored
-Your original game folder is accessed strictly **read-only**. Local save files and temporary runtime data are created automatically inside a `mlb17_userdata\` subfolder next to `mlb17-run.exe`.
+Your original game folder is accessed strictly **read-only**. Local save files, pipeline caches, and optional diagnostic reports are created automatically inside a `mlb17_userdata\` subfolder next to `mlb17-run.exe`.
 
 ---
 
@@ -88,10 +104,10 @@ You can use either a **keyboard** or any **SDL3-compatible USB/Bluetooth control
 ## 6. Troubleshooting
 
 - **`SDL3.dll was not found`:** Make sure you extracted the **entire** `.zip` archive and kept `SDL3.dll` in the same folder as `mlb17-run.exe`.
+- **`bbgpu unavailable` warning:** Make sure the `bbgpu\` subfolder sits next to `mlb17-run.exe`. Without it, the runner automatically falls back to `--renderer native`.
 - **`VCRUNTIME140.dll` or `MSVCP140.dll` missing:** Install the [Microsoft Visual C++ Redistributable 2015–2022 (x64)](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist).
 - **Window fails to open / Vulkan error:** Update your GPU driver and confirm your graphics card supports **Vulkan 1.3**.
-- **No music or sound effects in menus:** PCM audio (such as the opening video) plays in real time, while some PS4 hardware-compressed audio streams (`libSceAjm` ATRAC9/MP3) are not yet decoded in `v0.1.0`.
-- **Crashes when entering a 3D stadium match:** In `v0.1.0`, live gameplay is confirmed through the opening video and the **Main Menu**. In-stadium 3D gameplay is planned for future updates.
+- **No music or sound effects in menus:** PCM audio (such as the opening video) plays in real time, while some PS4 hardware-compressed audio streams (`libSceAjm` ATRAC9/MP3) are not yet decoded.
 
 ---
 
@@ -100,7 +116,7 @@ You can use either a **keyboard** or any **SDL3-compatible USB/Bluetooth control
 To verify your download matches the official release, compare the output of:
 
 ```powershell
-Get-FileHash -Algorithm SHA256 "mlb17-pc-v0.1.0-win64.zip"
+Get-FileHash -Algorithm SHA256 "mlb17-pc-v0.2.0-win64.zip"
 ```
 
 with the hash listed in `SHA256SUMS.txt` on the GitHub Release page.

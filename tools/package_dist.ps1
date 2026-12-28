@@ -1,7 +1,9 @@
 param(
-    [string]$Version = "0.1.0",
+    [string]$Version = "0.2.0",
     [string]$Preset = "windows-prod",
-    [switch]$Build
+    [switch]$Build,
+    [switch]$IncludeBbGpu = $true,
+    [switch]$NoStripBbGpu
 )
 
 $ErrorActionPreference = "Stop"
@@ -55,6 +57,34 @@ try {
     Copy-Item -Force (Join-Path $RepoRoot "NOTICE.md") (Join-Path $StageDir "NOTICE.md")
     Copy-Item -Force $InstallReadmePath (Join-Path $StageDir "README.md")
     Copy-Item -Force $NotesPath (Join-Path $StageDir "RELEASE_NOTES.md")
+
+    # Bundle the default bbgpu Vulkan renderer runtime DLLs when present.
+    if ($IncludeBbGpu) {
+        $BbGpuSrcDir = Join-Path $BuildDir "bbgpu"
+        if (-not (Test-Path (Join-Path $BbGpuSrcDir "bbgpu.dll"))) {
+            $BbGpuSrcDir = Join-Path $RepoRoot "build\bbgpu\runtime"
+        }
+        if (Test-Path (Join-Path $BbGpuSrcDir "bbgpu.dll")) {
+            $BbGpuDstDir = Join-Path $StageDir "bbgpu"
+            New-Item -ItemType Directory -Force -Path $BbGpuDstDir | Out-Null
+            Copy-Item -Force (Join-Path $BbGpuSrcDir "*.dll") $BbGpuDstDir
+            $StagedBbGpu = Join-Path $BbGpuDstDir "bbgpu.dll"
+            $StripExe = "C:\msys64\clang64\bin\llvm-strip.exe"
+            if (-not $NoStripBbGpu -and (Test-Path $StripExe)) {
+                $BeforeMB = [Math]::Round((Get-Item $StagedBbGpu).Length / 1MB, 2)
+                & $StripExe --strip-debug $StagedBbGpu
+                if ($LASTEXITCODE -ne 0) {
+                    throw "llvm-strip --strip-debug failed on $StagedBbGpu (exit $LASTEXITCODE)"
+                }
+                $AfterMB = [Math]::Round((Get-Item $StagedBbGpu).Length / 1MB, 2)
+                Write-Host "==> Bundled bbgpu runtime (stripped debug info: $BeforeMB MiB -> $AfterMB MiB)"
+            } else {
+                Write-Host "==> Bundled bbgpu runtime from $BbGpuSrcDir"
+            }
+        } else {
+            Write-Warning "bbgpu.dll not found; packaged archive will only include the built-in native renderer."
+        }
+    }
 
     Write-Host "==> Smoke-testing staged mlb17-run.exe (expects exit code 2)..."
     $StagedExe = Join-Path $StageDir "mlb17-run.exe"
