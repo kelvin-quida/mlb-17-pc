@@ -12,8 +12,9 @@ Instead of slowly interpreting the PS4's x86-64 CPU, `mlb-17-pc` loads and execu
 - **Graphics (GCN → Vulkan 1.3):** PM4 command processor, GCN → SPIR-V shader recompiler (via `sirit`), Vulkan Memory Allocator (VMA), persistent buffer caching, and dynamic depth rendering.
 - **Input & Audio (SDL3):** Keyboard and USB/Bluetooth gamepad support, plus real-time PCM audio output with 7.1-to-stereo downmixing.
 
-## What Works in `v0.4.0`
+## What Works in `v0.4.1`
 
+- **Fixed pitch-black baseball lighting (`v0.4.1`):** the baseball now receives proper scene auto-exposure data from the GPU instead of reading zero exposure and clipping to solid black during pitches and gameplay.
 - **Colored stadium crowds:** implemented Windows/POSIX directory listing (`sceKernelGetdirentries` / `sceKernelGetdents`) so the game discovers and loads real home, away, and generic crowd jersey, shirt, and cap textures instead of rendering all-white spectators.
 - **Full real-time audio:** built-in pure-C decoding for PS4 hardware-compressed **ATRAC9** (play-by-play commentary, crowd reactions, stadium effects via `LibAtrac9`) and **MP3** (music via `minimp3`), plus **3D audio object mixing (`libSceAudio3d`)** and **PCM audio** routed to your default Windows playback device via SDL3.
 - **Real PNG & JPEG decoding:** `libScePngDec` and `libSceJpegDec` backed by `stb_image` matching the PS4 SDK ABI.
@@ -38,7 +39,7 @@ Instead of slowly interpreting the PS4's x86-64 CPU, `mlb-17-pc` loads and execu
 
 ## Quick Start (Prebuilt Release)
 
-1. Download and extract `mlb17-pc-v0.4.0-win64.zip` from the **Releases** tab.
+1. Download and extract `mlb17-pc-v0.4.1-win64.zip` from the **Releases** tab.
 2. Open PowerShell or Command Prompt inside the extracted folder (keep the `bbgpu\` folder and `SDL3.dll` next to `mlb17-run.exe`).
 3. Run the executable pointing to your extracted game folder (the folder containing `eboot.bin`):
 
@@ -83,17 +84,17 @@ cmake --build --preset windows-prod
 ctest --preset windows-prod --output-on-failure
 ```
 
-To build the Windows distribution archive (`dist\mlb17-pc-v0.4.0-win64.zip` + `SHA256SUMS.txt`):
+To build the Windows distribution archive (`dist\mlb17-pc-v0.4.1-win64.zip` + `SHA256SUMS.txt`):
 
 ```powershell
-.\tools\package_dist.ps1 -Version 0.4.0 -Build
+.\tools\package_dist.ps1 -Version 0.4.1 -Build
 ```
 
 ## Documentation & License
 
 - Architecture & technical audit: [docs/ARCHITECTURE_AND_AUDIT.md](docs/ARCHITECTURE_AND_AUDIT.md)
 - Diagnostics & profiling guide: [docs/COMPATIBILITY_PROFILING_AND_DIAGNOSTICS.md](docs/COMPATIBILITY_PROFILING_AND_DIAGNOSTICS.md)
-- Release notes (`v0.4.0`): [docs/RELEASE_NOTES_v0.4.0.md](docs/RELEASE_NOTES_v0.4.0.md)
-- Previous release notes: [v0.3.0](docs/RELEASE_NOTES_v0.3.0.md) · [v0.2.0](docs/RELEASE_NOTES_v0.2.0.md) · [v0.1.0](docs/RELEASE_NOTES_v0.1.0.md)
+- Release notes (`v0.4.1`): [docs/RELEASE_NOTES_v0.4.1.md](docs/RELEASE_NOTES_v0.4.1.md)
+- Previous release notes: [v0.4.0](docs/RELEASE_NOTES_v0.4.0.md) · [v0.3.0](docs/RELEASE_NOTES_v0.3.0.md) · [v0.2.0](docs/RELEASE_NOTES_v0.2.0.md) · [v0.1.0](docs/RELEASE_NOTES_v0.1.0.md)
 - Zip installation guide: [docs/INSTALL_README.md](docs/INSTALL_README.md)
 - License: **GPL-2.0-or-later** ([LICENSE](LICENSE)) — credits and reference projects in [NOTICE.md](NOTICE.md).
