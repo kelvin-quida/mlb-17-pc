@@ -77,6 +77,29 @@ typedef struct VmemManager {
     _Atomic uint64_t demand_committed_bytes;
     _Atomic uint64_t mapping_gen;
 
+    /* Per-4 KiB page protection/commit shadow table (4 bits/page, 8 pages/uint32_t)
+     * and striped reader/writer locks (16 MiB stripes, SRWLOCK* on Windows). */
+    _Atomic uint32_t *page_flags;
+    size_t page_flags_count;
+    void *page_prot_locks;
+    size_t page_prot_lock_count;
+
+    /* Observational profiling counters (only incremented when diag_is_enabled()) */
+    _Atomic uint64_t prof_is_mapped_tls_hits;
+    _Atomic uint64_t prof_is_mapped_lock_misses;
+    _Atomic uint64_t prof_clamp_tls_hits;
+    _Atomic uint64_t prof_clamp_lock_misses;
+    _Atomic uint64_t prof_region_tls_hits;
+    _Atomic uint64_t prof_region_lock_misses;
+    _Atomic uint64_t prof_gpu_protect_fast_hits;
+    _Atomic uint64_t prof_write_backing_vprot_toggles;
+    _Atomic uint64_t prof_write_backing_noop_skips;
+    _Atomic uint64_t prof_write_backing_fast_hits;
+    _Atomic uint64_t prof_fault_gpu_wp_fast_skips;
+    _Atomic uint64_t prof_gpu_protect_vquery_calls;
+    _Atomic uint64_t prof_gpu_protect_vprot_calls;
+    _Atomic uint64_t prof_gpu_protect_demand_commits;
+
     VmemGpuRangeFn gpu_on_map;
     VmemGpuRangeFn gpu_on_unmap;
     VmemGpuRangeFn gpu_on_invalidate;
@@ -142,6 +165,28 @@ bool hle_vmem_region(VmemManager *vm, uintptr_t addr,
                      uintptr_t *out_start, uintptr_t *out_end, bool *out_mapped);
 uint64_t hle_vmem_clamp(VmemManager *vm, uintptr_t addr, uint64_t size);
 bool hle_vmem_write_backing(VmemManager *vm, uintptr_t addr, const void *data, uint64_t size);
+
+typedef struct VmemProfStats {
+    uint64_t is_mapped_tls_hits;
+    uint64_t is_mapped_lock_misses;
+    uint64_t clamp_tls_hits;
+    uint64_t clamp_lock_misses;
+    uint64_t region_tls_hits;
+    uint64_t region_lock_misses;
+    uint64_t gpu_protect_fast_hits;
+    uint64_t write_backing_vprot_toggles;
+    uint64_t write_backing_noop_skips;
+    uint64_t write_backing_fast_hits;
+    uint64_t fault_gpu_wp_fast_skips;
+    uint64_t gpu_protect_vquery_calls;
+    uint64_t gpu_protect_vprot_calls;
+    uint64_t gpu_protect_demand_commits;
+    uint64_t demand_faults;
+    uint64_t demand_committed_bytes;
+    size_t mapping_count;
+} VmemProfStats;
+
+void hle_vmem_get_prof_stats(const VmemManager *vm, VmemProfStats *out);
 
 #ifdef __cplusplus
 }

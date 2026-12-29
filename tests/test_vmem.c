@@ -155,7 +155,58 @@ int main(void) {
     bool rm = false;
     TEST_CHECK(hle_vmem_region(&vm, (uintptr_t)gp_addr + 4096, &rs, &re, &rm));
     TEST_CHECK(rm && rs == (uintptr_t)gp_addr && re == (uintptr_t)gp_addr + 131072);
+    /* Repeat hit exercises TLS cache for region & clamp. */
+    TEST_CHECK(hle_vmem_region(&vm, (uintptr_t)gp_addr + 8192, &rs, &re, &rm));
+    TEST_CHECK(rm && rs == (uintptr_t)gp_addr && re == (uintptr_t)gp_addr + 131072);
     TEST_CHECK(hle_vmem_clamp(&vm, (uintptr_t)gp_addr + 65536, 131072) == 65536);
+    TEST_CHECK(hle_vmem_clamp(&vm, (uintptr_t)gp_addr + 65536, 131072) == 65536);
+    TEST_CHECK(hle_vmem_clamp(&vm, (uintptr_t)gp_addr + 4096, 32768) == 32768);
+
+    /* Adjacent contiguous mappings must merge in clamp fast-path. */
+    void *adj_addr = (uint8_t *)gp_addr + 131072;
+    TEST_CHECK(hle_map_flexible_memory(&vm, &adj_addr, 65536,
+                                       ORBIS_PROT_CPU_READ | ORBIS_PROT_CPU_WRITE,
+                                       "gpu_adj_test") == ORBIS_OK);
+    TEST_CHECK(hle_vmem_clamp(&vm, (uintptr_t)gp_addr + 65536, 262144) == 131072);
+    TEST_CHECK(hle_vmem_clamp(&vm, (uintptr_t)gp_addr + 65536, 262144) == 131072);
+    TEST_CHECK(hle_munmap(&vm, adj_addr, 65536) == ORBIS_OK);
+    /* After unmap (mapping_gen bumped), clamp/region must reflect old boundary. */
+    TEST_CHECK(hle_vmem_clamp(&vm, (uintptr_t)gp_addr + 65536, 262144) == 65536);
+    TEST_CHECK(hle_vmem_region(&vm, (uintptr_t)gp_addr + 4096, &rs, &re, &rm));
+    TEST_CHECK(rm && rs == (uintptr_t)gp_addr && re == (uintptr_t)gp_addr + 131072);
+    TEST_CHECK(!hle_vmem_is_mapped(&vm, (uintptr_t)gp_addr + 131072, 65536));
+    if (hle_vmem_region(&vm, (uintptr_t)gp_addr + 131072, &rs, &re, &rm)) {
+        TEST_CHECK(!rm);
+        TEST_CHECK(hle_vmem_region(&vm, (uintptr_t)gp_addr + 131072, &rs, &re, &rm));
+        TEST_CHECK(!rm);
+    }
+
+    /* Fast-path gpu_protect on already committed pages. */
+    hle_vmem_gpu_protect(&vm, (uintptr_t)gp_addr, 65536, true, false);
+    const uint32_t wb_fast = 0xCAFEBABEu;
+    TEST_CHECK(hle_vmem_write_backing(&vm, (uintptr_t)gp_addr, &wb_fast, sizeof(wb_fast)));
+    /* Same value on RO page should succeed via no-op skip without VirtualProtect toggle. */
+    TEST_CHECK(hle_vmem_write_backing(&vm, (uintptr_t)gp_addr, &wb_fast, sizeof(wb_fast)));
+    TEST_CHECK(*(const uint32_t *)gp_addr == wb_fast);
+    hle_vmem_gpu_protect(&vm, (uintptr_t)gp_addr, 65536, true, true);
+    /* P1 #9: write_backing on committed RW page (1st & 2nd write exercise fast path). */
+    const uint32_t wb_rw1 = 0x11223344u;
+    const uint32_t wb_rw2 = 0x55667788u;
+    TEST_CHECK(hle_vmem_write_backing(&vm, (uintptr_t)gp_addr, &wb_rw1, sizeof(wb_rw1)));
+    TEST_CHECK(*(const uint32_t *)gp_addr == wb_rw1);
+    TEST_CHECK(hle_vmem_write_backing(&vm, (uintptr_t)gp_addr, &wb_rw2, sizeof(wb_rw2)));
+    TEST_CHECK(*(const uint32_t *)gp_addr == wb_rw2);
+
+    /* P1 #9: write_backing crossing a 4 KiB page boundary (both RW, then 2nd page RO). */
+    uint8_t cross_rw[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+    uint8_t cross_mix[8] = {9, 10, 11, 12, 13, 14, 15, 16};
+    uint8_t *cross_ptr = (uint8_t *)gp_addr + 4092;
+    TEST_CHECK(hle_vmem_write_backing(&vm, (uintptr_t)cross_ptr, cross_rw, sizeof(cross_rw)));
+    TEST_CHECK(cross_ptr[0] == 1 && cross_ptr[3] == 4 && cross_ptr[4] == 5 && cross_ptr[7] == 8);
+    hle_vmem_gpu_protect(&vm, (uintptr_t)gp_addr + 4096, 4096, true, false);
+    TEST_CHECK(hle_vmem_write_backing(&vm, (uintptr_t)cross_ptr, cross_mix, sizeof(cross_mix)));
+    TEST_CHECK(cross_ptr[0] == 9 && cross_ptr[3] == 12 && cross_ptr[4] == 13 && cross_ptr[7] == 16);
+    hle_vmem_gpu_protect(&vm, (uintptr_t)gp_addr + 4096, 4096, true, true);
 
     /* Demand-paged gpu_protect commits reserved pages safely before VirtualProtect. */
     hle_vmem_set_demand_paging(&vm, true);
@@ -164,12 +215,31 @@ int main(void) {
                                        ORBIS_PROT_CPU_READ | ORBIS_PROT_CPU_WRITE,
                                        "gpu_dp_test") == ORBIS_OK);
     hle_vmem_gpu_protect(&vm, (uintptr_t)dp_gp, 65536, true, false);
+    /* GPU write-watch fault on committed RO page must return false lock-free (page_flags fast skip). */
+    TEST_CHECK(!hle_vmem_handle_page_fault(&vm, (uintptr_t)dp_gp, true));
     const uint32_t wb_val = 0x13579BDFu;
     TEST_CHECK(hle_vmem_write_backing(&vm, (uintptr_t)dp_gp, &wb_val, sizeof(wb_val)));
+    TEST_CHECK(hle_vmem_write_backing(&vm, (uintptr_t)dp_gp, &wb_val, sizeof(wb_val)));
+    TEST_CHECK(*(const uint32_t *)dp_gp == wb_val);
+    /* Verify page_flags fast skip still returns false without altering page contents. */
+    TEST_CHECK(!hle_vmem_handle_page_fault(&vm, (uintptr_t)dp_gp, true));
     TEST_CHECK(*(const uint32_t *)dp_gp == wb_val);
     hle_vmem_gpu_protect(&vm, (uintptr_t)dp_gp, 65536, true, true);
     *(uint32_t *)dp_gp = 0x2468ACE0u;
     TEST_CHECK(*(const uint32_t *)dp_gp == 0x2468ACE0u);
+    const uint32_t wb_dp_rw = 0xA1B2C3D4u;
+    TEST_CHECK(hle_vmem_write_backing(&vm, (uintptr_t)dp_gp, &wb_dp_rw, sizeof(wb_dp_rw)));
+    TEST_CHECK(*(const uint32_t *)dp_gp == wb_dp_rw);
+
+    /* Freshly reserved demand-paged page must commit lock-free in handle_page_fault. */
+    void *dp_fault = NULL;
+    TEST_CHECK(hle_map_flexible_memory(&vm, &dp_fault, 65536,
+                                       ORBIS_PROT_CPU_READ | ORBIS_PROT_CPU_WRITE,
+                                       "gpu_dp_fault_test") == ORBIS_OK);
+    TEST_CHECK(hle_vmem_handle_page_fault(&vm, (uintptr_t)dp_fault, true));
+    *(uint32_t *)dp_fault = 0x55AA55AAu;
+    TEST_CHECK(*(const uint32_t *)dp_fault == 0x55AA55AAu);
+    TEST_CHECK(hle_munmap(&vm, dp_fault, 65536) == ORBIS_OK);
     hle_vmem_set_demand_paging(&vm, false);
 
     uint32_t pre_unmaps = ghs.unmap_calls;

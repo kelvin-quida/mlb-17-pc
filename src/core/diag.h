@@ -183,6 +183,7 @@ void diag_shutdown(void);
 void diag_reset(void);
 void diag_set_mode(DiagMode mode);
 DiagMode diag_get_mode(void);
+const char *diag_get_output_dir(void);
 bool diag_mode_from_string(const char *s, DiagMode *out);
 const char *diag_mode_name(DiagMode mode);
 void diag_set_addr_formatter(DiagAddrFormatFn fn, void *ctx);
@@ -208,6 +209,7 @@ void diag_thread_sample_all_os_times(void);
 
 /* 3. Synchronization Tracker */
 void diag_sync_register(uint64_t obj_id, DiagSyncKind kind, const char *name);
+void diag_sync_set_owner_hint(uint64_t obj_id, DiagSyncKind kind, uint64_t owner_tid);
 void diag_sync_acquire_begin(uint64_t obj_id, DiagSyncKind kind, const char *name);
 void diag_sync_acquire_end(uint64_t obj_id, DiagSyncKind kind, bool contended,
                            bool timed_out, uint64_t wait_ns);

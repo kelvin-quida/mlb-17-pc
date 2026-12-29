@@ -121,6 +121,13 @@ typedef struct DiagSyncObj {
     uint64_t total_wait_ns;
     uint64_t max_wait_ns;
     uint64_t owner_tid;
+    uint64_t acquired_at_ns;
+    uint64_t total_hold_ns;
+    uint64_t max_hold_ns;
+    uint64_t last_contended_owner_tid;
+    uint64_t last_waiter_tid;
+    uint64_t top_owner_tids[4];
+    uint64_t top_owner_counts[4];
     uint32_t waiters_current;
     uint64_t wait_start_ns;
 } DiagSyncObj;
@@ -847,6 +854,10 @@ DiagMode diag_get_mode(void) {
     return (DiagMode)g_diag_mode_fast;
 }
 
+const char *diag_get_output_dir(void) {
+    return g_diag.output_dir[0] ? g_diag.output_dir : "mlb17_userdata/diag";
+}
+
 void diag_set_addr_formatter(DiagAddrFormatFn fn, void *ctx) {
     diag_lock();
     g_diag.addr_format_fn = fn;
@@ -1264,10 +1275,66 @@ static DiagSyncObj *find_or_alloc_sync_locked(uint64_t obj_id, DiagSyncKind kind
     return empty;
 }
 
+static const char *find_thread_name_locked(uint64_t tid) {
+    if (tid == 0u) return "";
+    for (size_t i = 0; i < g_diag.thread_count; ++i) {
+        if (g_diag.threads[i].os_tid == tid) {
+            return g_diag.threads[i].name;
+        }
+    }
+    return "";
+}
+
+static void record_contended_owner_locked(DiagSyncObj *s, uint64_t owner_tid) {
+    if (!s || owner_tid == 0u) return;
+    size_t min_idx = 0u;
+    for (size_t i = 0; i < 4u; ++i) {
+        if (s->top_owner_tids[i] == owner_tid) {
+            s->top_owner_counts[i]++;
+            return;
+        }
+        if (s->top_owner_tids[i] == 0u) {
+            s->top_owner_tids[i] = owner_tid;
+            s->top_owner_counts[i] = 1u;
+            return;
+        }
+        if (s->top_owner_counts[i] < s->top_owner_counts[min_idx]) {
+            min_idx = i;
+        }
+    }
+    s->top_owner_tids[min_idx] = owner_tid;
+    s->top_owner_counts[min_idx] = 1u;
+}
+
+static int cmp_sync_obj_desc(const void *a, const void *b) {
+    const DiagSyncObj *sa = *(const DiagSyncObj *const *)a;
+    const DiagSyncObj *sb = *(const DiagSyncObj *const *)b;
+    if (sb->total_wait_ns != sa->total_wait_ns) {
+        return (sb->total_wait_ns > sa->total_wait_ns) ? 1 : -1;
+    }
+    if (sb->contentions != sa->contentions) {
+        return (sb->contentions > sa->contentions) ? 1 : -1;
+    }
+    if (sb->acquires != sa->acquires) {
+        return (sb->acquires > sa->acquires) ? 1 : -1;
+    }
+    return 0;
+}
+
 void diag_sync_register(uint64_t obj_id, DiagSyncKind kind, const char *name) {
     if (!diag_is_enabled() || (uint32_t)kind >= (uint32_t)DIAG_SYNC_COUNT) return;
     diag_lock();
     (void)find_or_alloc_sync_locked(obj_id, kind, name);
+    diag_unlock();
+}
+
+void diag_sync_set_owner_hint(uint64_t obj_id, DiagSyncKind kind, uint64_t owner_tid) {
+    if (!diag_is_enabled() || (uint32_t)kind >= (uint32_t)DIAG_SYNC_COUNT || owner_tid == 0u) return;
+    diag_lock();
+    DiagSyncObj *s = find_or_alloc_sync_locked(obj_id, kind, NULL);
+    if (s) {
+        s->owner_tid = owner_tid;
+    }
     diag_unlock();
 }
 
@@ -1307,6 +1374,11 @@ void diag_sync_acquire_begin(uint64_t obj_id, DiagSyncKind kind, const char *nam
     if (s) {
         s->waiters_current++;
         if (s->wait_start_ns == 0u) s->wait_start_ns = plat_time_ns();
+        if (s->owner_tid != 0u && s->owner_tid != tid) {
+            s->last_contended_owner_tid = s->owner_tid;
+            s->last_waiter_tid = tid;
+            record_contended_owner_locked(s, s->owner_tid);
+        }
     }
     int tidx = ensure_current_thread_slot_locked();
     if (tidx >= 0) {
@@ -1368,6 +1440,7 @@ void diag_sync_acquire_end(uint64_t obj_id, DiagSyncKind kind, bool contended,
         if (s->waiters_current == 0u) s->wait_start_ns = 0u;
         if (!timed_out && (kind == DIAG_SYNC_MUTEX || kind == DIAG_SYNC_RWLOCK)) {
             s->owner_tid = tid;
+            s->acquired_at_ns = plat_time_ns();
         }
     }
     int tidx = ensure_current_thread_slot_locked();
@@ -1404,7 +1477,18 @@ void diag_sync_release(uint64_t obj_id, DiagSyncKind kind) {
     if (!diag_is_enabled() || (uint32_t)kind >= (uint32_t)DIAG_SYNC_COUNT) return;
     diag_lock();
     DiagSyncObj *s = find_or_alloc_sync_locked(obj_id, kind, NULL);
-    if (s) s->owner_tid = 0u;
+    if (s) {
+        if (s->acquired_at_ns != 0u) {
+            uint64_t now = plat_time_ns();
+            if (now >= s->acquired_at_ns) {
+                uint64_t hold_ns = now - s->acquired_at_ns;
+                s->total_hold_ns += hold_ns;
+                if (hold_ns > s->max_hold_ns) s->max_hold_ns = hold_ns;
+            }
+            s->acquired_at_ns = 0u;
+        }
+        s->owner_tid = 0u;
+    }
     diag_unlock();
 }
 
@@ -2664,7 +2748,49 @@ bool diag_export_json_report(const char *path) {
                 (unsigned long long)g_diag.sync_signals[k],
                 (double)g_diag.sync_wait_ns[k] / 1e6, (double)g_diag.sync_max_wait_ns[k] / 1e6);
     }
-    fprintf(fp, "}},\n");
+    fprintf(fp, "}, \"top_objects\": [\n");
+    const DiagSyncObj *sync_ptrs[DIAG_MAX_SYNC_OBJS];
+    size_t sync_n = 0u;
+    for (size_t i = 0; i < DIAG_MAX_SYNC_OBJS; ++i) {
+        if (g_diag.sync_objs[i].occupied) {
+            sync_ptrs[sync_n++] = &g_diag.sync_objs[i];
+        }
+    }
+    if (sync_n > 1u) {
+        qsort(sync_ptrs, sync_n, sizeof(sync_ptrs[0]), cmp_sync_obj_desc);
+    }
+    size_t sync_emit = (sync_n < 40u) ? sync_n : 40u;
+    for (size_t i = 0; i < sync_emit; ++i) {
+        const DiagSyncObj *s = sync_ptrs[i];
+        fprintf(fp, "    {\"obj_id\": \"0x%llx\", \"kind\": \"%s\", \"name\": \"",
+                (unsigned long long)s->obj_id, diag_sync_kind_name(s->kind));
+        json_escape(fp, s->name);
+        fprintf(fp, "\", \"acquires\": %llu, \"contentions\": %llu, \"waits\": %llu, "
+                    "\"wait_ms\": %.3f, \"max_wait_ms\": %.3f, \"hold_ms\": %.3f, \"max_hold_ms\": %.3f, "
+                    "\"owner_tid\": %llu, \"last_waiter_tid\": %llu, \"last_waiter_name\": \"",
+                (unsigned long long)s->acquires,
+                (unsigned long long)s->contentions,
+                (unsigned long long)s->waits,
+                (double)s->total_wait_ns / 1e6,
+                (double)s->max_wait_ns / 1e6,
+                (double)s->total_hold_ns / 1e6,
+                (double)s->max_hold_ns / 1e6,
+                (unsigned long long)s->owner_tid,
+                (unsigned long long)s->last_waiter_tid);
+        json_escape(fp, find_thread_name_locked(s->last_waiter_tid));
+        fprintf(fp, "\", \"top_owners\": [");
+        bool first_o = true;
+        for (size_t o = 0; o < 4u; ++o) {
+            if (s->top_owner_tids[o] == 0u || s->top_owner_counts[o] == 0u) continue;
+            fprintf(fp, "%s{\"tid\": %llu, \"name\": \"",
+                    first_o ? "" : ", ", (unsigned long long)s->top_owner_tids[o]);
+            json_escape(fp, find_thread_name_locked(s->top_owner_tids[o]));
+            fprintf(fp, "\", \"count\": %llu}", (unsigned long long)s->top_owner_counts[o]);
+            first_o = false;
+        }
+        fprintf(fp, "]}%s\n", (i + 1u < sync_emit) ? "," : "");
+    }
+    fprintf(fp, "  ]},\n");
 
     fprintf(fp, "  \"gpu\": {\n");
     fprintf(fp, "    \"render_passes\": %llu, \"draws_executed\": %llu, \"resolves\": %llu, \"clears\": %llu,\n",
@@ -2723,6 +2849,24 @@ bool diag_export_json_report(const char *path) {
             (unsigned long long)atomic_load(&g_diag.desc_updates),
             (unsigned long long)atomic_load(&g_diag.dummy_ssbo_binds),
             (unsigned long long)atomic_load(&g_diag.dummy_tex_binds));
+
+    fprintf(fp, "  \"allocations\": {\"vmem_direct_allocs\": %llu, \"vmem_direct_alloc_bytes\": %llu, "
+                "\"vmem_direct_releases\": %llu, \"vmem_direct_release_bytes\": %llu, "
+                "\"vmem_flex_maps\": %llu, \"vmem_flex_map_bytes\": %llu, "
+                "\"vmem_pool_commit_bytes\": %llu, \"vmem_unmaps\": %llu, \"vmem_mprotects\": %llu, "
+                "\"vma_buf_allocs\": %llu, \"vma_img_allocs\": %llu, \"desc_sets_alloc\": %llu},\n",
+            (unsigned long long)atomic_load(&g_diag.vmem_direct_allocs),
+            (unsigned long long)atomic_load(&g_diag.vmem_direct_alloc_bytes),
+            (unsigned long long)atomic_load(&g_diag.vmem_direct_releases),
+            (unsigned long long)atomic_load(&g_diag.vmem_direct_release_bytes),
+            (unsigned long long)atomic_load(&g_diag.vmem_flex_maps),
+            (unsigned long long)atomic_load(&g_diag.vmem_flex_map_bytes),
+            (unsigned long long)atomic_load(&g_diag.vmem_pool_commit_bytes),
+            (unsigned long long)atomic_load(&g_diag.vmem_unmaps),
+            (unsigned long long)atomic_load(&g_diag.vmem_mprotects),
+            (unsigned long long)atomic_load(&g_diag.vma_buf_allocs),
+            (unsigned long long)atomic_load(&g_diag.vma_img_allocs),
+            (unsigned long long)atomic_load(&g_diag.desc_sets_alloc));
 
     fprintf(fp, "  \"io\": {\"dma_total\": %llu, \"dma_shader_prefetch\": %llu, \"dma_general_ignored\": %llu, \"vfs_reads\": %llu, \"vfs_preads\": %llu, \"ajm_calls\": %llu, \"imagedec_calls\": %llu},\n",
             (unsigned long long)atomic_load(&g_diag.dma_total),

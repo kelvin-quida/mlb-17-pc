@@ -4,6 +4,7 @@
 #include "gpu/bbgpu_abi.h"
 #include "loader/nid.h"
 
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -18,6 +19,30 @@ typedef enum RuntimeRendererBackend {
     RUNTIME_RENDERER_BBGPU  = 0,
     RUNTIME_RENDERER_NATIVE = 1
 } RuntimeRendererBackend;
+
+typedef void (*BbGpuFlushProfileFn)(const char *out_dir);
+
+typedef struct BbGpuBridgeProfileStats {
+    _Atomic uint64_t mem_is_mapped_calls;
+    _Atomic uint64_t mem_is_mapped_ns;
+    _Atomic uint64_t mem_clamp_calls;
+    _Atomic uint64_t mem_clamp_ns;
+    _Atomic uint64_t mem_region_calls;
+    _Atomic uint64_t mem_region_ns;
+    _Atomic uint64_t mem_write_backing_calls;
+    _Atomic uint64_t mem_write_backing_bytes;
+    _Atomic uint64_t mem_write_backing_ns;
+    _Atomic uint64_t mem_gpu_protect_calls;
+    _Atomic uint64_t mem_gpu_protect_pages;
+    _Atomic uint64_t mem_gpu_protect_revoke_calls;
+    _Atomic uint64_t mem_gpu_protect_revoke_pages;
+    _Atomic uint64_t mem_gpu_protect_ns;
+    _Atomic uint64_t process_time_us_calls;
+    _Atomic uint64_t process_time_counter_calls;
+    _Atomic uint64_t fault_calls;
+    _Atomic uint64_t fault_handled;
+    _Atomic uint64_t fault_ns;
+} BbGpuBridgeProfileStats;
 
 typedef struct BbGpuBridge {
     void *dll_handle;
@@ -34,6 +59,9 @@ typedef struct BbGpuBridge {
     BbGpuOverlayCapturesInputFn overlay_captures_input_fn;
     BbGpuPollPadStateFn poll_pad_state_fn;
     BbGpuFlushPipelineCacheFn flush_pipeline_cache_fn;
+    BbGpuFlushProfileFn flush_profile_fn;
+
+    BbGpuBridgeProfileStats prof;
 
     BbGpuRangeHookFn gpu_on_map;
     BbGpuRangeHookFn gpu_on_unmap;
@@ -82,6 +110,9 @@ bool bbgpu_bridge_overlay_captures_input(BbGpuBridge *br);
 
 /* Returns true once bbgpu's window thread signalled window close. */
 bool bbgpu_bridge_window_closed(const BbGpuBridge *br);
+
+/* Flushes bbgpu internal profiling JSON and bridge/VMem stats into out_dir. */
+void bbgpu_bridge_flush_profile(BbGpuBridge *br, const char *out_dir);
 
 /* Flushes bbgpu's Vulkan pipeline cache and detaches hooks. */
 void bbgpu_bridge_shutdown(BbGpuBridge *br);

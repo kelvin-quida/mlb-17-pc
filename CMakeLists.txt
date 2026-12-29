@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(mlb17_compat VERSION 0.4.1 LANGUAGES C CXX)
+project(mlb17_compat VERSION 0.5.0 LANGUAGES C CXX)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -143,6 +143,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/core/log.c")
         src/core/log.c
         src/core/profiler.c
         src/core/diag.c
+        src/core/cpu_sampler.c
         src/core/tracy_bridge.cpp
         $<$<BOOL:${MLB17_TRACY_ACTIVE}>:${MLB17_TRACY_DIR}/public/TracyClient.cpp>
         $<$<PLATFORM_ID:Windows>:src/core/platform_win.c>

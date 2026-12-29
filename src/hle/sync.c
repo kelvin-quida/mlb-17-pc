@@ -180,7 +180,19 @@ int32_t hle_rwlock_destroy(HleRwLock *rw) {
 
 int32_t hle_rwlock_rdlock(HleRwLock *rw) {
     if (!rw || !rw->initialized) return ORBIS_KERNEL_ERROR_EINVAL;
+    if (plat_rwlock_tryrdlock(&rw->inner)) {
+        if (diag_is_enabled()) {
+            diag_sync_acquire_end((uint64_t)(uintptr_t)rw, DIAG_SYNC_RWLOCK, false, false, 0u);
+        }
+        return ORBIS_OK;
+    }
+    uint64_t dt0 = diag_is_enabled() ? plat_time_ns() : 0u;
+    if (dt0 != 0u) diag_sync_acquire_begin((uint64_t)(uintptr_t)rw, DIAG_SYNC_RWLOCK, NULL);
     plat_rwlock_rdlock(&rw->inner);
+    if (dt0 != 0u) {
+        diag_sync_acquire_end((uint64_t)(uintptr_t)rw, DIAG_SYNC_RWLOCK, true, false,
+                              plat_time_ns() - dt0);
+    }
     return ORBIS_OK;
 }
 
@@ -191,7 +203,19 @@ int32_t hle_rwlock_tryrdlock(HleRwLock *rw) {
 
 int32_t hle_rwlock_wrlock(HleRwLock *rw) {
     if (!rw || !rw->initialized) return ORBIS_KERNEL_ERROR_EINVAL;
-    plat_rwlock_wrlock(&rw->inner);
+    if (plat_rwlock_trywrlock(&rw->inner)) {
+        if (diag_is_enabled()) {
+            diag_sync_acquire_end((uint64_t)(uintptr_t)rw, DIAG_SYNC_RWLOCK, false, false, 0u);
+        }
+    } else {
+        uint64_t dt0 = diag_is_enabled() ? plat_time_ns() : 0u;
+        if (dt0 != 0u) diag_sync_acquire_begin((uint64_t)(uintptr_t)rw, DIAG_SYNC_RWLOCK, NULL);
+        plat_rwlock_wrlock(&rw->inner);
+        if (dt0 != 0u) {
+            diag_sync_acquire_end((uint64_t)(uintptr_t)rw, DIAG_SYNC_RWLOCK, true, false,
+                                  plat_time_ns() - dt0);
+        }
+    }
     atomic_store_explicit((_Atomic uint64_t *)&rw->writer_tid,
                           plat_thread_current_id(), memory_order_release);
     return ORBIS_OK;
@@ -213,6 +237,7 @@ int32_t hle_rwlock_unlock(HleRwLock *rw, bool is_writer) {
                                             memory_order_acquire) == tid);
     if (owns_write) {
         atomic_store_explicit((_Atomic uint64_t *)&rw->writer_tid, 0u, memory_order_release);
+        diag_sync_release((uint64_t)(uintptr_t)rw, DIAG_SYNC_RWLOCK);
         plat_rwlock_wrunlock(&rw->inner);
     } else {
         plat_rwlock_rdunlock(&rw->inner);

@@ -4,6 +4,11 @@
 param(
     [string]$Msys2Root = 'C:\msys64',
     [string]$BuildType = 'RelWithDebInfo',
+    [ValidateSet('ON', 'OFF')] [string]$Lto = 'ON',
+    [ValidateSet('off', 'generate', 'use')] [string]$Pgo = 'off',
+    [string]$PgoDir = '',
+    [switch]$CleanPgo,
+    [switch]$MergePgo,
     [switch]$SkipCopy
 )
 
@@ -19,6 +24,55 @@ if (-not (Test-Path $BashExe)) {
 }
 if (-not (Test-Path (Join-Path $SrcGpu 'CMakeLists.txt'))) {
     throw "bbgpu source not found at $SrcGpu. Run 'git submodule update --init --recursive' first."
+}
+
+$PgoDirArg = ''
+if ($Pgo -ne 'off') {
+    if ([string]::IsNullOrWhiteSpace($PgoDir)) {
+        $WinPgoDir = Join-Path $RepoRoot 'build\pgo'
+    } else {
+        $WinPgoDir = $PgoDir
+    }
+    if (Test-Path $WinPgoDir) {
+        $WinPgoDir = (Resolve-Path $WinPgoDir).Path
+    }
+    # Keep Windows drive format with forward slashes: native Win32 bbgpu.dll writes .profraw via Win32 APIs,
+    # and MSYS2 CMake/Clang/llvm-profdata accept D:/... directly.
+    $WinPgoDirFwd = $WinPgoDir -replace '\\', '/'
+    $ClangBin = Join-Path $Msys2Root 'clang64\bin'
+    $ProfDataExe = Join-Path $ClangBin 'llvm-profdata.exe'
+
+    if ($Pgo -eq 'generate') {
+        New-Item -ItemType Directory -Force -Path $WinPgoDir | Out-Null
+        if ($CleanPgo) {
+            Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $WinPgoDir '*.profraw')
+            Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $WinPgoDir 'merged.profdata')
+            Write-Host "Cleaned existing PGO files in: $WinPgoDir"
+        }
+    } elseif ($Pgo -eq 'use') {
+        if (-not $WinPgoDirFwd.EndsWith('.profdata', [StringComparison]::OrdinalIgnoreCase)) {
+            $MergedPath = Join-Path $WinPgoDir 'merged.profdata'
+            if ($MergePgo -or -not (Test-Path $MergedPath)) {
+                $ProfRawFiles = @(Get-ChildItem -Path $WinPgoDir -Filter '*.profraw' -File -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
+                if ($ProfRawFiles.Count -eq 0) {
+                    throw "No .profraw files found in '$WinPgoDir'. Run a PGO generate training session first."
+                }
+                Write-Host "Merging $($ProfRawFiles.Count) .profraw file(s) into $MergedPath..."
+                & $ProfDataExe merge -output="$MergedPath" @ProfRawFiles
+                if ($LASTEXITCODE -ne 0) {
+                    throw "llvm-profdata merge failed (exit $LASTEXITCODE)"
+                }
+                & $ProfDataExe show --topn=5 "$MergedPath"
+            }
+        } elseif (-not (Test-Path $WinPgoDir)) {
+            throw "PGO profile file not found: '$WinPgoDir'"
+        }
+    }
+
+    $PgoDirArg = "-DBB_PGO_DIR=`"$WinPgoDirFwd`""
+    Write-Host "Building bbgpu.dll: BuildType=$BuildType Lto=$Lto Pgo=$Pgo PgoDir=$WinPgoDirFwd"
+} else {
+    Write-Host "Building bbgpu.dll: BuildType=$BuildType Lto=$Lto Pgo=$Pgo"
 }
 
 $Drive = $RepoRoot.Substring(0, 1).ToLower()
@@ -40,7 +94,7 @@ if [ -d third_party/bbgpu_src/gpu/patches/fsr-vulkan ] && [ -d third_party/bbgpu
 fi
 cmake -S third_party/bbgpu_src/gpu -B build/bbgpu -G Ninja \
     -DCMAKE_BUILD_TYPE=$BuildType \
-    -DBB_PGO=off -DBB_LTO=OFF -DBB_PREFIX_MAP=OFF \
+    -DBB_PGO=$Pgo -DBB_LTO=$Lto $PgoDirArg -DBB_PREFIX_MAP=OFF \
     -DBBGPU_BUILD_DLL=ON -DBBGPU_GPU_ONLY=ON \
     -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
 ninja -C build/bbgpu bbgpu

@@ -1,6 +1,6 @@
-# Installation & Setup Guide — MLB The Show 17 for PC (`v0.4.1`)
+# Installation & Setup Guide — MLB The Show 17 for PC (`v0.5.0`)
 
-Thank you for downloading `mlb17-pc-v0.4.1-win64`! Follow the steps below to install and run *MLB The Show 17* (`CUSA06387`) on Windows 64-bit.
+Thank you for downloading `mlb17-pc-v0.5.0-win64`! Follow the steps below to install and run *MLB The Show 17* (`CUSA06387`) on Windows 64-bit.
 
 ---
 
@@ -24,7 +24,7 @@ Keep all files and subfolders together in the same directory:
 - `SDL3.dll` — required library for windowing, gamepads, and audio (**do not delete or move**)
 - `bbgpu\` — default Vulkan graphics renderer and its runtime DLLs (**keep next to `mlb17-run.exe`**)
 - `README.md` — this installation guide
-- `RELEASE_NOTES.md` — what is new and known limitations in `v0.4.1`
+- `RELEASE_NOTES.md` — what is new and known limitations in `v0.5.0`
 - `LICENSE` & `NOTICE.md` — open-source license and credits
 
 ---
@@ -44,7 +44,7 @@ Keep all files and subfolders together in the same directory:
 
 ## 4. How to Run
 
-1. Open the folder where you extracted `mlb17-pc-v0.4.1-win64`.
+1. Open the folder where you extracted `mlb17-pc-v0.5.0-win64`.
 2. Click the File Explorer address bar, type `powershell`, and press **Enter**.
 3. Run the command below, replacing `C:\path\to\CUSA06387` with the full path to your game folder:
 
@@ -124,7 +124,7 @@ You can use either a **keyboard** or any **SDL3-compatible USB/Bluetooth control
 To verify your download matches the official release, compare the output of:
 
 ```powershell
-Get-FileHash -Algorithm SHA256 "mlb17-pc-v0.4.1-win64.zip"
+Get-FileHash -Algorithm SHA256 "mlb17-pc-v0.5.0-win64.zip"
 ```
 
 with the hash listed in `SHA256SUMS.txt` on the GitHub Release page.

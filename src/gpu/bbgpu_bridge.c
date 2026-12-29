@@ -1,6 +1,8 @@
 #include "gpu/bbgpu_bridge.h"
+#include "core/diag.h"
 #include "core/log.h"
 #include "core/orbis_error.h"
+#include "core/platform.h"
 #include "hle/vfs.h"
 #include "hle/vmem.h"
 #include "runtime/runtime.h"
@@ -71,60 +73,118 @@ static void vmem_invalidate_trampoline(uintptr_t addr, uint64_t size, void *udat
 static int cb_mem_is_mapped(void *udata, uintptr_t addr, uint64_t size) {
     BbGpuBridge *br = (BbGpuBridge *)udata;
     if (!br || !br->rt || size == 0) return 0;
-    if (hle_vmem_is_mapped(&br->rt->vmem, addr, size)) return 1;
-    if (range_in_module(br->rt, addr, size, NULL, NULL)) return 1;
-    return 0;
+    const bool prof = diag_is_enabled();
+    uint64_t seq = prof ? atomic_fetch_add_explicit(&br->prof.mem_is_mapped_calls, 1u, memory_order_relaxed) : 0u;
+    const bool sample_t = prof && ((seq & 63u) == 0u);
+    uint64_t t0 = sample_t ? plat_time_ns() : 0u;
+    int res = 0;
+    if (hle_vmem_is_mapped(&br->rt->vmem, addr, size)) res = 1;
+    else if (range_in_module(br->rt, addr, size, NULL, NULL)) res = 1;
+    if (sample_t) {
+        atomic_fetch_add_explicit(&br->prof.mem_is_mapped_ns, (plat_time_ns() - t0) * 64u, memory_order_relaxed);
+    }
+    return res;
 }
 
 static uint64_t cb_mem_clamp(void *udata, uintptr_t addr, uint64_t size) {
     BbGpuBridge *br = (BbGpuBridge *)udata;
     if (!br || !br->rt || size == 0) return 0u;
+    const bool prof = diag_is_enabled();
+    uint64_t seq = prof ? atomic_fetch_add_explicit(&br->prof.mem_clamp_calls, 1u, memory_order_relaxed) : 0u;
+    const bool sample_t = prof && ((seq & 63u) == 0u);
+    uint64_t t0 = sample_t ? plat_time_ns() : 0u;
     uint64_t n = hle_vmem_clamp(&br->rt->vmem, addr, size);
-    if (n > 0u) return n;
-    uintptr_t ms = 0, me = 0;
-    if (find_module_region(br->rt, addr, &ms, &me) && addr < me) {
-        uint64_t avail = (uint64_t)(me - addr);
-        return (avail < size) ? avail : size;
+    if (n == 0u) {
+        uintptr_t ms = 0, me = 0;
+        if (find_module_region(br->rt, addr, &ms, &me) && addr < me) {
+            uint64_t avail = (uint64_t)(me - addr);
+            n = (avail < size) ? avail : size;
+        }
     }
-    return 0u;
+    if (sample_t) {
+        atomic_fetch_add_explicit(&br->prof.mem_clamp_ns, (plat_time_ns() - t0) * 64u, memory_order_relaxed);
+    }
+    return n;
 }
 
 static int cb_mem_region(void *udata, uintptr_t addr,
                          uintptr_t *out_start, uintptr_t *out_end, int *out_mapped) {
     BbGpuBridge *br = (BbGpuBridge *)udata;
     if (!br || !br->rt || !out_start || !out_end || !out_mapped) return 0;
+    const bool prof = diag_is_enabled();
+    uint64_t seq = prof ? atomic_fetch_add_explicit(&br->prof.mem_region_calls, 1u, memory_order_relaxed) : 0u;
+    const bool sample_t = prof && ((seq & 63u) == 0u);
+    uint64_t t0 = sample_t ? plat_time_ns() : 0u;
+    int res = 0;
 
-    uintptr_t ms = 0, me = 0;
-    if (find_module_region(br->rt, addr, &ms, &me)) {
-        *out_start = ms;
-        *out_end = me;
-        *out_mapped = 1;
-        return 1;
+    VmemManager *vm = &br->rt->vmem;
+    uintptr_t arena_base = (uintptr_t)vm->arena_base;
+    bool in_arena = (vm->arena_base != NULL && addr >= arena_base &&
+                     (uint64_t)(addr - arena_base) < (uint64_t)vm->arena_size);
+    if (in_arena) {
+        uintptr_t vs = 0, ve = 0;
+        bool vmapped = false;
+        if (hle_vmem_region(vm, addr, &vs, &ve, &vmapped)) {
+            *out_start = vs;
+            *out_end = ve;
+            *out_mapped = vmapped ? 1 : 0;
+            res = 1;
+        }
+    } else {
+        uintptr_t ms = 0, me = 0;
+        if (find_module_region(br->rt, addr, &ms, &me)) {
+            *out_start = ms;
+            *out_end = me;
+            *out_mapped = 1;
+            res = 1;
+        } else {
+            uintptr_t vs = 0, ve = 0;
+            bool vmapped = false;
+            if (hle_vmem_region(vm, addr, &vs, &ve, &vmapped)) {
+                *out_start = vs;
+                *out_end = ve;
+                *out_mapped = vmapped ? 1 : 0;
+                res = 1;
+            }
+        }
     }
-
-    uintptr_t vs = 0, ve = 0;
-    bool vmapped = false;
-    if (hle_vmem_region(&br->rt->vmem, addr, &vs, &ve, &vmapped)) {
-        *out_start = vs;
-        *out_end = ve;
-        *out_mapped = vmapped ? 1 : 0;
-        return 1;
+    if (sample_t) {
+        atomic_fetch_add_explicit(&br->prof.mem_region_ns, (plat_time_ns() - t0) * 64u, memory_order_relaxed);
     }
-    return 0;
+    return res;
 }
 
 static int cb_mem_write_backing(void *udata, uintptr_t addr, const void *data, uint64_t size) {
     BbGpuBridge *br = (BbGpuBridge *)udata;
     if (!br || !br->rt) return 0;
-    if (hle_vmem_write_backing(&br->rt->vmem, addr, data, size)) return 1;
-    return 0;
+    const bool prof = diag_is_enabled();
+    uint64_t t0 = prof ? plat_time_ns() : 0u;
+    int res = hle_vmem_write_backing(&br->rt->vmem, addr, data, size) ? 1 : 0;
+    if (prof) {
+        atomic_fetch_add_explicit(&br->prof.mem_write_backing_calls, 1u, memory_order_relaxed);
+        atomic_fetch_add_explicit(&br->prof.mem_write_backing_bytes, size, memory_order_relaxed);
+        atomic_fetch_add_explicit(&br->prof.mem_write_backing_ns, plat_time_ns() - t0, memory_order_relaxed);
+    }
+    return res;
 }
 
 static void cb_mem_gpu_protect(void *udata, uintptr_t addr, uint64_t size,
                                int allow_read, int allow_write) {
     BbGpuBridge *br = (BbGpuBridge *)udata;
     if (!br || !br->rt || size == 0) return;
+    const bool prof = diag_is_enabled();
+    uint64_t t0 = prof ? plat_time_ns() : 0u;
     hle_vmem_gpu_protect(&br->rt->vmem, addr, size, allow_read != 0, allow_write != 0);
+    if (prof) {
+        uint64_t pages = (size + 4095ULL) / 4096ULL;
+        atomic_fetch_add_explicit(&br->prof.mem_gpu_protect_calls, 1u, memory_order_relaxed);
+        atomic_fetch_add_explicit(&br->prof.mem_gpu_protect_pages, pages, memory_order_relaxed);
+        if (!allow_write) {
+            atomic_fetch_add_explicit(&br->prof.mem_gpu_protect_revoke_calls, 1u, memory_order_relaxed);
+            atomic_fetch_add_explicit(&br->prof.mem_gpu_protect_revoke_pages, pages, memory_order_relaxed);
+        }
+        atomic_fetch_add_explicit(&br->prof.mem_gpu_protect_ns, plat_time_ns() - t0, memory_order_relaxed);
+    }
 }
 
 static void cb_mem_set_gpu_hooks(void *udata, BbGpuRangeHookFn on_map,
@@ -144,7 +204,10 @@ static void cb_mem_set_gpu_hooks(void *udata, BbGpuRangeHookFn on_map,
 }
 
 static uint64_t cb_process_time_us(void *udata) {
-    (void)udata;
+    BbGpuBridge *br = (BbGpuBridge *)udata;
+    if (br && diag_is_enabled()) {
+        atomic_fetch_add_explicit(&br->prof.process_time_us_calls, 1u, memory_order_relaxed);
+    }
 #ifdef _WIN32
     static LARGE_INTEGER freq = { { 0, 0 } };
     if (freq.QuadPart == 0) QueryPerformanceFrequency(&freq);
@@ -157,7 +220,10 @@ static uint64_t cb_process_time_us(void *udata) {
 }
 
 static uint64_t cb_process_time_counter(void *udata) {
-    (void)udata;
+    BbGpuBridge *br = (BbGpuBridge *)udata;
+    if (br && diag_is_enabled()) {
+        atomic_fetch_add_explicit(&br->prof.process_time_counter_calls, 1u, memory_order_relaxed);
+    }
 #ifdef _WIN32
     static LARGE_INTEGER freq = { { 0, 0 } };
     if (freq.QuadPart == 0) QueryPerformanceFrequency(&freq);
@@ -350,6 +416,9 @@ bool bbgpu_bridge_load(BbGpuBridge *br,
     LOAD_SYM(flush_pipeline_cache_fn, BbGpuFlushPipelineCacheFn, "bbgpu_flush_pipeline_cache");
     #undef LOAD_SYM
 
+    /* Optional profiling export (backwards-compatible if DLL lacks it). */
+    br->flush_profile_fn = (BbGpuFlushProfileFn)sym_lookup(br->dll_handle, "bbgpu_flush_profile");
+
     br->loaded = true;
     return true;
 #else
@@ -479,7 +548,17 @@ void bbgpu_bridge_notify_module_mapped(BbGpuBridge *br, uintptr_t base, uint64_t
 
 bool bbgpu_bridge_handle_fault(BbGpuBridge *br, void *ep, void *fault_addr) {
     if (!br || !br->initialized || !br->handle_fault_fn) return false;
-    return br->handle_fault_fn(ep, fault_addr) != 0;
+    const bool prof = diag_is_enabled();
+    uint64_t t0 = prof ? plat_time_ns() : 0u;
+    bool handled = br->handle_fault_fn(ep, fault_addr) != 0;
+    if (prof) {
+        atomic_fetch_add_explicit(&br->prof.fault_calls, 1u, memory_order_relaxed);
+        if (handled) {
+            atomic_fetch_add_explicit(&br->prof.fault_handled, 1u, memory_order_relaxed);
+        }
+        atomic_fetch_add_explicit(&br->prof.fault_ns, plat_time_ns() - t0, memory_order_relaxed);
+    }
+    return handled;
 }
 
 bool bbgpu_bridge_poll_pad(BbGpuBridge *br, BbGpuPadState *out) {
@@ -495,6 +574,74 @@ bool bbgpu_bridge_overlay_captures_input(BbGpuBridge *br) {
 
 bool bbgpu_bridge_window_closed(const BbGpuBridge *br) {
     return br ? br->window_closed : false;
+}
+
+void bbgpu_bridge_flush_profile(BbGpuBridge *br, const char *out_dir) {
+    if (!br || !br->initialized) return;
+    const char *dir = (out_dir && out_dir[0]) ? out_dir : diag_get_output_dir();
+    if (!dir || !dir[0]) dir = ".";
+
+    if (br->flush_profile_fn) {
+        br->flush_profile_fn(dir);
+    }
+
+#ifdef _WIN32
+    CreateDirectoryA(dir, NULL);
+#endif
+    char path[700];
+    snprintf(path, sizeof(path), "%s/bbgpu_bridge_stats.json", dir);
+    FILE *fp = fopen(path, "wb");
+    if (!fp) return;
+
+    VmemProfStats vs;
+    memset(&vs, 0, sizeof(vs));
+    if (br->rt) {
+        hle_vmem_get_prof_stats(&br->rt->vmem, &vs);
+    }
+
+    fprintf(fp, "{\n");
+    fprintf(fp, "  \"bridge\": {\n");
+    fprintf(fp, "    \"mem_is_mapped_calls\": %llu,\n", (unsigned long long)atomic_load_explicit(&br->prof.mem_is_mapped_calls, memory_order_relaxed));
+    fprintf(fp, "    \"mem_is_mapped_ms\": %.3f,\n", (double)atomic_load_explicit(&br->prof.mem_is_mapped_ns, memory_order_relaxed) / 1e6);
+    fprintf(fp, "    \"mem_clamp_calls\": %llu,\n", (unsigned long long)atomic_load_explicit(&br->prof.mem_clamp_calls, memory_order_relaxed));
+    fprintf(fp, "    \"mem_clamp_ms\": %.3f,\n", (double)atomic_load_explicit(&br->prof.mem_clamp_ns, memory_order_relaxed) / 1e6);
+    fprintf(fp, "    \"mem_region_calls\": %llu,\n", (unsigned long long)atomic_load_explicit(&br->prof.mem_region_calls, memory_order_relaxed));
+    fprintf(fp, "    \"mem_region_ms\": %.3f,\n", (double)atomic_load_explicit(&br->prof.mem_region_ns, memory_order_relaxed) / 1e6);
+    fprintf(fp, "    \"mem_write_backing_calls\": %llu,\n", (unsigned long long)atomic_load_explicit(&br->prof.mem_write_backing_calls, memory_order_relaxed));
+    fprintf(fp, "    \"mem_write_backing_bytes\": %llu,\n", (unsigned long long)atomic_load_explicit(&br->prof.mem_write_backing_bytes, memory_order_relaxed));
+    fprintf(fp, "    \"mem_write_backing_ms\": %.3f,\n", (double)atomic_load_explicit(&br->prof.mem_write_backing_ns, memory_order_relaxed) / 1e6);
+    fprintf(fp, "    \"mem_gpu_protect_calls\": %llu,\n", (unsigned long long)atomic_load_explicit(&br->prof.mem_gpu_protect_calls, memory_order_relaxed));
+    fprintf(fp, "    \"mem_gpu_protect_pages\": %llu,\n", (unsigned long long)atomic_load_explicit(&br->prof.mem_gpu_protect_pages, memory_order_relaxed));
+    fprintf(fp, "    \"mem_gpu_protect_revoke_calls\": %llu,\n", (unsigned long long)atomic_load_explicit(&br->prof.mem_gpu_protect_revoke_calls, memory_order_relaxed));
+    fprintf(fp, "    \"mem_gpu_protect_revoke_pages\": %llu,\n", (unsigned long long)atomic_load_explicit(&br->prof.mem_gpu_protect_revoke_pages, memory_order_relaxed));
+    fprintf(fp, "    \"mem_gpu_protect_ms\": %.3f,\n", (double)atomic_load_explicit(&br->prof.mem_gpu_protect_ns, memory_order_relaxed) / 1e6);
+    fprintf(fp, "    \"process_time_us_calls\": %llu,\n", (unsigned long long)atomic_load_explicit(&br->prof.process_time_us_calls, memory_order_relaxed));
+    fprintf(fp, "    \"process_time_counter_calls\": %llu,\n", (unsigned long long)atomic_load_explicit(&br->prof.process_time_counter_calls, memory_order_relaxed));
+    fprintf(fp, "    \"fault_calls\": %llu,\n", (unsigned long long)atomic_load_explicit(&br->prof.fault_calls, memory_order_relaxed));
+    fprintf(fp, "    \"fault_handled\": %llu,\n", (unsigned long long)atomic_load_explicit(&br->prof.fault_handled, memory_order_relaxed));
+    fprintf(fp, "    \"fault_ms\": %.3f\n", (double)atomic_load_explicit(&br->prof.fault_ns, memory_order_relaxed) / 1e6);
+    fprintf(fp, "  },\n");
+    fprintf(fp, "  \"vmem\": {\n");
+    fprintf(fp, "    \"mapping_count\": %zu,\n", vs.mapping_count);
+    fprintf(fp, "    \"is_mapped_tls_hits\": %llu,\n", (unsigned long long)vs.is_mapped_tls_hits);
+    fprintf(fp, "    \"is_mapped_lock_misses\": %llu,\n", (unsigned long long)vs.is_mapped_lock_misses);
+    fprintf(fp, "    \"clamp_tls_hits\": %llu,\n", (unsigned long long)vs.clamp_tls_hits);
+    fprintf(fp, "    \"clamp_lock_misses\": %llu,\n", (unsigned long long)vs.clamp_lock_misses);
+    fprintf(fp, "    \"region_tls_hits\": %llu,\n", (unsigned long long)vs.region_tls_hits);
+    fprintf(fp, "    \"region_lock_misses\": %llu,\n", (unsigned long long)vs.region_lock_misses);
+    fprintf(fp, "    \"gpu_protect_fast_hits\": %llu,\n", (unsigned long long)vs.gpu_protect_fast_hits);
+    fprintf(fp, "    \"write_backing_vprot_toggles\": %llu,\n", (unsigned long long)vs.write_backing_vprot_toggles);
+    fprintf(fp, "    \"write_backing_noop_skips\": %llu,\n", (unsigned long long)vs.write_backing_noop_skips);
+    fprintf(fp, "    \"write_backing_fast_hits\": %llu,\n", (unsigned long long)vs.write_backing_fast_hits);
+    fprintf(fp, "    \"fault_gpu_wp_fast_skips\": %llu,\n", (unsigned long long)vs.fault_gpu_wp_fast_skips);
+    fprintf(fp, "    \"gpu_protect_vquery_calls\": %llu,\n", (unsigned long long)vs.gpu_protect_vquery_calls);
+    fprintf(fp, "    \"gpu_protect_vprot_calls\": %llu,\n", (unsigned long long)vs.gpu_protect_vprot_calls);
+    fprintf(fp, "    \"gpu_protect_demand_commits\": %llu,\n", (unsigned long long)vs.gpu_protect_demand_commits);
+    fprintf(fp, "    \"demand_faults\": %llu,\n", (unsigned long long)vs.demand_faults);
+    fprintf(fp, "    \"demand_committed_mib\": %.2f\n", (double)vs.demand_committed_bytes / (1024.0 * 1024.0));
+    fprintf(fp, "  }\n");
+    fprintf(fp, "}\n");
+    fclose(fp);
 }
 
 void bbgpu_bridge_shutdown(BbGpuBridge *br) {

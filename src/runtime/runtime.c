@@ -1,4 +1,5 @@
 #include "runtime/runtime.h"
+#include "core/cpu_sampler.h"
 #include "core/diag.h"
 #include "core/log.h"
 #include "core/orbis_error.h"
@@ -1445,6 +1446,11 @@ static void *watchdog_thread_fn(void *arg) {
         }
         plat_mutex_unlock(&wa->ctx->pm4_dump_lock);
     }
+    cpu_sampler_stop_and_dump();
+    if (wa->ctx->bbgpu) {
+        bbgpu_bridge_flush_profile(wa->ctx->bbgpu, diag_get_output_dir());
+    }
+    diag_flush_outputs();
     if (wa->ctx->bbgpu) {
         bbgpu_bridge_shutdown(wa->ctx->bbgpu);
     }

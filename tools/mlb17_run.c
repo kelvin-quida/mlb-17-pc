@@ -1,4 +1,5 @@
 #include "audio/sdl_audio.h"
+#include "core/cpu_sampler.h"
 #include "core/diag.h"
 #include "core/log.h"
 #include "core/platform.h"
@@ -357,7 +358,8 @@ int main(int argc, char **argv) {
                 "             (env MLB17_UNLOCK_FPS=1 enables --unlock-fps: Immediate present, no VBlank/FPS cap)\n"
                 "Diagnostics: [--profile off|light|full] [--diag-dir <dir>] [--trace-out <path.json>] "
                 "[--diag-interval-ms <ms>] [--vk-validation] [--no-vk-validation] [--vk-gpu-validation] "
-                "[--rdoc-capture-frame <N>] [--rdoc-capture-count <K>]\n",
+                "[--rdoc-capture-frame <N>] [--rdoc-capture-count <K>] "
+                "[--cpu-sample-hz <N>] [--auto-press-ms <ms>]\n",
                 argc > 0 ? argv[0] : "mlb17-run");
         return 2;
     }
@@ -390,6 +392,9 @@ int main(int argc, char **argv) {
     uint64_t auto_press_flip = 0u;
     uint64_t rdoc_capture_frame = 0u;
     uint32_t rdoc_capture_count = 1u;
+    uint32_t cpu_sample_hz = 0u;
+    bool cpu_sample_hz_explicit = false;
+    uint32_t auto_press_ms = 0u;
     VkContextOptions vk_opts = { false, false, false, false };
     DiagConfig diag_cfg;
     diag_config_default(&diag_cfg);
@@ -444,6 +449,11 @@ int main(int argc, char **argv) {
             rdoc_capture_frame = strtoull(argv[++i], NULL, 10);
         } else if (strcmp(argv[i], "--rdoc-capture-count") == 0 && i + 1 < argc) {
             rdoc_capture_count = (uint32_t)strtoul(argv[++i], NULL, 10);
+        } else if (strcmp(argv[i], "--cpu-sample-hz") == 0 && i + 1 < argc) {
+            cpu_sample_hz = (uint32_t)strtoul(argv[++i], NULL, 10);
+            cpu_sample_hz_explicit = true;
+        } else if (strcmp(argv[i], "--auto-press-ms") == 0 && i + 1 < argc) {
+            auto_press_ms = (uint32_t)strtoul(argv[++i], NULL, 10);
         } else if (strcmp(argv[i], "--gpu") == 0) {
             use_gpu = true;
         } else if (strcmp(argv[i], "--window") == 0) {
@@ -477,6 +487,9 @@ int main(int argc, char **argv) {
     }
     diag_cfg.rdoc_anomaly_trigger_fn = on_diag_rdoc_anomaly;
     diag_init(&diag_cfg);
+    if (!cpu_sample_hz_explicit && diag_is_full()) {
+        cpu_sample_hz = 500u;
+    }
     diag_thread_register(use_window ? DIAG_THREAD_HOST_MAIN : DIAG_THREAD_GUEST,
                          use_window ? "host_sdl_main" : "guest_main", 0u);
     MLB17_TRACY_THREAD_NAME(use_window ? "host_sdl_main" : "guest_main");
@@ -571,6 +584,18 @@ int main(int argc, char **argv) {
 
     if (use_bbgpu) {
         set_env_if_unset("BB_MLB_TEMPORAL", "1");
+        if (diag_is_enabled()) {
+            set_env_if_unset("BB_PROFILE_DIR", diag_cfg.output_dir);
+            set_env_if_unset("BB_FRAME_STATS", "1");
+            set_env_if_unset("BB_VRAM_LOG", "1");
+            set_env_if_unset("BB_FAULT_TIMES", "1");
+            set_env_if_unset("BB_WAIT_STATS", "1");
+            if (diag_is_full()) {
+                set_env_if_unset("BB_GPU_PROFILE", "1");
+                set_env_if_unset("BB_DRAW_PHASES", "1");
+                set_env_if_unset("BB_SHADER_PROFILE", "1");
+            }
+        }
         if (!bbgpu_bridge_init(&bbgpu, &rt,
                                "MLB The Show 17 (bbgpu)",
                                "CUSA06387",
@@ -680,6 +705,18 @@ int main(int argc, char **argv) {
                    ? "gameplay unlocked (8192 Hz dt grid), menus/loading/FMV 60 FPS"
                    : "present unlocked only");
     }
+    if (cpu_sample_hz > 0u) {
+        for (size_t i = 0; i < rt.modmgr.module_count; ++i) {
+            const LoadedModule *m = &rt.modmgr.modules[i];
+            if (m->active && m->base_addr != 0 && m->mapped_size != 0) {
+                cpu_sampler_register_guest_module(m->name, m->base_addr, m->mapped_size);
+            }
+        }
+        if (cpu_sampler_start(cpu_sample_hz, diag_cfg.output_dir)) {
+            printf("CPUSampler : active at %u Hz -> %s/cpu_samples.json\n",
+                   cpu_sample_hz, diag_cfg.output_dir);
+        }
+    }
     fflush(stdout);
 
     int rc = 0;
@@ -699,11 +736,14 @@ int main(int argc, char **argv) {
             sdl_audio_destroy(&sdl_audio);
             return 1;
         }
+        uint64_t loop_start_ns = plat_time_ns();
         while (!atomic_load_explicit(&ga.done, memory_order_acquire)) {
             if (bbgpu_bridge_window_closed(&bbgpu)) {
                 fprintf(stderr, "\n[INFO] bbgpu window closed while guest still running; flushing cache and exiting...\n");
-                bbgpu_bridge_shutdown(&bbgpu);
+                cpu_sampler_stop_and_dump();
+                bbgpu_bridge_flush_profile(&bbgpu, diag_cfg.output_dir);
                 diag_flush_outputs();
+                bbgpu_bridge_shutdown(&bbgpu);
                 fflush(stdout);
                 fflush(stderr);
 #ifdef _WIN32
@@ -716,7 +756,17 @@ int main(int argc, char **argv) {
             } else {
                 BbGpuPadState ps;
                 if (bbgpu_bridge_poll_pad(&bbgpu, &ps)) {
-                    hle_pad_set_state(ps.buttons, ps.lx, ps.ly, ps.rx, ps.ry, ps.l2, ps.r2);
+                    uint32_t btns = ps.buttons;
+                    if (auto_press_ms > 0u && btns == 0u) {
+                        uint64_t elapsed_ms = (plat_time_ns() - loop_start_ns) / 1000000ULL;
+                        if (elapsed_ms >= auto_press_ms) {
+                            uint64_t phase = (elapsed_ms - auto_press_ms) % 2500ULL;
+                            if (phase < 200ULL) {
+                                btns |= ORBIS_PAD_BUTTON_CROSS;
+                            }
+                        }
+                    }
+                    hle_pad_set_state(btns, ps.lx, ps.ly, ps.rx, ps.ry, ps.l2, ps.r2);
                 }
             }
             plat_sleep_ns(4000000ULL);
@@ -821,6 +871,10 @@ int main(int argc, char **argv) {
     if (diag_is_enabled()) {
         diag_dump_text_report(stdout);
         diag_flush_outputs();
+    }
+    cpu_sampler_stop_and_dump();
+    if (use_bbgpu) {
+        bbgpu_bridge_flush_profile(&bbgpu, diag_cfg.output_dir);
     }
     diag_shutdown();
 
