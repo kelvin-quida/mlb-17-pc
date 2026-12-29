@@ -4,3 +4,7 @@
 [submodule "third_party/sirit"]
 	path = third_party/sirit
 	url = https://github.com/shadps4-emu/sirit.git
+[submodule "third_party/bbgpu_src"]
+	path = third_party/bbgpu_src
+	url = https://github.com/kelvin-quida/show24-pc.git
+	branch = mlb17

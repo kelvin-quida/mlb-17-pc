@@ -1,5 +1,5 @@
-# Reproducible build script for ChronoRixun/show24-pc bbgpu.dll (GPU-only C-ABI DLL)
-# Tested against show24-local commit: 3ee2c12decc7e6c538e48597e7f70c21694c8b5b
+# Reproducible build script for bbgpu.dll (GPU-only C-ABI DLL)
+# Source is tracked as the third_party/bbgpu_src submodule (kelvin-quida/show24-pc, branch mlb17).
 # Requires MSYS2 CLANG64 installed at C:\msys64 (or override via -Msys2Root).
 param(
     [string]$Msys2Root = 'C:\msys64',
@@ -18,7 +18,7 @@ if (-not (Test-Path $BashExe)) {
     throw "MSYS2 bash not found at $BashExe. Install MSYS2: winget install MSYS2.MSYS2"
 }
 if (-not (Test-Path (Join-Path $SrcGpu 'CMakeLists.txt'))) {
-    throw "bbgpu source not found at $SrcGpu. Clone ChronoRixun/show24-pc (show24-local) into third_party\bbgpu_src first."
+    throw "bbgpu source not found at $SrcGpu. Run 'git submodule update --init --recursive' first."
 }
 
 $Drive = $RepoRoot.Substring(0, 1).ToLower()
@@ -30,6 +30,14 @@ set -euo pipefail
 export MSYSTEM=CLANG64
 export PATH="/clang64/bin:/usr/bin:/bin"
 cd "$PosixRoot"
+if [ -d third_party/bbgpu_src/gpu/patches/fsr-vulkan ] && [ -d third_party/bbgpu_src/gpu/third_party/fsr-vulkan ]; then
+    for p in third_party/bbgpu_src/gpu/patches/fsr-vulkan/*.patch; do
+        [ -f "`$p" ] || continue
+        if git -C third_party/bbgpu_src/gpu/third_party/fsr-vulkan apply --check "$PosixRoot/`$p" 2>/dev/null; then
+            git -C third_party/bbgpu_src/gpu/third_party/fsr-vulkan apply "$PosixRoot/`$p"
+        fi
+    done
+fi
 cmake -S third_party/bbgpu_src/gpu -B build/bbgpu -G Ninja \
     -DCMAKE_BUILD_TYPE=$BuildType \
     -DBB_PGO=off -DBB_LTO=OFF -DBB_PREFIX_MAP=OFF \
