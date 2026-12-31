@@ -48,7 +48,7 @@ If `launcher/assets/background.jpg` is present at build time, it is embedded int
 | Unlock FPS | `--unlock-fps` (gameplay unlocked on 8192 Hz dt grid; menus/FMV stay at 60 FPS) |
 | Fullscreen | `BB_FULLSCREEN=1` or `0` |
 | Resolution | `BB_OUTPUT_RES=WxH` and `BB_WINDOW_SIZE=WxH` (`1280x720`, `1920x1080`, `2560x1440`, `3840x2160`) |
-| Upscaler | `BB_UPSCALER=off|fsr3|fsr4|fsr4_lite|fsr1|taa` (unset for `Auto`, respecting in-game `bbport.ini`; optional FSR 4 and FSR 4.1.2 Lite shaders can be downloaded directly inside **Settings → FSR 4 Neural Upscalers**, automatically prompted on **PLAY**, or via `--prepare --install-fsr4-lite --install-fsr4`. Falls back automatically to FSR 3.1 otherwise) |
+| Upscaler | `BB_UPSCALER=off|fsr3|fsr4|fsr4_lite|fsr1|taa` (unset for `Auto`, respecting in-game `bbport.ini`; `FSR 4` and `FSR 4 Lite` pills stay disabled until shaders are installed. Download them directly inside **Settings → FSR 4 Neural Upscalers** — stored persistently in `%APPDATA%\MLB17Launcher\` so they survive updates — or place them inside `bbgpu\` / `mlb17_userdata\`) |
 | Quality | `BB_UPSCALE_PRESET=0..4` (Native AA, Quality, Balanced, Performance, Ultra Performance; passed when `FSR 3.1`, `FSR 4`, `FSR 4 Lite`, or `FSR 1` is selected) |
 | PS4 Pro | `Auto | Off | On` → `BB_NEO_MODE=1` or `0` (`Auto` enables PS4 Pro only for native 1440p/4K with Upscaler `Off`; upscaled modes run on PS4 Base 1080p for automatic HDR upscale + native high-res UI) |
 | PS4 Pro display lock | `BB_NEO_DISPLAY_HEIGHT=1080|1440|2160` (automatically emitted when PS4 Pro is active to lock `eboot.bin`'s internal display mode to the selected resolution) |

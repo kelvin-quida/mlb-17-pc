@@ -1,6 +1,6 @@
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     cmake_minimum_required(VERSION 3.24)
-    project(MLB17Launcher VERSION 1.1.0 LANGUAGES C CXX)
+    project(MLB17Launcher VERSION 1.1.1 LANGUAGES C CXX)
 endif()
 
 set(CMAKE_CXX_STANDARD 20)

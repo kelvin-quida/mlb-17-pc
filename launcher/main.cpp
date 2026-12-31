@@ -59,7 +59,7 @@ using std::min;
 
 using namespace Gdiplus;
 
-static const wchar_t* kLauncherVersion = L"1.1.0";
+static const wchar_t* kLauncherVersion = L"1.1.1";
 static const wchar_t* kTitleId = L"CUSA06387";
 
 // ---------------------------------------------------------------------------
@@ -154,6 +154,8 @@ struct State {
     bool hasBbgpu = false;
     bool hasFsr4 = false;
     bool hasFsr4Lite = false;
+    std::wstring resolvedFsr4Dir;
+    std::wstring resolvedFsr4LiteDir;
     std::wstring normalizedGameDir;
     std::vector<Check> checks;
     bool ready = false;
@@ -660,16 +662,56 @@ static bool IsValidPs4Eboot(const std::wstring& path) {
     return isElf || isFself;
 }
 
-static std::wstring Fsr4BaseDir() {
+static std::wstring Fsr4InstallDir() { return Join(SettingsDir(), L"fsr4_shaders"); }
+static std::wstring Fsr4LiteInstallDir() { return Join(SettingsDir(), L"fsr4_lite_shaders"); }
+
+static std::wstring ResolveFsr4Dir() {
+    std::vector<std::wstring> cands;
     if (!g.runtimeDir.empty()) {
-        std::wstring bb = Join(g.runtimeDir, L"bbgpu");
-        if (DirExists(bb)) return bb;
+        cands.push_back(Join(g.runtimeDir, L"bbgpu\\fsr4_shaders"));
+        cands.push_back(Join(g.runtimeDir, L"fsr4_shaders"));
     }
-    if (!g.userDataDir.empty()) return g.userDataDir;
-    return Join(SelfDir(), L"bbgpu");
+    if (!g.userDataDir.empty()) {
+        cands.push_back(Join(g.userDataDir, L"fsr4_shaders"));
+    }
+    cands.push_back(Fsr4InstallDir());
+    for (const auto& c : cands) {
+        if (fsr4::IsFsr4Installed(c)) return Absolute(c);
+    }
+    return L"";
 }
-static std::wstring Fsr4Dir() { return Join(Fsr4BaseDir(), L"fsr4_shaders"); }
-static std::wstring Fsr4LiteDir() { return Join(Fsr4BaseDir(), L"fsr4_lite_shaders"); }
+
+static std::wstring ResolveFsr4LiteDir() {
+    std::vector<std::wstring> cands;
+    if (!g.runtimeDir.empty()) {
+        cands.push_back(Join(g.runtimeDir, L"bbgpu\\fsr4_lite_shaders"));
+        cands.push_back(Join(g.runtimeDir, L"fsr4_lite_shaders"));
+    }
+    if (!g.userDataDir.empty()) {
+        cands.push_back(Join(g.userDataDir, L"fsr4_lite_shaders"));
+    }
+    cands.push_back(Fsr4LiteInstallDir());
+    for (const auto& c : cands) {
+        if (fsr4::IsFsr4LiteInstalled(c)) return Absolute(c);
+    }
+    return L"";
+}
+
+static bool UpscalerAvailable(int idx) {
+    if (idx == 3) return g.hasFsr4;
+    if (idx == 4) return g.hasFsr4Lite;
+    return true;
+}
+
+static void RefreshFsr4Status() {
+    g.resolvedFsr4Dir = ResolveFsr4Dir();
+    g.resolvedFsr4LiteDir = ResolveFsr4LiteDir();
+    g.hasFsr4 = !g.resolvedFsr4Dir.empty();
+    g.hasFsr4Lite = !g.resolvedFsr4LiteDir.empty();
+    if (!UpscalerAvailable(g.upscalerIdx)) {
+        g.upscalerIdx = 2; // fall back to FSR 3.1 in memory without clobbering launcher.ini
+    }
+}
 
 static void Validate() {
     g.checks.clear();
@@ -677,8 +719,7 @@ static void Validate() {
     auto add = [](Level lv, std::wstring text) { g.checks.push_back({lv, std::move(text)}); };
 
     FindRuntime();
-    g.hasFsr4 = fsr4::IsFsr4Installed(Fsr4Dir());
-    g.hasFsr4Lite = fsr4::IsFsr4LiteInstalled(Fsr4LiteDir());
+    RefreshFsr4Status();
     if (g.runtimeExe.empty()) {
         add(L_FAIL, L"mlb17-run.exe not found. Place the launcher next to it.");
     } else {
@@ -865,7 +906,7 @@ static void StartFsr4Install(int target, bool launchAfter) {
     g.message.clear();
     InvalidateRect(g.hwnd, nullptr, FALSE);
 
-    std::wstring dest = (target == 1) ? Fsr4LiteDir() : Fsr4Dir();
+    std::wstring dest = (target == 1) ? Fsr4LiteInstallDir() : Fsr4InstallDir();
     HWND hwnd = g.hwnd;
     std::thread([target, dest, hwnd]() {
         auto onProg = [&](float p, const std::wstring& status) {
@@ -990,10 +1031,10 @@ static void Launch() {
         }
     }
     if (g.hasFsr4) {
-        setv(L"BB_FSR4_DIR", Fsr4Dir());
+        setv(L"BB_FSR4_DIR", g.resolvedFsr4Dir);
     }
     if (g.hasFsr4Lite) {
-        setv(L"BB_FSR4_LITE_DIR", Fsr4LiteDir());
+        setv(L"BB_FSR4_LITE_DIR", g.resolvedFsr4LiteDir);
     }
 
     std::wstring envBlock;
@@ -1390,7 +1431,7 @@ static void PaintSettings(Graphics& gr) {
             Text(gr, g.message, RectF(m + 18.0f, py - 3.0f, lw - 36.0f, 20.0f),
                  10.5f, mc, true, StringAlignmentNear, true, false, StringAlignmentCenter);
         } else {
-            Text(gr, L"Optional AMD shaders downloaded locally into bbgpu\\. Falls back to FSR 3.1 if omitted.",
+            Text(gr, L"Download to unlock FSR 4 / FSR 4 Lite above. Saved in %APPDATA%\\MLB17Launcher.",
                  RectF(m + 18.0f, py - 2.0f, lw - 36.0f, 18.0f), 10.5f, cMuted);
         }
     }
@@ -1443,12 +1484,14 @@ static void PaintSettings(Graphics& gr) {
         float px = rx + rw - 18.0f - total;
         for (int i = 0; i < kUpscalerCount; i++) {
             RectF pr(px, gy + 4.0f, kUpW[i], 28.0f);
-            bool sel = g.upscalerIdx == i;
-            bool hot = g.hover == ID_UP0 + i;
-            FillRR(gr, pr, 7.0f, sel ? cAccent : hot ? cBtnHi : cBtn);
+            bool avail = UpscalerAvailable(i);
+            bool sel = avail && g.upscalerIdx == i;
+            bool hot = avail && g.hover == ID_UP0 + i;
+            FillRR(gr, pr, 7.0f, !avail ? cField : sel ? cAccent : hot ? cBtnHi : cBtn);
             StrokeRR(gr, pr, 7.0f, sel ? cAccentHi : cBorder);
-            Text(gr, kUpscalerLabel[i], pr, 11.0f, cText, sel, StringAlignmentCenter, false, false, StringAlignmentCenter);
-            AddHit(pr, ID_UP0 + i);
+            Text(gr, kUpscalerLabel[i], pr, 11.0f, avail ? cText : cMuted, sel,
+                 StringAlignmentCenter, false, false, StringAlignmentCenter);
+            if (avail) AddHit(pr, ID_UP0 + i);
             px += kUpW[i] + gap;
         }
     }
@@ -1659,8 +1702,11 @@ static void OnClick(int id) {
                 g.resIdx = id - ID_RES0;
                 SaveSettings();
             } else if (id >= ID_UP0 && id < ID_UP0 + kUpscalerCount) {
-                g.upscalerIdx = id - ID_UP0;
-                SaveSettings();
+                int idx = id - ID_UP0;
+                if (UpscalerAvailable(idx)) {
+                    g.upscalerIdx = idx;
+                    SaveSettings();
+                }
             } else if (id >= ID_PRESET0 && id < ID_PRESET0 + kPresetCount) {
                 g.presetIdx = id - ID_PRESET0;
                 SaveSettings();
@@ -1757,8 +1803,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (payload) {
                 g.installingFsr4 = false;
                 g.installTarget = 0;
-                g.hasFsr4 = fsr4::IsFsr4Installed(Fsr4Dir());
-                g.hasFsr4Lite = fsr4::IsFsr4LiteInstalled(Fsr4LiteDir());
+                RefreshFsr4Status();
                 if (payload->ok) {
                     const wchar_t* label = (payload->target == 1) ? L"FSR 4.1.2 Lite" : L"FSR 4 (v07)";
                     SetMessage(L_OK, std::wstring(label) + L" installed and ready.", true);
@@ -1816,8 +1861,7 @@ static void WriteDoneMarker(const std::wstring& outDir) {
 static int RunPrepareCli(bool isPrepare, bool doLite, bool doV07, bool force, const std::wstring& outDirArg) {
     std::wstring baseDir = outDirArg;
     if (baseDir.empty()) {
-        FindRuntime();
-        baseDir = Fsr4BaseDir();
+        baseDir = SettingsDir();
     }
     baseDir = Absolute(baseDir);
     EnsureDirTree(baseDir);

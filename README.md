@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/kelvin-quida/mlb-17-pc/releases/tag/v0.6.1"><img src="https://img.shields.io/badge/Release-v0.6.1-blue" alt="Release v0.6.1" /></a>
+  <a href="https://github.com/kelvin-quida/mlb-17-pc/releases/tag/v0.6.2"><img src="https://img.shields.io/badge/Release-v0.6.2-blue" alt="Release v0.6.2" /></a>
   <img src="https://img.shields.io/badge/Platform-Windows%20x64-0078D6" alt="Windows x64" />
   <img src="https://img.shields.io/badge/Method-Native%20x86--64-informational" alt="Native x86-64 execution" />
   <img src="https://img.shields.io/badge/Graphics-Vulkan%201.3-blueviolet" alt="Vulkan 1.3" />
@@ -46,7 +46,7 @@
 
 ## Project Status
 
-**Current release · [v0.6.1](docs/RELEASE_NOTES_v0.6.1.md)**
+**Current release · [v0.6.2](docs/RELEASE_NOTES_v0.6.2.md)**
 
 | Area | Status | Summary |
 | --- | --- | --- |
@@ -98,7 +98,7 @@ The performance reference system uses an AMD Ryzen 5 5600G and an AMD Radeon RX 
 
 ## Installation & Quick Start
 
-1. Download **`mlb17-pc-v0.6.1-win64.zip`** from [GitHub Releases](https://github.com/kelvin-quida/mlb-17-pc/releases).
+1. Download **`mlb17-pc-v0.6.2-win64.zip`** from [GitHub Releases](https://github.com/kelvin-quida/mlb-17-pc/releases).
 2. Extract the entire archive to a writable folder. Keep **`SDL3.dll`** and the **`bbgpu\`** subfolder next to **`mlb17-run.exe`** and **`MLB17Launcher.exe`**.
 3. Locate your extracted **`CUSA06387`** folder. It should contain `eboot.bin`, `sce_sys\param.sfo`, `sce_module\libc.prx`, `sce_module\libSceFios2.prx`, and `PS4\ffmpeg.prx`.
 
@@ -148,7 +148,7 @@ The default **bbgpu** renderer supports output resolutions from **720p to 4K**, 
 | Worst walk-up transition spikes | Up to 570.5 ms | ~233–281 ms |
 | Texture cache evictions in measured runs | 2,956–3,031 | 0 |
 
-These measurements use **bbgpu**, a Ryzen 5 5600G, and a Radeon RX 6650 XT. See the [v0.5.0 release notes](docs/RELEASE_NOTES_v0.5.0.md), [v0.6.0 release notes](docs/RELEASE_NOTES_v0.6.0.md), [v0.6.1 release notes](docs/RELEASE_NOTES_v0.6.1.md), and [profiling report](docs/PROFILING_REPORT_v0.4.1.md).
+These measurements use **bbgpu**, a Ryzen 5 5600G, and a Radeon RX 6650 XT. See the [v0.5.0 release notes](docs/RELEASE_NOTES_v0.5.0.md), [v0.6.0 release notes](docs/RELEASE_NOTES_v0.6.0.md), [v0.6.1 release notes](docs/RELEASE_NOTES_v0.6.1.md), [v0.6.2 release notes](docs/RELEASE_NOTES_v0.6.2.md), and [profiling report](docs/PROFILING_REPORT_v0.4.1.md).
 
 ## Controls
 
@@ -192,7 +192,7 @@ Both `mlb17-run.exe` and `MLB17Launcher.exe` build into `build\windows-prod\`. U
 To assemble a Windows ZIP and SHA-256 checksum in `dist\`, run:
 
 ~~~powershell
-.\tools\package_dist.ps1 -Version 0.6.1 -Build
+.\tools\package_dist.ps1 -Version 0.6.2 -Build
 ~~~
 
 ### Repository layout
@@ -233,7 +233,7 @@ To assemble a Windows ZIP and SHA-256 checksum in `dist\`, run:
 Include the project version, renderer, CPU and GPU, driver version, game mode or stadium, and reproduction steps when reporting a problem. For a crash or performance issue, attach the relevant logs or a profiling summary. See [GitHub Issues](https://github.com/kelvin-quida/mlb-17-pc/issues) and the [diagnostics guide](docs/COMPATIBILITY_PROFILING_AND_DIAGNOSTICS.md).
 
 - [Architecture and technical audit](docs/ARCHITECTURE_AND_AUDIT.md)
-- [Release notes v0.6.1](docs/RELEASE_NOTES_v0.6.1.md) · [v0.6.0](docs/RELEASE_NOTES_v0.6.0.md) · [v0.5.0](docs/RELEASE_NOTES_v0.5.0.md) · [v0.4.1](docs/RELEASE_NOTES_v0.4.1.md) · [v0.4.0](docs/RELEASE_NOTES_v0.4.0.md) · [v0.3.0](docs/RELEASE_NOTES_v0.3.0.md) · [v0.2.0](docs/RELEASE_NOTES_v0.2.0.md) · [v0.1.0](docs/RELEASE_NOTES_v0.1.0.md)
+- [Release notes v0.6.2](docs/RELEASE_NOTES_v0.6.2.md) · [v0.6.1](docs/RELEASE_NOTES_v0.6.1.md) · [v0.6.0](docs/RELEASE_NOTES_v0.6.0.md) · [v0.5.0](docs/RELEASE_NOTES_v0.5.0.md) · [v0.4.1](docs/RELEASE_NOTES_v0.4.1.md) · [v0.4.0](docs/RELEASE_NOTES_v0.4.0.md) · [v0.3.0](docs/RELEASE_NOTES_v0.3.0.md) · [v0.2.0](docs/RELEASE_NOTES_v0.2.0.md) · [v0.1.0](docs/RELEASE_NOTES_v0.1.0.md)
 
 ## Credits & Acknowledgments
 
