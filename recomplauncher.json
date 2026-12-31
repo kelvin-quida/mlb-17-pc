@@ -36,9 +36,51 @@
       "0"
     ],
     "env": {
-      "BB_CONFIG": "{data}/bbport.ini"
+      "BB_CONFIG": "{data}/bbport.ini",
+      "BB_FSR4_DIR": "{data}/fsr4_shaders",
+      "BB_FSR4_LITE_DIR": "{data}/fsr4_lite_shaders"
     },
     "opens": "game"
+  },
+  "prepare": {
+    "program": [
+      "MLB17Launcher.exe"
+    ],
+    "args": [
+      "--prepare",
+      "--out-dir",
+      "{data}"
+    ],
+    "label": "Installing optional FSR 4 shaders",
+    "done": [
+      "{data}/fsr4_setup.done"
+    ],
+    "options": [
+      {
+        "id": "fsr4_lite",
+        "label": "Download AMD FSR 4.1.2 Lite shaders (~35 MB)",
+        "note": "Compact 12-pass INT8 neural upscaler extracted directly from AMD FidelityFX SDK v2.4.0. Recommended for RDNA 2/3 & Vulkan 1.3 GPUs.",
+        "args": [
+          "--install-fsr4-lite"
+        ],
+        "license": {
+          "name": "AMD FidelityFX SDK License",
+          "url": "https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/blob/v2.4.0/Kits/FidelityFX/docs/license.md"
+        }
+      },
+      {
+        "id": "fsr4_v07",
+        "label": "Download AMD FSR 4 (v07) shaders (~29 MB)",
+        "note": "Full INT8 neural upscaler compiled from AMD MIT-licensed FSR 4 source (via FireBurn/Q2RTX).",
+        "args": [
+          "--install-fsr4"
+        ],
+        "license": {
+          "name": "MIT License (FSR 4 v07)",
+          "url": "https://github.com/FireBurn/Q2RTX/blob/ae8d628fae208813172446d1e49ed94150b04658/baseq2/fsr4_shaders/LICENSE-FSR4-v07.txt"
+        }
+      }
+    ]
   },
   "saves": [
     "{data}/savedata0",

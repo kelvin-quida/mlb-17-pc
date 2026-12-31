@@ -34,6 +34,7 @@
 #include <algorithm>
 using std::max;
 using std::min;
+#include <atomic>
 #include <cctype>
 #include <cmath>
 #include <cstdio>
@@ -41,7 +42,9 @@ using std::min;
 #include <cstring>
 #include <cwctype>
 #include <map>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <windows.h>
@@ -52,9 +55,11 @@ using std::min;
 #include <dwmapi.h>
 #include <gdiplus.h>
 
+#include "fsr4_installer.h"
+
 using namespace Gdiplus;
 
-static const wchar_t* kLauncherVersion = L"1.0.0";
+static const wchar_t* kLauncherVersion = L"1.1.0";
 static const wchar_t* kTitleId = L"CUSA06387";
 
 // ---------------------------------------------------------------------------
@@ -99,6 +104,9 @@ enum HitId {
     ID_LOG,
     ID_TAB_PLAY,
     ID_TAB_SET,
+    ID_DL_FSR4_LITE,
+    ID_DL_FSR4,
+    ID_CANCEL_DL,
 };
 
 static const int kResCount = 4;
@@ -144,9 +152,20 @@ struct State {
     std::wstring runtimeVersion;
     bool hasSdl3 = false;
     bool hasBbgpu = false;
+    bool hasFsr4 = false;
+    bool hasFsr4Lite = false;
     std::wstring normalizedGameDir;
     std::vector<Check> checks;
     bool ready = false;
+
+    // FSR 4 on-demand installer
+    bool installingFsr4 = false;
+    int installTarget = 0; // 0 = none, 1 = lite, 2 = v07
+    float installProgress = 0.0f;
+    std::wstring installStatus;
+    std::atomic<bool> installCancel{false};
+    bool launchAfterInstall = false;
+    std::mutex installMtx;
 
     // runtime
     bool running = false;
@@ -168,6 +187,8 @@ static const int kW = 1040;
 static const int kH = 660;
 static const float kBar = 56.0f;
 static const UINT WM_GAME_EXIT = WM_APP + 1;
+static const UINT WM_FSR4_PROGRESS = WM_APP + 2;
+static const UINT WM_FSR4_DONE = WM_APP + 3;
 
 // ---------------------------------------------------------------------------
 // Small file helpers
@@ -229,6 +250,13 @@ static std::wstring FromUtf8(const std::string& s) {
     std::wstring w(n, 0);
     MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), &w[0], n);
     return w;
+}
+static std::string ToUtf8(const std::wstring& w) {
+    if (w.empty()) return "";
+    int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), nullptr, 0, nullptr, nullptr);
+    std::string s(n, 0);
+    WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), &s[0], n, nullptr, nullptr);
+    return s;
 }
 static std::wstring SysError(DWORD e) {
     wchar_t* buf = nullptr;
@@ -632,12 +660,25 @@ static bool IsValidPs4Eboot(const std::wstring& path) {
     return isElf || isFself;
 }
 
+static std::wstring Fsr4BaseDir() {
+    if (!g.runtimeDir.empty()) {
+        std::wstring bb = Join(g.runtimeDir, L"bbgpu");
+        if (DirExists(bb)) return bb;
+    }
+    if (!g.userDataDir.empty()) return g.userDataDir;
+    return Join(SelfDir(), L"bbgpu");
+}
+static std::wstring Fsr4Dir() { return Join(Fsr4BaseDir(), L"fsr4_shaders"); }
+static std::wstring Fsr4LiteDir() { return Join(Fsr4BaseDir(), L"fsr4_lite_shaders"); }
+
 static void Validate() {
     g.checks.clear();
     g.normalizedGameDir.clear();
     auto add = [](Level lv, std::wstring text) { g.checks.push_back({lv, std::move(text)}); };
 
     FindRuntime();
+    g.hasFsr4 = fsr4::IsFsr4Installed(Fsr4Dir());
+    g.hasFsr4Lite = fsr4::IsFsr4LiteInstalled(Fsr4LiteDir());
     if (g.runtimeExe.empty()) {
         add(L_FAIL, L"mlb17-run.exe not found. Place the launcher next to it.");
     } else {
@@ -803,12 +844,86 @@ static void EnsureDirTree(const std::wstring& dir) {
     SHCreateDirectoryExW(nullptr, dir.c_str(), nullptr);
 }
 
+struct Fsr4DonePayload {
+    bool ok = false;
+    int target = 0;
+    std::wstring error;
+};
+
+static void StartFsr4Install(int target, bool launchAfter) {
+    if (g.installingFsr4) return;
+    g.installingFsr4 = true;
+    g.installTarget = target;
+    g.installProgress = 0.0f;
+    g.installCancel.store(false, std::memory_order_relaxed);
+    g.launchAfterInstall = launchAfter;
+    {
+        std::lock_guard<std::mutex> lk(g.installMtx);
+        g.installStatus = (target == 1) ? L"Starting FSR 4.1.2 Lite download..."
+                                        : L"Starting FSR 4 (v07) download...";
+    }
+    g.message.clear();
+    InvalidateRect(g.hwnd, nullptr, FALSE);
+
+    std::wstring dest = (target == 1) ? Fsr4LiteDir() : Fsr4Dir();
+    HWND hwnd = g.hwnd;
+    std::thread([target, dest, hwnd]() {
+        auto onProg = [&](float p, const std::wstring& status) {
+            {
+                std::lock_guard<std::mutex> lk(g.installMtx);
+                g.installProgress = p;
+                g.installStatus = status;
+            }
+            if (hwnd) PostMessageW(hwnd, WM_FSR4_PROGRESS, 0, 0);
+        };
+        fsr4::InstallResult r = (target == 1)
+                                    ? fsr4::InstallFsr4Lite(dest, onProg, &g.installCancel)
+                                    : fsr4::InstallFsr4V07(dest, onProg, &g.installCancel);
+        auto* payload = new Fsr4DonePayload{r.ok, target, r.error};
+        if (hwnd) {
+            PostMessageW(hwnd, WM_FSR4_DONE, 0, reinterpret_cast<LPARAM>(payload));
+        } else {
+            delete payload;
+        }
+    }).detach();
+}
+
 static void Launch() {
-    if (g.running) return;
+    if (g.running || g.installingFsr4) return;
     Validate();
     if (!g.ready) {
         SetMessage(L_FAIL, L"Cannot launch: the installation is not valid. Check Settings for details.");
         return;
+    }
+
+    if (g.hasBbgpu && g.upscalerIdx == 3 && !g.hasFsr4) {
+        int ans = MessageBoxW(
+            g.hwnd,
+            L"FSR 4 (v07) shaders are not installed yet (~29 MB).\n\n"
+            L"Download them now before launching?\n"
+            L"(Choose No to launch anyway and fall back to FSR 3.1.)",
+            L"MLB 17 PC Launcher — FSR 4",
+            MB_YESNOCANCEL | MB_ICONQUESTION);
+        if (ans == IDCANCEL) return;
+        if (ans == IDYES) {
+            g.tab = 1;
+            StartFsr4Install(2, true);
+            return;
+        }
+    } else if (g.hasBbgpu && g.upscalerIdx == 4 && !g.hasFsr4Lite) {
+        int ans = MessageBoxW(
+            g.hwnd,
+            L"FSR 4.1.2 Lite shaders are not installed yet (~35 MB).\n\n"
+            L"Download them directly from AMD FidelityFX SDK v2.4.0 now?\n"
+            L"(Choose No to launch anyway and fall back to FSR 3.1.)",
+            L"MLB 17 PC Launcher — FSR 4.1.2 Lite",
+            MB_YESNOCANCEL | MB_ICONQUESTION);
+        if (ans == IDCANCEL) return;
+        if (ans == IDYES) {
+            g.tab = 1;
+            StartFsr4Install(1, true);
+            return;
+        }
     }
 
     // Build inherited environment block with case-insensitive overrides.
@@ -873,6 +988,12 @@ static void Launch() {
         if (PresetEditable()) {
             setv(L"BB_UPSCALE_PRESET", std::to_wstring(g.presetIdx));
         }
+    }
+    if (g.hasFsr4) {
+        setv(L"BB_FSR4_DIR", Fsr4Dir());
+    }
+    if (g.hasFsr4Lite) {
+        setv(L"BB_FSR4_LITE_DIR", Fsr4LiteDir());
     }
 
     std::wstring envBlock;
@@ -1151,7 +1272,11 @@ static void PaintPlay(Graphics& gr, int pw, int ph) {
 
     Level lv = g.ready ? L_OK : L_FAIL;
     std::wstring st = g.ready ? L"Ready to play \u2014 installation verified." : FirstProblem();
-    if (!g.message.empty() && !g.messageInSettings) {
+    if (g.installingFsr4) {
+        std::lock_guard<std::mutex> lk(g.installMtx);
+        st = g.installStatus;
+        lv = L_WARN;
+    } else if (!g.message.empty() && !g.messageInSettings) {
         st = g.message;
         lv = g.messageLevel;
     }
@@ -1159,7 +1284,9 @@ static void PaintPlay(Graphics& gr, int pw, int ph) {
     Text(gr, st, RectF(m, kH - 58.0f, 620.0f, 46.0f), 12.0f, col, true, StringAlignmentNear, false, true);
 
     float by = kH - 86.0f;
-    PlayButton(gr, RectF(kW - m - 196.0f, by, 196.0f, 46.0f), g.running ? L"RUNNING..." : L"PLAY", g.ready && !g.running);
+    const wchar_t* playLbl = g.installingFsr4 ? L"DOWNLOADING..." : g.running ? L"RUNNING..." : L"PLAY";
+    PlayButton(gr, RectF(kW - m - 196.0f, by, 196.0f, 46.0f), playLbl,
+               g.ready && !g.running && !g.installingFsr4);
     Button(gr, RectF(kW - m - 196.0f - 148.0f, by, 138.0f, 46.0f), L"Game Folder...", ID_DIR);
     if (g.haveLog && !g.running) {
         RectF lr(kW - m - 196.0f, by - 26.0f, 196.0f, 20.0f);
@@ -1211,9 +1338,61 @@ static void PaintSettings(Graphics& gr) {
         ly += 25.0f;
     }
 
-    if (!g.message.empty() && g.messageInSettings) {
-        Color mc = g.messageLevel == L_FAIL ? cFail : g.messageLevel == L_WARN ? cWarn : cOk;
-        Text(gr, g.message, RectF(m, c2.GetBottom() + 12.0f, lw, 60.0f), 12.0f, mc, true, StringAlignmentNear, false, true);
+    // FSR 4 Neural Upscalers (on-demand download, zero Python/SDK required)
+    RectF cFsr4(m, c2.GetBottom() + 12.0f, lw, 144.0f);
+    Card(gr, cFsr4, L"FSR 4 NEURAL UPSCALERS");
+    {
+        auto drawRow = [&](float ry, const wchar_t* title, const wchar_t* sub,
+                           bool installed, int targetId, int dlHitId) {
+            Text(gr, title, RectF(m + 18.0f, ry, 260.0f, 18.0f), 12.5f, cText, true);
+            Text(gr, sub, RectF(m + 18.0f, ry + 17.0f, 300.0f, 15.0f), 10.5f, cMuted);
+
+            const wchar_t* badgeText = installed ? L"Installed" : L"Not installed";
+            Color badgeCol = installed ? cOk : cMuted;
+            RectF badge(cFsr4.GetRight() - 18.0f - 98.0f - 96.0f, ry + 6.0f, 88.0f, 22.0f);
+            FillRR(gr, badge, 11.0f, Color(installed ? 40 : 28, badgeCol.GetR(), badgeCol.GetG(), badgeCol.GetB()));
+            StrokeRR(gr, badge, 11.0f, Color(installed ? 120 : 80, badgeCol.GetR(), badgeCol.GetG(), badgeCol.GetB()));
+            Text(gr, badgeText, badge, 10.5f, badgeCol, true, StringAlignmentCenter, false, false, StringAlignmentCenter);
+
+            RectF btnR(cFsr4.GetRight() - 18.0f - 98.0f, ry + 3.0f, 98.0f, 28.0f);
+            if (g.installingFsr4 && g.installTarget == targetId) {
+                Button(gr, btnR, L"Cancel", ID_CANCEL_DL, true);
+            } else {
+                Button(gr, btnR, installed ? L"Reinstall" : L"Download", dlHitId, !g.installingFsr4);
+            }
+        };
+
+        drawRow(cFsr4.Y + 36.0f, L"FSR 4.1.2 Lite",
+                L"~35 MB \u2022 12-pass INT8 (AMD FidelityFX v2.4.0)", g.hasFsr4Lite, 1, ID_DL_FSR4_LITE);
+        drawRow(cFsr4.Y + 75.0f, L"FSR 4 (v07)",
+                L"~29 MB \u2022 Full INT8 model (via FireBurn/Q2RTX)", g.hasFsr4, 2, ID_DL_FSR4);
+
+        float py = cFsr4.Y + 114.0f;
+        if (g.installingFsr4) {
+            float prog = 0.0f;
+            std::wstring pStatus;
+            {
+                std::lock_guard<std::mutex> lk(g.installMtx);
+                prog = std::clamp(g.installProgress, 0.0f, 1.0f);
+                pStatus = g.installStatus;
+            }
+            RectF track(m + 18.0f, py + 1.0f, 190.0f, 10.0f);
+            FillRR(gr, track, 5.0f, cField);
+            StrokeRR(gr, track, 5.0f, cBorder);
+            if (prog > 0.01f) {
+                RectF fill(track.X + 1.0f, track.Y + 1.0f, (track.Width - 2.0f) * prog, track.Height - 2.0f);
+                FillRR(gr, fill, 4.0f, cAccent);
+            }
+            Text(gr, pStatus, RectF(track.GetRight() + 10.0f, py - 3.0f, lw - 236.0f, 18.0f),
+                 10.5f, cText, false, StringAlignmentNear, true, false, StringAlignmentCenter);
+        } else if (!g.message.empty() && g.messageInSettings) {
+            Color mc = g.messageLevel == L_FAIL ? cFail : g.messageLevel == L_WARN ? cWarn : cOk;
+            Text(gr, g.message, RectF(m + 18.0f, py - 3.0f, lw - 36.0f, 20.0f),
+                 10.5f, mc, true, StringAlignmentNear, true, false, StringAlignmentCenter);
+        } else {
+            Text(gr, L"Optional AMD shaders downloaded locally into bbgpu\\. Falls back to FSR 3.1 if omitted.",
+                 RectF(m + 18.0f, py - 2.0f, lw - 36.0f, 18.0f), 10.5f, cMuted);
+        }
     }
 
     // Graphics
@@ -1462,6 +1641,19 @@ static void OnClick(int id) {
                 ShellExecuteW(g.hwnd, L"open", LogFile().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
             }
             break;
+        case ID_DL_FSR4_LITE:
+            StartFsr4Install(1, false);
+            break;
+        case ID_DL_FSR4:
+            StartFsr4Install(2, false);
+            break;
+        case ID_CANCEL_DL:
+            g.installCancel.store(true, std::memory_order_relaxed);
+            {
+                std::lock_guard<std::mutex> lk(g.installMtx);
+                g.installStatus = L"Cancelling...";
+            }
+            break;
         default:
             if (id >= ID_RES0 && id < ID_RES0 + kResCount) {
                 g.resIdx = id - ID_RES0;
@@ -1556,6 +1748,34 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_GAME_EXIT:
             OnGameExit((DWORD)wp);
             return 0;
+        case WM_FSR4_PROGRESS:
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        case WM_FSR4_DONE: {
+            auto* payload = reinterpret_cast<Fsr4DonePayload*>(lp);
+            bool launchNow = false;
+            if (payload) {
+                g.installingFsr4 = false;
+                g.installTarget = 0;
+                g.hasFsr4 = fsr4::IsFsr4Installed(Fsr4Dir());
+                g.hasFsr4Lite = fsr4::IsFsr4LiteInstalled(Fsr4LiteDir());
+                if (payload->ok) {
+                    const wchar_t* label = (payload->target == 1) ? L"FSR 4.1.2 Lite" : L"FSR 4 (v07)";
+                    SetMessage(L_OK, std::wstring(label) + L" installed and ready.", true);
+                    launchNow = g.launchAfterInstall;
+                } else {
+                    SetMessage(L_FAIL, payload->error.empty() ? L"Download failed." : payload->error, true);
+                }
+                g.launchAfterInstall = false;
+                delete payload;
+            }
+            InvalidateRect(hwnd, nullptr, FALSE);
+            if (launchNow) {
+                g.tab = 0;
+                Launch();
+            }
+            return 0;
+        }
         case WM_DPICHANGED: {
             g.scale = HIWORD(wp) / 96.0f;
             RECT* wr = (RECT*)lp;
@@ -1565,6 +1785,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case WM_DESTROY:
+            g.installCancel.store(true, std::memory_order_relaxed);
             SaveSettings();
             PostQuitMessage(0);
             return 0;
@@ -1572,7 +1793,124 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
+static void WriteStdoutLine(const std::string& line) {
+    HANDLE hOut = GetStdHandle(STD_OUTPUT_HANDLE);
+    if (!hOut || hOut == INVALID_HANDLE_VALUE) return;
+    std::string buf = line + "\n";
+    DWORD written = 0;
+    WriteFile(hOut, buf.data(), static_cast<DWORD>(buf.size()), &written, nullptr);
+}
+
+static void WriteDoneMarker(const std::wstring& outDir) {
+    std::wstring marker = Join(outDir, L"fsr4_setup.done");
+    HANDLE h = CreateFileW(marker.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h != INVALID_HANDLE_VALUE) {
+        const char msg[] = "ok\n";
+        DWORD w = 0;
+        WriteFile(h, msg, sizeof(msg) - 1, &w, nullptr);
+        CloseHandle(h);
+    }
+}
+
+static int RunPrepareCli(bool isPrepare, bool doLite, bool doV07, bool force, const std::wstring& outDirArg) {
+    std::wstring baseDir = outDirArg;
+    if (baseDir.empty()) {
+        FindRuntime();
+        baseDir = Fsr4BaseDir();
+    }
+    baseDir = Absolute(baseDir);
+    EnsureDirTree(baseDir);
+
+    auto emitProg = [](float p, const std::wstring& msg) {
+        char pbuf[32];
+        snprintf(pbuf, sizeof(pbuf), "%.2f", std::clamp(p, 0.0f, 1.0f));
+        WriteStdoutLine(std::string("progress ") + pbuf + " " + ToUtf8(msg));
+    };
+
+    if (!doLite && !doV07) {
+        emitProg(1.0f, L"Ready (built-in FSR 3.1 / FSR 1 / TAA)");
+        if (isPrepare) WriteDoneMarker(baseDir);
+        return 0;
+    }
+
+    const int steps = (doLite ? 1 : 0) + (doV07 ? 1 : 0);
+    int curStep = 0;
+
+    if (doLite) {
+        float base = static_cast<float>(curStep) / static_cast<float>(steps);
+        float span = 1.0f / static_cast<float>(steps);
+        std::wstring liteDir = Join(baseDir, L"fsr4_lite_shaders");
+        if (!force && fsr4::IsFsr4LiteInstalled(liteDir)) {
+            emitProg(base + span, L"FSR 4.1.2 Lite shaders already installed.");
+        } else {
+            fsr4::InstallResult r = fsr4::InstallFsr4Lite(
+                liteDir,
+                [&](float p, const std::wstring& msg) { emitProg(base + p * span, msg); });
+            if (!r.ok) {
+                WriteStdoutLine("Error installing FSR 4.1.2 Lite: " + ToUtf8(r.error));
+                return 1;
+            }
+        }
+        ++curStep;
+    }
+
+    if (doV07) {
+        float base = static_cast<float>(curStep) / static_cast<float>(steps);
+        float span = 1.0f / static_cast<float>(steps);
+        std::wstring v07Dir = Join(baseDir, L"fsr4_shaders");
+        if (!force && fsr4::IsFsr4Installed(v07Dir)) {
+            emitProg(base + span, L"FSR 4 (v07) shaders already installed.");
+        } else {
+            fsr4::InstallResult r = fsr4::InstallFsr4V07(
+                v07Dir,
+                [&](float p, const std::wstring& msg) { emitProg(base + p * span, msg); });
+            if (!r.ok) {
+                WriteStdoutLine("Error installing FSR 4 (v07): " + ToUtf8(r.error));
+                return 1;
+            }
+        }
+        ++curStep;
+    }
+
+    if (isPrepare) WriteDoneMarker(baseDir);
+    emitProg(1.0f, L"FSR 4 setup complete.");
+    return 0;
+}
+
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int show) {
+    {
+        int argc = 0;
+        LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+        if (argv) {
+            bool isPrepare = false;
+            bool doLite = false;
+            bool doV07 = false;
+            bool force = false;
+            std::wstring outDir;
+            for (int i = 1; i < argc; ++i) {
+                std::wstring arg = argv[i];
+                if (arg == L"--prepare") {
+                    isPrepare = true;
+                } else if (arg == L"--install-fsr4-lite") {
+                    doLite = true;
+                } else if (arg == L"--install-fsr4") {
+                    doV07 = true;
+                } else if (arg == L"--force") {
+                    force = true;
+                } else if (arg == L"--out-dir" && i + 1 < argc) {
+                    outDir = argv[++i];
+                } else if (arg.rfind(L"--out-dir=", 0) == 0) {
+                    outDir = arg.substr(10);
+                }
+            }
+            LocalFree(argv);
+            if (isPrepare || doLite || doV07) {
+                return RunPrepareCli(isPrepare, doLite, doV07, force, outDir);
+            }
+        }
+    }
+
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     GdiplusStartupInput gsi;
