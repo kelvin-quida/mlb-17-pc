@@ -1,102 +1,244 @@
-# MLB The Show 17 — PS4 to PC Compatibility Layer (Windows x64)
+# MLB 17 PC
 
-An open-source, native compatibility layer that runs *MLB The Show 17* (`CUSA06387`, PS4 SDK 4.00) directly on Windows x64 using original game files legally supplied by the user.
+<p align="center">
+  <strong>Native Windows x64 compatibility layer for <em>MLB The Show 17</em> (PlayStation 4, <code>CUSA06387</code>).</strong>
+</p>
 
-> **Legal notice:** This repository **does not contain** any proprietary game files, Sony executables, decryption keys, assets, or firmware. See [LICENSE](LICENSE) and [NOTICE.md](NOTICE.md).
+<p align="center">
+  <a href="https://github.com/kelvin-quida/mlb-17-pc/releases/tag/v0.6.0"><img src="https://img.shields.io/badge/Release-v0.6.0-blue" alt="Release v0.6.0" /></a>
+  <img src="https://img.shields.io/badge/Platform-Windows%20x64-0078D6" alt="Windows x64" />
+  <img src="https://img.shields.io/badge/Method-Native%20x86--64-informational" alt="Native x86-64 execution" />
+  <img src="https://img.shields.io/badge/Graphics-Vulkan%201.3-blueviolet" alt="Vulkan 1.3" />
+  <img src="https://img.shields.io/badge/Input%20%26%20Audio-SDL3-blue" alt="SDL3 input and audio" />
+  <img src="https://img.shields.io/badge/Status-Offline%20Gameplay-orange" alt="Offline gameplay" />
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--2.0--or--later-green" alt="GPL-2.0-or-later" /></a>
+</p>
 
-## What Is This Project?
+<p align="center">
+  <a href="https://recomplauncher.com"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="48"></picture></a>
+</p>
 
-Instead of slowly interpreting the PS4's x86-64 CPU, `mlb-17-pc` loads and executes the game's x86-64 code **natively on Windows**, translating:
+<p align="center">
+  <a href="#overview">Overview</a> •
+  <a href="#project-status">Status</a> •
+  <a href="#game-mode-compatibility">Modes</a> •
+  <a href="#system-requirements">Requirements</a> •
+  <a href="#installation--quick-start">Quick Start</a> •
+  <a href="#graphics--performance">Performance</a> •
+  <a href="#controls">Controls</a> •
+  <a href="#building-from-source">Build</a>
+</p>
 
-- **PS4 Operating System (HLE):** 619 implemented symbols covering virtual memory, threads, virtual filesystem, controller input, video output, audio, and offline services.
-- **Graphics (GCN → Vulkan 1.3):** PM4 command processor, GCN → SPIR-V shader recompiler (via `sirit`), Vulkan Memory Allocator (VMA), persistent buffer caching, and dynamic depth rendering.
-- **Input & Audio (SDL3):** Keyboard and USB/Bluetooth gamepad support, plus real-time PCM audio output with 7.1-to-stereo downmixing.
+---
 
-## What Works in `v0.5.0`
+## Overview
 
-- **Major performance & smoothness overhaul (`v0.5.0`):** compiled the default `bbgpu` graphics engine with **ThinLTO + PGO**, cut Vulkan barrier flushes by over 80%, eliminated **3,000+ texture eviction stutters** down to **0**, and slashed CPU/memory lock overhead. On a Ryzen 5 5600G + RX 6650 XT with `--unlock-fps`, pitching reaches **132–138 FPS** (up from 70–91 FPS) and batting stays locked above 60 FPS (**~74.6 FPS median**).
-- **Fixed pitch-black baseball lighting (`v0.4.1`):** the baseball now receives proper scene auto-exposure data from the GPU instead of reading zero exposure and clipping to solid black during pitches and gameplay.
-- **Colored stadium crowds:** implemented Windows/POSIX directory listing (`sceKernelGetdirentries` / `sceKernelGetdents`) so the game discovers and loads real home, away, and generic crowd jersey, shirt, and cap textures instead of rendering all-white spectators.
-- **Full real-time audio:** built-in pure-C decoding for PS4 hardware-compressed **ATRAC9** (play-by-play commentary, crowd reactions, stadium effects via `LibAtrac9`) and **MP3** (music via `minimp3`), plus **3D audio object mixing (`libSceAudio3d`)** and **PCM audio** routed to your default Windows playback device via SDL3.
-- **Real PNG & JPEG decoding:** `libScePngDec` and `libSceJpegDec` backed by `stb_image` matching the PS4 SDK ABI.
-- **Safer file saving & streaming:** overwrite-safe file renaming on Windows, `ftruncate`/`truncate` support, and a 4x larger open-file limit (`512` FDs).
-- Clean boot of `eboot.bin` and bundled modules (`libc.prx`, `libSceFios2.prx`, `ffmpeg.prx`) with **Windows red-zone stack protection**.
-- **Two Vulkan 1.3 renderers:** the default **`bbgpu`** backend (based on shadPS4/ChronoRixun) and the built-in **`native`** (`VideoCore`) renderer (`--renderer native`).
-- **Live In-Game Graphics Menu (`Insert` / `L3+R3`):** switch between **FSR 3.1**, **FSR 1 (Spatial)**, **TAA**, and **Off** (original 4x MSAA), with **real internal resolution scaling on MLB 17's 4x MSAA scene**, **FSR 3.1 Frame Generation**, live **Sharpness**, **Output resolution** (`720p`–`4K`), and **Fullscreen (`Alt+Enter`)**.
-- **Optional Unlocked FPS (`--unlock-fps`):** unlocks gameplay frame rate on an 8192 Hz delta-time grid with `Immediate` present and a live FPS counter, while keeping menus, loading screens, and FMVs safely capped at 60 FPS.
-- **Opening FMV video** played in real time on the Vulkan swapchain.
-- Legal notices, auto-save/loading screens, experience level selector, and **interactive Main Menu** (*Road to the Show*, *Diamond Dynasty*, *Franchise*, *Play Now*, *My Locker*, *Mini Modes*).
-- **Responsive, resizable window** and **keyboard / SDL3 gamepad** support.
-- **Built-in diagnostics suite:** `--profile light|full`, `--vk-validation`, RenderDoc capture (`--rdoc-capture-frame`), and JSON/text/Perfetto trace exports.
+**MLB 17 PC** runs the PS4 edition of *MLB The Show 17* (**CUSA06387**, PS4 SDK 4.00) on Windows x64. The loader runs the game's original x86-64 code directly on the host CPU and provides the system libraries and graphics translation it expects.
 
-> **Current limitations:** Project is in early active development (`0.x`); visual glitches or performance variations can still occur depending on the stadium and GPU driver; online features are strictly disabled (offline mode only).
+- **PS4 system libraries (HLE)** provide memory, threads, file I/O, controller input, audio, video output, and offline service behavior. The loader registers contracts for 619 imported system symbols.
+- **GCN → Vulkan 1.3** translates the PS4's PM4 graphics commands and GCN shaders for PC GPUs. The runtime offers the default **bbgpu** renderer and the built-in **VideoCore** renderer.
+- **SDL3** handles the window, keyboard and controller input, and adaptive audio output on Windows.
 
-## Requirements
+> [!IMPORTANT]
+> You need your own legally obtained, extracted copy of *MLB The Show 17* (CUSA06387). The project distributes the compatibility layer only. See [LICENSE](LICENSE) and [NOTICE.md](NOTICE.md).
 
-- **OS:** Windows 10 or Windows 11 (64-bit)
-- **GPU:** Graphics card with up-to-date drivers and **Vulkan 1.3** support
-- **Runtime:** [Microsoft Visual C++ Redistributable 2015–2022 (x64)](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist)
-- **Game files:** Your own legal copy of *MLB The Show 17* (`CUSA06387`) extracted to a local folder
+---
 
-## Quick Start (Prebuilt Release)
+## Project Status
 
-1. Download and extract `mlb17-pc-v0.5.0-win64.zip` from the **Releases** tab.
-2. Open PowerShell or Command Prompt inside the extracted folder (keep the `bbgpu\` folder and `SDL3.dll` next to `mlb17-run.exe`).
-3. Run the executable pointing to your extracted game folder (the folder containing `eboot.bin`):
+**Current release · [v0.6.0](docs/RELEASE_NOTES_v0.6.0.md)**
 
-```powershell
-.\mlb17-run.exe "C:\path\to\CUSA06387" --stage eboot --window --timeout-ms 0
-```
-
-Optional flags: `--unlock-fps` (unlock gameplay FPS, keep menus/loading/FMV at 60 FPS), `--renderer bbgpu|native` (switch graphics backend), and `--profile light|full` (write diagnostic reports).
-
-Save data and temporary files are automatically stored in `mlb17_userdata\` next to the executable. Your original game folder is only ever accessed **read-only**.
-
-### Controls (Keyboard & Gamepad)
-
-| PS4 Action | Keyboard | Gamepad (SDL3) |
+| Area | Status | Summary |
 | --- | --- | --- |
-| D-Pad (menu navigation) | Arrow keys `↑ ↓ ← →` | D-Pad |
-| Left Analog Stick | `W A S D` | Left Stick |
-| Cross (`✕` — confirm / skip FMV) | `Enter`, `Space`, or `Z` | South button (A / `✕`) |
-| Circle (`○` — back) | `Backspace` or `X` | East button (B / `○`) |
-| Square (`□`) / Triangle (`△`) | `C` / `V` | West / North (X / Y) |
-| Options | `Tab` or `P` | Start / Menu |
-| L1 / R1 | `Q` / `E` | LB / RB |
-| L2 / R2 | `1` / `3` | LT / RT |
-| In-game graphics menu | `Insert` | `L3 + R3` |
-| Toggle fullscreen | `Alt + Enter` | — |
-| Close window | `Esc` | — |
+| Boot and system libraries | Working | Loads `eboot.bin` and bundled PS4 modules, with Windows guest red-zone protection, virtual filesystem, and stuck black-fade transition fixes. |
+| Launchers and setup | Working | Bundles standalone `MLB17Launcher.exe` and `recomplauncher.json` for RecompLauncher with automatic `CUSA06387` validation. |
+| Intro and menus | Working | Opening movie, setup screens, and main menu run with keyboard and SDL3 controller input (including Touchpad). |
+| In-stadium gameplay | Verified in release tests | Pitching, batting, and broadcast transitions run on Base PS4 and PS4 Pro (Neo) modes with ThinLTO+PGO optimizations. |
+| Graphics and performance | Active development | Supports 720p–4K, optional PS4 Pro (Neo) mode, FSR 3.1, FSR 4 / FSR 4.1.2 Lite, FSR 1, TAA, and Frame Generation. |
+| Online services | Unsupported | The runtime operates offline. |
+
+## Features
+
+- **Standalone Windows Launcher (`MLB17Launcher.exe`).** Included directly in releases — validates your `CUSA06387` folder, lets you configure resolution, fullscreen, VSync, unlocked FPS, upscaling, and PS4 Pro mode, and captures `%APPDATA%\MLB17Launcher\last_run.log`. See [launcher documentation](launcher/README.md).
+- **RecompLauncher Integration (`recomplauncher.json`).** Automatic `CUSA06387` detection, straight-to-game launch, built-in display/graphics/upscaler/PS4 Pro controls, persistent saves/backups, and one-click shader cache clearing.
+- **PS4 Pro (Neo) Mode (`--ps4-pro` / `--neo`).** Unlocks 5.0 GiB direct memory and locks internal display mode to `1080p`, `1440p`, or `2160p` with `alt_tile` texture-cache overlap support.
+- **Live Graphics Settings & Upscaling with `bbgpu`.** Open the in-game overlay (`Insert` / `L3 + R3`) to configure **FSR 3.1**, **FSR 4**, **FSR 4.1.2 Lite** (`usvk_fsr4`), **FSR 1 Spatial**, **TAA**, internal scaling, output resolution (`720p`–`4K`), sharpness, fullscreen, and **FSR 3.1 Frame Generation**.
+- **Optional Unlocked Gameplay FPS.** `--unlock-fps` uses an 8192 Hz simulation timing grid and keeps menus, loading screens, and movies capped at 60 FPS.
+- **Transition Fade & Stadium Rendering Fixes.** Recovers stuck black fades (Options On-Ramp, gameplay state transitions, and `GameApp::ProcessPendingFade`), keeps auto-exposure synced on the baseball, and loads home/away crowd apparel textures.
+- **Audio & Input Polish.** LibAtrac9 commentary/SFX, minimp3 music, Audio3d stereo mixing (with Ambisonics support), adaptive SDL3 queue pacing/underrun padding, Touchpad input (`T` / `Back` / `View`), and automatic `sce_sys\icon0.png` window icon.
+- **Diagnostics.** Runtime profiling, Vulkan validation, RenderDoc capture, opt-in `MLB17_AUDIO_DIAG=1` telemetry, and text/JSON/Perfetto exports. See the [diagnostics guide](docs/COMPATIBILITY_PROFILING_AND_DIAGNOSTICS.md).
+
+---
+
+## Game Mode Compatibility
+
+| Mode or area | Status | Notes |
+| --- | --- | --- |
+| Main menu | Working | Play Now, Franchise, Road to the Show, Diamond Dynasty, My Locker, and Mini Modes are visible and navigable from the main hub. |
+| Play Now | Gameplay verified | Release testing covers pitching, batting, and transitions between plays. |
+| Franchise and Road to the Show | Menu verified | End-to-end progression and saves in each mode are unverified in the release notes. |
+| My Locker and Mini Modes | Menu verified | Individual activities are unverified in the release notes. |
+| Diamond Dynasty and PSN features | Online services unsupported | The Diamond Dynasty tile is visible in the menu. The runtime operates offline. |
+
+---
+
+## System Requirements
+
+| Component | Requirement |
+| --- | --- |
+| OS | Windows 10 or Windows 11 (64-bit) |
+| CPU | Windows x64 processor |
+| GPU | Vulkan 1.3 support with up-to-date drivers |
+| Runtime | Microsoft Visual C++ Redistributable 2015–2022 (x64). [Download from Microsoft](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist). |
+| Game files | A legally obtained, extracted copy of *MLB The Show 17* (`CUSA06387`) |
+
+The performance reference system uses an AMD Ryzen 5 5600G and an AMD Radeon RX 6650 XT.
+
+---
+
+## Installation & Quick Start
+
+1. Download **`mlb17-pc-v0.6.0-win64.zip`** from [GitHub Releases](https://github.com/kelvin-quida/mlb-17-pc/releases).
+2. Extract the entire archive to a writable folder. Keep **`SDL3.dll`** and the **`bbgpu\`** subfolder next to **`mlb17-run.exe`** and **`MLB17Launcher.exe`**.
+3. Locate your extracted **`CUSA06387`** folder. It should contain `eboot.bin`, `sce_sys\param.sfo`, `sce_module\libc.prx`, `sce_module\libSceFios2.prx`, and `PS4\ffmpeg.prx`.
+
+### Option 1 — Standalone Windows Launcher (Recommended)
+
+Open **`MLB17Launcher.exe`**, click **Game Folder…**, select the folder containing **`eboot.bin`**, adjust any options in **Settings** (Resolution, Fullscreen, VSync, Unlock FPS, Upscaler, Quality, PS4 Pro Mode), and click **`PLAY`**.
+
+### Option 2 — RecompLauncher
+
+The repository and release ZIP include **`recomplauncher.json`**. When launched through [RecompLauncher](https://recomplauncher.com), it automatically validates your `CUSA06387` folder, launches straight into the game, stores saves and `bbport.ini` in RecompLauncher's persistent `{data}` directory, and exposes Display, Graphics, Upscaler, Frame Generation, and PS4 Pro settings plus shader cache cleanup.
+
+### Option 3 — PowerShell CLI
+
+Open PowerShell in the extracted release folder and replace the example path with your game folder:
+
+~~~powershell
+.\mlb17-run.exe "C:\Games\CUSA06387" --stage eboot --window --timeout-ms 0
+~~~
+
+Useful flags:
+- `--unlock-fps` — unlock gameplay FPS (menus/loading/FMV stay capped at 60 FPS)
+- `--ps4-pro` / `--neo` — enable PS4 Pro (Neo) mode (5.0 GiB direct memory, up to 4K)
+- `--resolution=1920x1080` — set output resolution (`720p`, `1080p`, `1440p`, `4k`, or `WxH`)
+- `--fullscreen` / `--windowed` — force fullscreen or windowed mode
+- `--upscaler=fsr3` — choose upscaler (`off`, `fsr3`, `fsr4`, `fsr4_lite`, `fsr1`, `taa`)
+- `--upscale-preset=1` — set upscale quality (`0`–`4`)
+- `--frame-gen=fsr3` — toggle FSR 3.1 Frame Generation (`off` or `fsr3`)
+- `--vsync=off` — disable VSync (`on` or `off`)
+- `--renderer native` — switch to the built-in VideoCore renderer
+- `--profile light` — collect diagnostic profiling data
+
+The runtime reads the game folder in read-only mode and stores saves and writable data in `mlb17_userdata\` by default (use `--user-dir` to choose another location). For ZIP contents and checksum verification, see the [installation guide](docs/INSTALL_README.md).
+
+---
+
+## Graphics & Performance
+
+The default **bbgpu** renderer supports output resolutions from **720p to 4K**, optional **PS4 Pro (Neo) mode**, and live internal resolution scaling for the game's 4× MSAA scene. In its graphics overlay (`Insert` / `L3 + R3`), **Off** preserves the original 4× MSAA. **FSR 3.1**, **FSR 4**, **FSR 4.1.2 Lite** (`usvk_fsr4`), **FSR 1 Spatial**, and **TAA** offer additional scaling and anti-aliasing choices.
+
+> [!NOTE]
+> Per open-source non-redistribution terms, vendor-extracted FSR 4 / FSR 4.1.2 Lite shader packs are **not** distributed in release ZIPs. Built-in **FSR 3.1**, **FSR 1 Spatial**, **TAA**, and **FSR 3.1 Frame Generation** work out of the box, and selecting FSR 4 without local shaders falls back cleanly to FSR 3.1. To generate FSR 4.1.2 Lite shaders locally, run `python scripts/fetch_fsr4_lite_assets.py`.
+
+| Metric | v0.4.1 | v0.5.0 / v0.6.0 baseline |
+| --- | ---: | ---: |
+| Pitching FPS with unlocked gameplay | 70.5–91.1 FPS | 132.5 FPS average, 138.2 FPS peak |
+| Batting FPS with unlocked gameplay | ~56–60 FPS | 74.6 FPS median |
+| Worst walk-up transition spikes | Up to 570.5 ms | ~233–281 ms |
+| Texture cache evictions in measured runs | 2,956–3,031 | 0 |
+
+These measurements use **bbgpu**, a Ryzen 5 5600G, and a Radeon RX 6650 XT. See the [v0.5.0 release notes](docs/RELEASE_NOTES_v0.5.0.md), [v0.6.0 release notes](docs/RELEASE_NOTES_v0.6.0.md), and [profiling report](docs/PROFILING_REPORT_v0.4.1.md).
+
+## Controls
+
+| PS4 action | Keyboard | SDL3 controller |
+| --- | --- | --- |
+| D-pad | Arrow keys | D-pad |
+| Left stick | W / A / S / D | Left stick |
+| Cross (confirm / skip video) | Enter, Space, or Z | South button (A / ✕) |
+| Circle (back) | Backspace or X | East button (B / ○) |
+| Square / Triangle | C / V | West / North (X / Y) |
+| Options | Tab or P | Start / Menu |
+| Touchpad | T | Touchpad / Back / View |
+| L1 / R1 | Q / E | LB / RB |
+| L2 / R2 | 1 / 3 | LT / RT |
+| Graphics overlay (bbgpu) | Insert | L3 + R3 |
+| Toggle fullscreen | Alt + Enter | — |
+| Close window | Esc | — |
+
+---
 
 ## Building from Source
 
 ### Prerequisites
-- CMake 3.24+, Ninja, and Clang/LLVM (see `CMakePresets.json`)
-- **Vulkan SDK** (bundles Vulkan headers, VMA, `spirv-val`, and SDL3 on Windows)
 
-### Build Steps
+- CMake 3.24 or newer, Ninja, and Clang/LLVM with `lld-link`.
+- Vulkan SDK with Vulkan headers, Vulkan Memory Allocator, SPIR-V tools, and SDL3.
+- Git with recursive submodule support.
 
-```powershell
+### Build and test
+
+~~~powershell
 git clone --recursive https://github.com/kelvin-quida/mlb-17-pc.git
 cd mlb-17-pc
-
 cmake --preset windows-prod
 cmake --build --preset windows-prod
 ctest --preset windows-prod --output-on-failure
-```
+~~~
 
-To build the Windows distribution archive (`dist\mlb17-pc-v0.5.0-win64.zip` + `SHA256SUMS.txt`):
+Both `mlb17-run.exe` and `MLB17Launcher.exe` build into `build\windows-prod\`. Use the `windows-diag` preset to enable full diagnostics. For renderer build options (ThinLTO/PGO), see the [bbgpu build script](scripts/build_bbgpu.ps1).
 
-```powershell
-.\tools\package_dist.ps1 -Version 0.5.0 -Build
-```
+To assemble a Windows ZIP and SHA-256 checksum in `dist\`, run:
 
-## Documentation & License
+~~~powershell
+.\tools\package_dist.ps1 -Version 0.6.0 -Build
+~~~
 
-- Architecture & technical audit: [docs/ARCHITECTURE_AND_AUDIT.md](docs/ARCHITECTURE_AND_AUDIT.md)
-- Diagnostics & profiling guide: [docs/COMPATIBILITY_PROFILING_AND_DIAGNOSTICS.md](docs/COMPATIBILITY_PROFILING_AND_DIAGNOSTICS.md)
-- Release notes (`v0.5.0`): [docs/RELEASE_NOTES_v0.5.0.md](docs/RELEASE_NOTES_v0.5.0.md)
-- Full profiling & optimization report: [docs/PROFILING_REPORT_v0.4.1.md](docs/PROFILING_REPORT_v0.4.1.md)
-- Previous release notes: [v0.4.1](docs/RELEASE_NOTES_v0.4.1.md) · [v0.4.0](docs/RELEASE_NOTES_v0.4.0.md) · [v0.3.0](docs/RELEASE_NOTES_v0.3.0.md) · [v0.2.0](docs/RELEASE_NOTES_v0.2.0.md) · [v0.1.0](docs/RELEASE_NOTES_v0.1.0.md)
-- Zip installation guide: [docs/INSTALL_README.md](docs/INSTALL_README.md)
-- License: **GPL-2.0-or-later** ([LICENSE](LICENSE)) — credits and reference projects in [NOTICE.md](NOTICE.md).
+### Repository layout
+
+| Path | Purpose |
+| --- | --- |
+| [src/loader](src/loader) | PS4 executable and module loader, imports, and linking |
+| [src/runtime](src/runtime) and [src/hle](src/hle) | Runtime initialization, transition/Neo patches, and PS4 HLE contracts |
+| [src/gpu](src/gpu) and [third_party/bbgpu_src](third_party/bbgpu_src) | Vulkan renderers, shader translation, and `usvk_fsr4` backend |
+| [src/audio](src/audio) | Adaptive SDL3 audio output |
+| [launcher](launcher) | Standalone Windows GUI launcher (`MLB17Launcher.exe`) |
+| [recomplauncher.json](recomplauncher.json) | RecompLauncher manifest (Schema v1) |
+| [tools](tools) and [scripts](scripts) | Runner, game file inspection, profiling, FSR 4 scripts, and packaging |
+| [tests](tests) and [docs](docs) | Runtime tests, technical documentation, and release notes |
+
+---
+
+## Known Issues
+
+- Rendering and performance can vary by stadium, game mode, resolution, and GPU driver.
+- FSR 4 / FSR 4.1.2 Lite shader packs are not redistributed in the release ZIP (use `scripts/fetch_fsr4_lite_assets.py` to generate them locally; falls back to FSR 3.1 otherwise).
+- Unlocked FPS is optional. The default gameplay cap is 60 FPS.
+- Audio3d currently mixes objects to stereo. Full positional HRTF output is unsupported.
+
+## Troubleshooting
+
+| Symptom | What to check |
+| --- | --- |
+| `SDL3.dll` is missing | Extract the entire ZIP and keep the DLL next to `mlb17-run.exe`. |
+| `bbgpu` is unavailable | Check for `bbgpu\bbgpu.dll` next to the runner. The runtime falls back to VideoCore when `bbgpu` is unavailable. |
+| Vulkan initialization fails | Check Vulkan 1.3 support and update your GPU driver. |
+| The game folder is rejected | Select the extracted `CUSA06387` folder containing `eboot.bin` and the required modules. |
+| Audio is silent | Check the default Windows playback device and confirm `SDL3.dll` is next to the runner. |
+| Where are launcher logs? | Inspect `%APPDATA%\MLB17Launcher\last_run.log`. |
+
+## Contributing
+
+Include the project version, renderer, CPU and GPU, driver version, game mode or stadium, and reproduction steps when reporting a problem. For a crash or performance issue, attach the relevant logs or a profiling summary. See [GitHub Issues](https://github.com/kelvin-quida/mlb-17-pc/issues) and the [diagnostics guide](docs/COMPATIBILITY_PROFILING_AND_DIAGNOSTICS.md).
+
+- [Architecture and technical audit](docs/ARCHITECTURE_AND_AUDIT.md)
+- [Release notes v0.6.0](docs/RELEASE_NOTES_v0.6.0.md) · [v0.5.0](docs/RELEASE_NOTES_v0.5.0.md) · [v0.4.1](docs/RELEASE_NOTES_v0.4.1.md) · [v0.4.0](docs/RELEASE_NOTES_v0.4.0.md) · [v0.3.0](docs/RELEASE_NOTES_v0.3.0.md) · [v0.2.0](docs/RELEASE_NOTES_v0.2.0.md) · [v0.1.0](docs/RELEASE_NOTES_v0.1.0.md)
+
+## Credits & Acknowledgments
+
+The runtime draws on work from **shadPS4**, **bbport**, and the MLB PC projects by **ChronoRixun** and **victorgbd**. It uses **SDL3**, **Vulkan**, **Sirit**, **Vulkan Memory Allocator**, **Zydis**, **LibAtrac9**, **minimp3**, **stb_image**, and **UniversalScalers-Vulkan (`usvk_fsr4`)**. Community launcher integration is provided via **[RecompLauncher](https://recomplauncher.com)**. See [NOTICE.md](NOTICE.md) for attributions.
+
+## License
+
+MLB 17 PC is an independent project licensed under **GPL-2.0-or-later**. *MLB The Show 17* and associated marks belong to their respective owners. See [LICENSE](LICENSE) and [NOTICE.md](NOTICE.md).

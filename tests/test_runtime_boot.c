@@ -193,6 +193,9 @@ static void test_optional_live_mlb17_prepare(void) {
 
     const LoadedModule *eboot = modmgr_find(&rt.modmgr, "eboot");
     TEST_CHECK(eboot != NULL);
+    TEST_CHECK(rt.stats.eboot_onramp_fade_patched);
+    TEST_CHECK(rt.stats.eboot_fade_hooks_patched == 18u);
+    TEST_CHECK(rt.stats.eboot_game_app_fade_gate_patched);
     TEST_CHECK(((uint64_t)(uintptr_t)rt.vmem.arena_base + rt.vmem.arena_size) <= 0x0000010000000000ULL);
     TEST_CHECK((eboot->base_addr + eboot->mapped_size) <= 0x0000010000000000ULL);
 
@@ -535,11 +538,421 @@ static void test_eboot_fps_pacer_patch(void) {
     free(buf);
 }
 
+static void test_eboot_options_on_ramp_fade_patch(void) {
+    static const uint64_t k_eboot_base = 0x10000000ULL;
+    static const uint64_t k_relro_vaddr = 0x18cc000ULL;
+    static const uint64_t k_vt_first_rva = 0x190f908ULL;
+    static const uint64_t k_relro_sz = (0x190f938ULL - 0x18cc000ULL);
+    static const uint64_t k_expected_rvas[6] = {
+        0x0dc2190ULL,
+        0x0dc21a0ULL,
+        0x0c05170ULL,
+        0x0dc21c0ULL,
+        0x0dc2b70ULL,
+        0x0dc2da0ULL
+    };
+
+    uint8_t *relro = (uint8_t *)calloc(1, (size_t)k_relro_sz);
+    TEST_CHECK(relro != NULL);
+    uint8_t *vt = relro + (k_vt_first_rva - k_relro_vaddr);
+    for (size_t i = 0; i < 6; ++i) {
+        uint64_t v = k_eboot_base + k_expected_rvas[i];
+        memcpy(vt + i * sizeof(uint64_t), &v, sizeof(v));
+    }
+
+    /* Corrupt one slot -> patch must fail without mutating slots 3, 4, 5 */
+    uint64_t bad = k_eboot_base + 0x0dead000ULL;
+    memcpy(vt + 5u * sizeof(uint64_t), &bad, sizeof(bad));
+    TEST_CHECK(!runtime_patch_eboot_options_on_ramp_fade(relro, k_relro_vaddr, k_relro_sz, k_eboot_base));
+    for (size_t i = 3; i < 6; ++i) {
+        uint64_t got = 0ULL;
+        memcpy(&got, vt + i * sizeof(uint64_t), sizeof(got));
+        if (i == 5) {
+            TEST_CHECK(got == bad);
+        } else {
+            TEST_CHECK(got == k_eboot_base + k_expected_rvas[i]);
+        }
+    }
+
+    /* Restore slot 5 -> patch succeeds, replaces slots 3, 4, 5 with distinct hooks */
+    uint64_t orig5 = k_eboot_base + k_expected_rvas[5];
+    memcpy(vt + 5u * sizeof(uint64_t), &orig5, sizeof(orig5));
+    TEST_CHECK(runtime_patch_eboot_options_on_ramp_fade(relro, k_relro_vaddr, k_relro_sz, k_eboot_base));
+    uint64_t hooks[3] = {0ULL, 0ULL, 0ULL};
+    for (size_t i = 0; i < 6; ++i) {
+        uint64_t got = 0ULL;
+        memcpy(&got, vt + i * sizeof(uint64_t), sizeof(got));
+        if (i >= 3) {
+            TEST_CHECK(got != 0ULL && got != k_eboot_base + k_expected_rvas[i]);
+            hooks[i - 3] = got;
+        } else {
+            TEST_CHECK(got == k_eboot_base + k_expected_rvas[i]);
+        }
+    }
+    TEST_CHECK(hooks[0] != hooks[1] && hooks[0] != hooks[2] && hooks[1] != hooks[2]);
+    free(relro);
+
+    /* Test stuck Black Fade clearing helper */
+    uint8_t fade[0x24];
+    memset(fade, 0, sizeof(fade));
+    fade[0x00] = 0x11u;
+    fade[0x01] = 0x22u;
+    fade[0x02] = 0x33u;
+    TEST_CHECK(!runtime_clear_stuck_black_fade(fade));
+
+    fade[0x03] = 0xffu; /* alpha */
+    fade[0x04] = 0x01u; /* active */
+    fade[0x0c] = 0x01u; /* dir */
+    uint64_t cb = 0x1234ULL;
+    uint32_t cbval = 7u;
+    int32_t hold = 5;
+    memcpy(fade + 0x14, &cb, sizeof(cb));
+    memcpy(fade + 0x1c, &cbval, sizeof(cbval));
+    memcpy(fade + 0x20, &hold, sizeof(hold));
+
+    TEST_CHECK(runtime_clear_stuck_black_fade(fade));
+    TEST_CHECK(fade[0x00] == 0x11u && fade[0x01] == 0x22u && fade[0x02] == 0x33u);
+    TEST_CHECK(fade[0x03] == 0x00u && fade[0x04] == 0x00u && fade[0x0c] == 0x00u);
+    memcpy(&cb, fade + 0x14, sizeof(cb));
+    memcpy(&cbval, fade + 0x1c, sizeof(cbval));
+    memcpy(&hold, fade + 0x20, sizeof(hold));
+    TEST_CHECK(cb == 0ULL && cbval == 0u && hold == 0);
+}
+
+static void test_eboot_global_fade_fixes(void) {
+    static const uint64_t k_eboot_base = 0x10000000ULL;
+    static const uint64_t k_relro_vaddr = 0x18cc000ULL;
+    static const uint64_t k_relro_sz = 0x7acf0ULL;
+    static const uint64_t k_pres_vt_rvas[5] = {
+        0x018dd448ULL, 0x0190f128ULL, 0x01917020ULL, 0x01926618ULL, 0x019318a0ULL
+    };
+    static const uint64_t k_pres_expected[3] = {
+        0x012c5d90ULL, 0x012c5ea0ULL, 0x012c6730ULL
+    };
+    typedef struct GsSpec {
+        uint64_t first_rva;
+        uint64_t expected[6];
+    } GsSpec;
+    static const GsSpec k_gs_specs[9] = {
+        { 0x0190fa40ULL, { 0x00dd3690ULL, 0x00dd36a0ULL, 0x00c05170ULL, 0x00dd3700ULL, 0x00dd37b0ULL, 0x00dd38e0ULL } },
+        { 0x0190e4f0ULL, { 0x00c797e0ULL, 0x00c797f0ULL, 0x00c05170ULL, 0x00c79810ULL, 0x00c798f0ULL, 0x00c79920ULL } },
+        { 0x0190dda0ULL, { 0x00c0ed10ULL, 0x00c0ed20ULL, 0x00c05170ULL, 0x00c0ed30ULL, 0x00c0f530ULL, 0x00c0f580ULL } },
+        { 0x0190ec00ULL, { 0x00d2deb0ULL, 0x00d2dec0ULL, 0x00c05170ULL, 0x00d2dee0ULL, 0x00d2e4c0ULL, 0x00d2e6b0ULL } },
+        { 0x0190e118ULL, { 0x00c55410ULL, 0x00c55420ULL, 0x00c05170ULL, 0x00c55430ULL, 0x00c554d0ULL, 0x00c554e0ULL } },
+        { 0x0190e5e8ULL, { 0x00ceae80ULL, 0x00ceae90ULL, 0x00c05170ULL, 0x00ceaeb0ULL, 0x00ceb330ULL, 0x00ceb350ULL } },
+        { 0x0190dee0ULL, { 0x00c1b950ULL, 0x00c1b960ULL, 0x00c05170ULL, 0x00c1b990ULL, 0x00c2c1d0ULL, 0x00c2c200ULL } },
+        { 0x0190e980ULL, { 0x00cfc150ULL, 0x00cfc160ULL, 0x00c05170ULL, 0x00cfc190ULL, 0x00cfc750ULL, 0x00cfc990ULL } },
+        { 0x0190e3b8ULL, { 0x00c6ce30ULL, 0x00c05160ULL, 0x00c05170ULL, 0x00c6ce40ULL, 0x00c6d2b0ULL, 0x00c6d4a0ULL } }
+    };
+    typedef struct AppInitSpec {
+        uint64_t first_rva;
+        uint64_t expected[4];
+    } AppInitSpec;
+    static const AppInitSpec k_app_init_specs[4] = {
+        { 0x01909248ULL, { 0x00959fd0ULL, 0x009cdc60ULL, 0x0095b1c0ULL, 0x0095b240ULL } },
+        { 0x019151b0ULL, { 0x00959fd0ULL, 0x00ed7880ULL, 0x0095b1c0ULL, 0x0095b240ULL } },
+        { 0x01920550ULL, { 0x00959fd0ULL, 0x011c06f0ULL, 0x0095b1c0ULL, 0x0095b240ULL } },
+        { 0x0192e380ULL, { 0x00959fd0ULL, 0x013a5e60ULL, 0x0095b1c0ULL, 0x0095b240ULL } }
+    };
+
+    uint8_t *relro = (uint8_t *)calloc(1, (size_t)k_relro_sz);
+    TEST_CHECK(relro != NULL);
+    for (size_t i = 0; i < 5; ++i) {
+        uint8_t *vt = relro + (k_pres_vt_rvas[i] - k_relro_vaddr);
+        for (size_t j = 0; j < 3; ++j) {
+            uint64_t v = k_eboot_base + k_pres_expected[j];
+            memcpy(vt + j * sizeof(uint64_t), &v, sizeof(v));
+        }
+    }
+    for (size_t i = 0; i < 9; ++i) {
+        uint8_t *vt = relro + (k_gs_specs[i].first_rva - k_relro_vaddr);
+        for (size_t j = 0; j < 6; ++j) {
+            uint64_t v = k_eboot_base + k_gs_specs[i].expected[j];
+            memcpy(vt + j * sizeof(uint64_t), &v, sizeof(v));
+        }
+    }
+    for (size_t i = 0; i < 4; ++i) {
+        uint8_t *vt = relro + (k_app_init_specs[i].first_rva - k_relro_vaddr);
+        for (size_t j = 0; j < 4; ++j) {
+            uint64_t v = k_eboot_base + k_app_init_specs[i].expected[j];
+            memcpy(vt + j * sizeof(uint64_t), &v, sizeof(v));
+        }
+    }
+
+    /* Corrupt one slot in PresentationDirector[1]: only the other 17 vtables patch. */
+    uint8_t *corrupt_vt = relro + (k_pres_vt_rvas[1] - k_relro_vaddr);
+    uint64_t bad = k_eboot_base + 0x0bad0000ULL;
+    memcpy(corrupt_vt + 2u * sizeof(uint64_t), &bad, sizeof(bad));
+    TEST_CHECK(runtime_patch_eboot_global_fade_fixes(relro, k_relro_vaddr, k_relro_sz, k_eboot_base) == 17u);
+    uint64_t got = 0ULL;
+    memcpy(&got, corrupt_vt + 1u * sizeof(uint64_t), sizeof(got));
+    TEST_CHECK(got == k_eboot_base + k_pres_expected[1]);
+    memcpy(&got, corrupt_vt + 2u * sizeof(uint64_t), sizeof(got));
+    TEST_CHECK(got == bad);
+
+    /* Fresh valid RELRO: all 18 vtables patch; untouched slots remain intact. */
+    memset(relro, 0, (size_t)k_relro_sz);
+    for (size_t i = 0; i < 5; ++i) {
+        uint8_t *vt = relro + (k_pres_vt_rvas[i] - k_relro_vaddr);
+        for (size_t j = 0; j < 3; ++j) {
+            uint64_t v = k_eboot_base + k_pres_expected[j];
+            memcpy(vt + j * sizeof(uint64_t), &v, sizeof(v));
+        }
+    }
+    for (size_t i = 0; i < 9; ++i) {
+        uint8_t *vt = relro + (k_gs_specs[i].first_rva - k_relro_vaddr);
+        for (size_t j = 0; j < 6; ++j) {
+            uint64_t v = k_eboot_base + k_gs_specs[i].expected[j];
+            memcpy(vt + j * sizeof(uint64_t), &v, sizeof(v));
+        }
+    }
+    for (size_t i = 0; i < 4; ++i) {
+        uint8_t *vt = relro + (k_app_init_specs[i].first_rva - k_relro_vaddr);
+        for (size_t j = 0; j < 4; ++j) {
+            uint64_t v = k_eboot_base + k_app_init_specs[i].expected[j];
+            memcpy(vt + j * sizeof(uint64_t), &v, sizeof(v));
+        }
+    }
+    TEST_CHECK(runtime_patch_eboot_global_fade_fixes(relro, k_relro_vaddr, k_relro_sz, k_eboot_base) == 18u);
+    for (size_t i = 0; i < 5; ++i) {
+        uint8_t *vt = relro + (k_pres_vt_rvas[i] - k_relro_vaddr);
+        memcpy(&got, vt + 0u * sizeof(uint64_t), sizeof(got));
+        TEST_CHECK(got == k_eboot_base + k_pres_expected[0]);
+        memcpy(&got, vt + 1u * sizeof(uint64_t), sizeof(got));
+        TEST_CHECK(got != 0ULL && got != k_eboot_base + k_pres_expected[1]);
+        memcpy(&got, vt + 2u * sizeof(uint64_t), sizeof(got));
+        TEST_CHECK(got != 0ULL && got != k_eboot_base + k_pres_expected[2]);
+    }
+    for (size_t i = 0; i < 9; ++i) {
+        uint8_t *vt = relro + (k_gs_specs[i].first_rva - k_relro_vaddr);
+        for (size_t j = 0; j < 6; ++j) {
+            memcpy(&got, vt + j * sizeof(uint64_t), sizeof(got));
+            if (j == 3u || j == 5u) {
+                TEST_CHECK(got != 0ULL && got != k_eboot_base + k_gs_specs[i].expected[j]);
+            } else {
+                TEST_CHECK(got == k_eboot_base + k_gs_specs[i].expected[j]);
+            }
+        }
+    }
+    for (size_t i = 0; i < 4; ++i) {
+        uint8_t *vt = relro + (k_app_init_specs[i].first_rva - k_relro_vaddr);
+        for (size_t j = 0; j < 4; ++j) {
+            memcpy(&got, vt + j * sizeof(uint64_t), sizeof(got));
+            if (j == 2u) {
+                TEST_CHECK(got != 0ULL && got != k_eboot_base + k_app_init_specs[i].expected[j]);
+            } else {
+                TEST_CHECK(got == k_eboot_base + k_app_init_specs[i].expected[j]);
+            }
+        }
+    }
+    free(relro);
+
+    /* Sanitize helper cases */
+    uint8_t fade[0x24];
+    /* Clear */
+    memset(fade, 0, sizeof(fade));
+    TEST_CHECK(!runtime_sanitize_gameplay_black_fade(fade, "test-clear", false));
+    /* Normal fade-out */
+    fade[0x03] = 0x80u; fade[0x04] = 1u; fade[0x0c] = 0u;
+    TEST_CHECK(!runtime_sanitize_gameplay_black_fade(fade, "test-out", false));
+    /* Normal fade-in */
+    fade[0x03] = 0x80u; fade[0x04] = 1u; fade[0x0c] = 1u;
+    TEST_CHECK(!runtime_sanitize_gameplay_black_fade(fade, "test-in", false));
+    /* Bug 3 snap (active=1, dir=1, alpha=0xff, hold=5, step=0 -> dir=0, step=15) */
+    fade[0x03] = 0xffu; fade[0x04] = 1u; fade[0x0c] = 1u;
+    uint32_t step = 0u;
+    int32_t hold = 5;
+    memcpy(fade + 0x08, &step, sizeof(step));
+    memcpy(fade + 0x20, &hold, sizeof(hold));
+    TEST_CHECK(runtime_sanitize_gameplay_black_fade(fade, "test-snap", false));
+    memcpy(&step, fade + 0x08, sizeof(step));
+    TEST_CHECK(fade[0x0c] == 0u && step == 15u);
+    /* Stuck opaque (active=0, alpha=0xff) -> cleared */
+    memset(fade, 0, sizeof(fade));
+    fade[0x03] = 0xffu;
+    fade[0x04] = 0u;
+    TEST_CHECK(runtime_sanitize_gameplay_black_fade(fade, "test-opaque", false));
+    TEST_CHECK(fade[0x03] == 0u && fade[0x04] == 0u);
+
+    /* Wall-clock stuck-fade rescue grace timers */
+    uint64_t since = 0ULL;
+    /* Presentation state (idx=5, LINEUP_INTRO): 5.0s timeout */
+    TEST_CHECK(!runtime_gameplay_fade_should_rescue(5u, &since, 10000000000ULL));
+    TEST_CHECK(since == 10000000000ULL);
+    TEST_CHECK(!runtime_gameplay_fade_should_rescue(5u, &since, 10400000000ULL));
+    TEST_CHECK(!runtime_gameplay_fade_should_rescue(5u, &since, 11500000000ULL));
+    TEST_CHECK(!runtime_gameplay_fade_should_rescue(5u, &since, 14999000000ULL));
+    TEST_CHECK(runtime_gameplay_fade_should_rescue(5u, &since, 15000000000ULL));
+    TEST_CHECK(since == 0ULL);
+
+    /* Gameplay state (idx=0, PRE_PLAY): 2.5s timeout */
+    since = 0ULL;
+    TEST_CHECK(!runtime_gameplay_fade_should_rescue(0u, &since, 20000000000ULL));
+    TEST_CHECK(since == 20000000000ULL);
+    TEST_CHECK(!runtime_gameplay_fade_should_rescue(0u, &since, 21000000000ULL));
+    TEST_CHECK(!runtime_gameplay_fade_should_rescue(0u, &since, 22499000000ULL));
+    TEST_CHECK(runtime_gameplay_fade_should_rescue(0u, &since, 22500000000ULL));
+    TEST_CHECK(since == 0ULL);
+
+    /* Backward clock guard: reset without underflow */
+    since = 30000000000ULL;
+    TEST_CHECK(!runtime_gameplay_fade_should_rescue(5u, &since, 25000000000ULL));
+    TEST_CHECK(since == 25000000000ULL);
+}
+
+static void test_eboot_game_app_fade_gate(void) {
+    static const uint64_t k_eboot_base = 0x10000000ULL;
+    static const uint64_t k_seg_vaddr = 0x961f8aULL;
+    static const uint8_t k_sig[32] = {
+        0x41, 0x83, 0x7d, 0x3c, 0x00,
+        0x0f, 0x84, 0xd0, 0x03, 0x00, 0x00,
+        0x49, 0x8b, 0x45, 0x00,
+        0x4c, 0x89, 0xef,
+        0xff, 0x90, 0x58, 0x01, 0x00, 0x00,
+        0x84, 0xc0,
+        0x0f, 0x85, 0xb3, 0x03, 0x00, 0x00
+    };
+
+    uint8_t gate[32];
+    memcpy(gate, k_sig, sizeof(gate));
+    gate[15] ^= 0xffu; /* corrupt 1 byte */
+    uint8_t expected_bad[32];
+    memcpy(expected_bad, gate, sizeof(gate));
+    TEST_CHECK(!runtime_patch_eboot_game_app_fade_gate(gate, k_seg_vaddr, sizeof(gate), k_eboot_base));
+    TEST_CHECK(memcmp(gate, expected_bad, sizeof(gate)) == 0);
+
+    memcpy(gate, k_sig, sizeof(gate));
+    TEST_CHECK(runtime_patch_eboot_game_app_fade_gate(gate, k_seg_vaddr, sizeof(gate), k_eboot_base));
+    TEST_CHECK(gate[0] == 0x41 && gate[1] == 0x83 && gate[2] == 0x7d && gate[3] == 0x3c && gate[4] == 0x00);
+    TEST_CHECK(gate[5] == 0x74 && gate[6] == 0x13);
+    TEST_CHECK(gate[7] == 0x4c && gate[8] == 0x89 && gate[9] == 0xef);
+    TEST_CHECK(gate[10] == 0x48 && gate[11] == 0xb8);
+    uint64_t hook_addr = 0ULL;
+    memcpy(&hook_addr, gate + 12, sizeof(hook_addr));
+    TEST_CHECK(hook_addr != 0ULL);
+    TEST_CHECK(gate[20] == 0xff && gate[21] == 0xd0);
+    TEST_CHECK(gate[22] == 0x84 && gate[23] == 0xc0);
+    TEST_CHECK(gate[24] == 0x90 && gate[25] == 0x90);
+    TEST_CHECK(gate[26] == 0x0f && gate[27] == 0x84 && gate[28] == 0xbb &&
+               gate[29] == 0x03 && gate[30] == 0x00 && gate[31] == 0x00);
+
+    /* Eval helper cases (eboot_base=0 skips xfade snapshot dereference on synthetic buffer) */
+    uint8_t fade[0x24];
+    uint32_t req = 0u;
+
+    /* req == 0 -> 0 */
+    memset(fade, 0, sizeof(fade));
+    TEST_CHECK(runtime_eval_game_app_fade_gate(&req, 0u, fade, 0ULL, NULL) == 0u);
+
+    /* req == 1 racing active dir=1 alpha=0 zombie fade-in -> cancel fade-in, clear req, return 0 */
+    memset(fade, 0, sizeof(fade));
+    req = 1u; fade[0x03] = 0u; fade[0x04] = 1u; fade[0x0c] = 1u;
+    uint64_t cb = 0x5555ULL; uint32_t cbval = 3u; int32_t hold = 4;
+    memcpy(fade + 0x14, &cb, sizeof(cb));
+    memcpy(fade + 0x1c, &cbval, sizeof(cbval));
+    memcpy(fade + 0x20, &hold, sizeof(hold));
+    TEST_CHECK(runtime_eval_game_app_fade_gate(&req, 1u, fade, 0ULL, NULL) == 0u);
+    memcpy(&cb, fade + 0x14, sizeof(cb));
+    memcpy(&cbval, fade + 0x1c, sizeof(cbval));
+    memcpy(&hold, fade + 0x20, sizeof(hold));
+    TEST_CHECK(req == 0u && fade[0x04] == 0u && fade[0x0c] == 0u && cb == 0ULL && cbval == 0u && hold == 0);
+
+    /* req == 1 racing active dir=1 alpha=0x40 fade-in -> flip to fade-out, clear req, return 0 */
+    memset(fade, 0, sizeof(fade));
+    req = 1u; fade[0x03] = 0x40u; fade[0x04] = 1u; fade[0x0c] = 1u;
+    uint32_t step = 2u; hold = 9;
+    memcpy(fade + 0x08, &step, sizeof(step));
+    memcpy(fade + 0x20, &hold, sizeof(hold));
+    TEST_CHECK(runtime_eval_game_app_fade_gate(&req, 1u, fade, 0ULL, NULL) == 0u);
+    memcpy(&step, fade + 0x08, sizeof(step));
+    memcpy(&hold, fade + 0x20, sizeof(hold));
+    TEST_CHECK(req == 0u && fade[0x04] == 1u && fade[0x0c] == 0u && step >= 15u && hold == 0);
+
+    /* req == 1 with is_busy=1, active=0, alpha=0xff -> preserve req=1 (defer), return 0 */
+    memset(fade, 0, sizeof(fade));
+    req = 1u; fade[0x03] = 0xffu; fade[0x04] = 0u; fade[0x0c] = 1u;
+    TEST_CHECK(runtime_eval_game_app_fade_gate(&req, 1u, fade, 0ULL, NULL) == 0u);
+    TEST_CHECK(req == 1u && fade[0x03] == 0xffu);
+
+    /* req == 1 with is_busy=0, active=0, alpha=0xff -> proceed to original (return 1) */
+    TEST_CHECK(runtime_eval_game_app_fade_gate(&req, 0u, fade, 0ULL, NULL) == 1u);
+    TEST_CHECK(req == 1u);
+
+    /* req == 2 with is_busy=1 -> clear req=0, return 0 */
+    req = 2u;
+    TEST_CHECK(runtime_eval_game_app_fade_gate(&req, 1u, fade, 0ULL, NULL) == 0u);
+    TEST_CHECK(req == 0u);
+
+    /* req == 2 with is_busy=0 -> return 1 */
+    req = 2u;
+    TEST_CHECK(runtime_eval_game_app_fade_gate(&req, 0u, fade, 0ULL, NULL) == 1u);
+    TEST_CHECK(req == 2u);
+}
+
+static void test_eboot_neo_display_height_patch(void) {
+    static const uint64_t k_neo_rva = 0x1773ad0ULL;
+    static const uint64_t k_modes_rva = 0x177e260ULL;
+    static const uint64_t k_size = (0x177e26cULL - 0x1773ad0ULL);
+    static const uint32_t k_init_neo[8] = {
+        1920u, 1080u, 2560u, 1440u, 3200u, 1800u, 3840u, 2160u
+    };
+    static const uint32_t k_init_modes[3] = { 1080u, 1440u, 2160u };
+
+    uint8_t *buf = (uint8_t *)calloc(1u, (size_t)k_size);
+    TEST_CHECK(buf != NULL);
+
+    /* 1440p lock */
+    memcpy(buf, k_init_neo, sizeof(k_init_neo));
+    memcpy(buf + (k_modes_rva - k_neo_rva), k_init_modes, sizeof(k_init_modes));
+    TEST_CHECK(runtime_patch_eboot_neo_display_height(buf, k_neo_rva, k_size, 1440u));
+    uint32_t neo_out[8], modes_out[3];
+    memcpy(neo_out, buf, sizeof(neo_out));
+    memcpy(modes_out, buf + (k_modes_rva - k_neo_rva), sizeof(modes_out));
+    TEST_CHECK(neo_out[0] == 1920u && neo_out[1] == 1080u &&
+               neo_out[2] == 2560u && neo_out[3] == 1440u &&
+               neo_out[4] == 2560u && neo_out[5] == 1440u &&
+               neo_out[6] == 2560u && neo_out[7] == 1440u);
+    TEST_CHECK(modes_out[0] == 1440u && modes_out[1] == 1440u && modes_out[2] == 1440u);
+
+    /* 1080p lock */
+    memcpy(buf, k_init_neo, sizeof(k_init_neo));
+    memcpy(buf + (k_modes_rva - k_neo_rva), k_init_modes, sizeof(k_init_modes));
+    TEST_CHECK(runtime_patch_eboot_neo_display_height(buf, k_neo_rva, k_size, 1080u));
+    memcpy(neo_out, buf, sizeof(neo_out));
+    memcpy(modes_out, buf + (k_modes_rva - k_neo_rva), sizeof(modes_out));
+    for (int i = 0; i < 4; ++i) {
+        TEST_CHECK(neo_out[i * 2] == 1920u && neo_out[i * 2 + 1] == 1080u);
+    }
+    TEST_CHECK(modes_out[0] == 1080u && modes_out[1] == 1080u && modes_out[2] == 1080u);
+
+    /* 2160p lock */
+    memcpy(buf, k_init_neo, sizeof(k_init_neo));
+    memcpy(buf + (k_modes_rva - k_neo_rva), k_init_modes, sizeof(k_init_modes));
+    TEST_CHECK(runtime_patch_eboot_neo_display_height(buf, k_neo_rva, k_size, 2160u));
+    memcpy(neo_out, buf, sizeof(neo_out));
+    memcpy(modes_out, buf + (k_modes_rva - k_neo_rva), sizeof(modes_out));
+    TEST_CHECK(memcmp(neo_out, k_init_neo, sizeof(k_init_neo)) == 0);
+    TEST_CHECK(modes_out[0] == 2160u && modes_out[1] == 2160u && modes_out[2] == 2160u);
+
+    /* Invalid height and corrupted signature must fail */
+    memcpy(buf, k_init_neo, sizeof(k_init_neo));
+    memcpy(buf + (k_modes_rva - k_neo_rva), k_init_modes, sizeof(k_init_modes));
+    TEST_CHECK(!runtime_patch_eboot_neo_display_height(buf, k_neo_rva, k_size, 720u));
+    buf[0] ^= 0xffu;
+    TEST_CHECK(!runtime_patch_eboot_neo_display_height(buf, k_neo_rva, k_size, 1440u));
+
+    free(buf);
+}
+
 int main(void) {
     log_init(LOG_INFO, false);
     test_nid_override();
     test_cpu_fs_helpers();
     test_eboot_fps_pacer_patch();
+    test_eboot_options_on_ramp_fade_patch();
+    test_eboot_global_fade_fixes();
+    test_eboot_game_app_fade_gate();
+    test_eboot_neo_display_height_patch();
     test_runtime_gs_veh_and_vfs();
     test_runtime_variant2_tls_offset();
     test_runtime_demand_paging();

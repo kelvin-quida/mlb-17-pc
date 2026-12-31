@@ -13,6 +13,8 @@ out/
 *.pdb
 *.ilk
 *.exp
+__pycache__/
+*.pyc
 
 # Runtime state, caches, logs
 user/
@@ -24,6 +26,7 @@ cache/
 *.vkcache
 
 # Proprietary PS4 game files (MUST NEVER BE COMMITTED)
+resources/mlb17.ico
 *.bin
 *.prx
 *.sprx

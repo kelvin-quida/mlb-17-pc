@@ -3,10 +3,20 @@
 #include "core/platform.h"
 
 #include <SDL3/SDL.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define SDL_AUDIO_OUT_FREQ 48000
 #define SDL_AUDIO_OUT_CHANNELS 2
+
+typedef struct SdlAudioPort {
+    SDL_AudioStream *stream;
+    uint32_t freq;
+    uint64_t next_deadline_ns;
+    int64_t adjust_ns;
+    int window_min;
+    int window_count;
+} SdlAudioPort;
 
 bool sdl_audio_init(SdlAudioBackend *ctx) {
     if (!ctx) return false;
@@ -85,13 +95,26 @@ static void *sdl_audio_open_port(void *udata, int32_t handle, uint32_t len, uint
         SDL_DestroyAudioStream(stream);
         return NULL;
     }
-    return (void *)stream;
+    SdlAudioPort *port = (SdlAudioPort *)calloc(1, sizeof(*port));
+    if (!port) {
+        LOG_WARN_MSG(LOG_CAT_HLE, "SdlAudioPort allocation failed for handle=%d", handle);
+        SDL_DestroyAudioStream(stream);
+        return NULL;
+    }
+    port->stream = stream;
+    port->freq = freq;
+    return (void *)port;
 }
 
 static void sdl_audio_close_port(void *udata, void *port_ctx) {
     (void)udata;
     if (!port_ctx) return;
-    SDL_DestroyAudioStream((SDL_AudioStream *)port_ctx);
+    SdlAudioPort *port = (SdlAudioPort *)port_ctx;
+    if (port->stream) {
+        SDL_DestroyAudioStream(port->stream);
+        port->stream = NULL;
+    }
+    free(port);
 }
 
 static void sdl_audio_submit_stereo_f32(void *udata,
@@ -100,32 +123,65 @@ static void sdl_audio_submit_stereo_f32(void *udata,
                                         uint32_t frame_count) {
     (void)udata;
     if (!port_ctx || !stereo_samples || frame_count == 0u) return;
+    SdlAudioPort *port = (SdlAudioPort *)port_ctx;
+    if (!port->stream) return;
+
     int byte_len = (int)(frame_count * SDL_AUDIO_OUT_CHANNELS * (uint32_t)sizeof(float));
-    (void)SDL_PutAudioStreamData((SDL_AudioStream *)port_ctx, stereo_samples, byte_len);
+    if (byte_len <= 0) return;
+
+    int queued = SDL_GetAudioStreamQueued(port->stream);
+    if (queued >= 0) {
+        static const float k_silence[2048u * SDL_AUDIO_OUT_CHANNELS] = { 0 };
+        int low = 2 * byte_len;
+        if (queued < byte_len) {
+            int pad = (low - queued < byte_len) ? (low - queued) : byte_len;
+            if (pad > (int)sizeof(k_silence)) pad = (int)sizeof(k_silence);
+            if (pad > 0) {
+                (void)SDL_PutAudioStreamData(port->stream, k_silence, pad);
+            }
+            queued = low;
+        }
+        if (port->window_count == 0 || queued < port->window_min) {
+            port->window_min = queued;
+        }
+        if (++port->window_count == 32) {
+            uint64_t period = (port->freq > 0u)
+                ? (((uint64_t)frame_count * 1000000000ULL) / (uint64_t)port->freq)
+                : 0u;
+            port->adjust_ns = (port->window_min > low + 2 * byte_len)
+                ? (int64_t)(period / 32u)
+                : (port->window_min < low)
+                    ? -(int64_t)(period / 32u)
+                    : 0;
+            port->window_count = 0;
+        }
+    }
+    (void)SDL_PutAudioStreamData(port->stream, stereo_samples, byte_len);
 }
 
 static void sdl_audio_pace_port(void *udata, void *port_ctx, uint32_t frame_count, uint32_t freq) {
     (void)udata;
     if (!port_ctx || frame_count == 0u || freq == 0u) return;
 
-    SDL_AudioStream *stream = (SDL_AudioStream *)port_ctx;
-    uint32_t grain_bytes = frame_count * SDL_AUDIO_OUT_CHANNELS * (uint32_t)sizeof(float);
-    uint32_t target_bytes = (uint32_t)(((uint64_t)freq * 8ULL * 50ULL) / 1000ULL);
-    uint32_t high_water = (grain_bytes * 3u > target_bytes) ? (grain_bytes * 3u) : target_bytes;
+    SdlAudioPort *port = (SdlAudioPort *)port_ctx;
+    uint64_t period = ((uint64_t)frame_count * 1000000000ULL) / (uint64_t)freq;
+    if (period == 0u) return;
 
-    uint64_t deadline = plat_time_ns() + 100000000ULL; /* 100 ms max wait */
-    for (;;) {
-        int queued = SDL_GetAudioStreamQueued(stream);
-        if (queued < 0) {
-            uint64_t grain_ns = ((uint64_t)frame_count * 1000000000ULL) / (uint64_t)freq;
-            if (grain_ns > 50000000ULL) grain_ns = 50000000ULL;
-            plat_sleep_ns(grain_ns);
-            return;
-        }
-        if ((uint32_t)queued <= high_water) return;
-        if (plat_time_ns() >= deadline) return;
-        plat_sleep_ns(2000000ULL); /* 2 ms */
+    uint64_t now = plat_time_ns();
+    if (port->next_deadline_ns == 0u || now > port->next_deadline_ns + period * 8u) {
+        port->next_deadline_ns = now;
+    } else if (port->next_deadline_ns > now) {
+        uint64_t wait_ns = port->next_deadline_ns - now;
+        if (wait_ns > 100000000ULL) wait_ns = 100000000ULL;
+        plat_sleep_ns(wait_ns);
     }
+
+    int64_t step = (int64_t)period + port->adjust_ns;
+    int64_t min_step = (int64_t)(period / 2u);
+    int64_t max_step = (int64_t)(period * 2u);
+    if (step < min_step) step = min_step;
+    if (step > max_step) step = max_step;
+    port->next_deadline_ns += (uint64_t)step;
 }
 
 void sdl_audio_fill_hle_backend(SdlAudioBackend *ctx, HleAudioBackend *out_backend) {

@@ -50,6 +50,47 @@ static _Thread_local uint64_t tl_tcb_static_size = 0;
 
 static _Atomic uint64_t g_eboot_fps_base = 0;
 static _Atomic uint64_t g_pacer_logged_rvas[16];
+static _Atomic uint64_t g_eboot_onramp_base = 0;
+static _Atomic uint64_t g_eboot_onramp_orig_enter = 0;
+static _Atomic uint64_t g_eboot_onramp_orig_exit = 0;
+static _Atomic uint64_t g_eboot_onramp_orig_update = 0;
+static _Atomic uint64_t g_eboot_onramp_update_ticks = 0;
+static _Atomic uint64_t g_eboot_onramp_clear_count = 0;
+static _Atomic uint64_t g_eboot_fade_base = 0;
+static _Atomic uint64_t g_eboot_orig_pres_fade_in = 0;
+static _Atomic uint64_t g_eboot_orig_pres_fade_out = 0;
+static _Atomic uint64_t g_eboot_orig_game_app_init_base = 0;
+static _Atomic uint64_t g_eboot_pres_fade_in_logs = 0;
+static _Atomic uint64_t g_eboot_pres_fade_out_logs = 0;
+static _Atomic uint64_t g_eboot_gameplay_fade_fixes = 0;
+static _Atomic uint64_t g_eboot_fade_gate_logs = 0;
+static _Atomic uint64_t g_eboot_fade_gate_rescues = 0;
+static _Atomic uint64_t g_eboot_orig_gs_enter[9];
+static _Atomic uint64_t g_eboot_orig_gs_update[9];
+static _Atomic uint64_t g_eboot_gs_enter_logs[9];
+static _Atomic uint64_t g_eboot_gs_stuck_since_ns[9];
+
+static void reset_all_gs_stuck_timers(void) {
+    for (size_t i = 0; i < 9; ++i) {
+        atomic_store_explicit(&g_eboot_gs_stuck_since_ns[i], 0ULL, memory_order_relaxed);
+    }
+}
+
+bool runtime_gameplay_fade_should_rescue(size_t gs_idx, uint64_t *stuck_since_ns, uint64_t now_ns) {
+    const uint64_t timeout_ns = (gs_idx < 4u) ? 2500000000ULL : 5000000000ULL;
+    if (!stuck_since_ns || now_ns == 0ULL) {
+        return false;
+    }
+    if (*stuck_since_ns == 0ULL || now_ns < *stuck_since_ns) {
+        *stuck_since_ns = now_ns;
+        return false;
+    }
+    if ((now_ns - *stuck_since_ns) >= timeout_ns) {
+        *stuck_since_ns = 0ULL;
+        return true;
+    }
+    return false;
+}
 
 #ifdef _WIN32
 #ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
@@ -246,6 +287,851 @@ bool runtime_patch_eboot_fps_pacer(uint8_t *seg_data, uint64_t seg_vaddr,
     }
     atomic_store_explicit(&g_eboot_fps_base, eboot_base, memory_order_release);
     return true;
+}
+
+static bool clear_stuck_black_fade_impl(uint8_t *fade_struct, const char *phase, bool should_log) {
+    if (!fade_struct) {
+        return false;
+    }
+    volatile uint8_t *b = (volatile uint8_t *)fade_struct;
+    const uint8_t prev_alpha = b[0x03];  /* 0xa861fe7 */
+    const uint8_t prev_active = b[0x04]; /* 0xa861fe8 */
+    if (prev_alpha == 0u && prev_active == 0u) {
+        return false;
+    }
+
+    const uint8_t prev_r = b[0x00];      /* 0xa861fe4 */
+    const uint8_t prev_g = b[0x01];      /* 0xa861fe5 */
+    const uint8_t prev_b = b[0x02];      /* 0xa861fe6 */
+    const uint8_t prev_dir = b[0x0c];    /* 0xa861ff0 */
+    int32_t prev_hold = 0;
+    memcpy(&prev_hold, (const void *)(fade_struct + 0x20), sizeof(prev_hold));
+
+    b[0x03] = 0u; /* alpha */
+    b[0x04] = 0u; /* active */
+    b[0x0c] = 0u; /* direction */
+    const uint64_t zero64 = 0ULL;
+    const uint32_t zero32 = 0u;
+    memcpy(fade_struct + 0x14, &zero64, sizeof(zero64)); /* completion callback ptr (0xa861ff8) */
+    memcpy(fade_struct + 0x1c, &zero32, sizeof(zero32)); /* completion callback val (0xa862000) */
+    memcpy(fade_struct + 0x20, &zero32, sizeof(zero32)); /* hold_frames (0xa862004) */
+
+    if (should_log) {
+        LOG_INFO_MSG(LOG_CAT_LOADER,
+                     "BlackFade[%s]: cleared stuck Black Fade (prev rgba=%02x,%02x,%02x,%02x active=%u dir=%u hold=%d)",
+                     phase ? phase : "?",
+                     (unsigned)prev_r, (unsigned)prev_g, (unsigned)prev_b, (unsigned)prev_alpha,
+                     (unsigned)prev_active, (unsigned)prev_dir, (int)prev_hold);
+    }
+    return true;
+}
+
+bool runtime_patch_eboot_neo_display_height(uint8_t *seg_data, uint64_t seg_vaddr,
+                                            uint64_t seg_filesz, uint32_t target_height) {
+    static const uint64_t k_neo_table_rva = 0x1773ad0ULL;
+    static const uint64_t k_mode_heights_rva = 0x177e260ULL;
+    static const uint64_t k_patch_end_rva = 0x177e26cULL;
+    static const uint32_t k_expected_neo_table[8] = {
+        1920u, 1080u, 2560u, 1440u, 3200u, 1800u, 3840u, 2160u
+    };
+    static const uint32_t k_expected_mode_heights[3] = {
+        1080u, 1440u, 2160u
+    };
+
+    if (!seg_data || (target_height != 1080u && target_height != 1440u && target_height != 2160u) ||
+        seg_vaddr > k_neo_table_rva || seg_filesz < (k_patch_end_rva - seg_vaddr)) {
+        return false;
+    }
+
+    uint8_t *neo_table = seg_data + (k_neo_table_rva - seg_vaddr);
+    uint8_t *mode_heights = seg_data + (k_mode_heights_rva - seg_vaddr);
+
+    if (memcmp(neo_table, k_expected_neo_table, sizeof(k_expected_neo_table)) != 0 ||
+        memcmp(mode_heights, k_expected_mode_heights, sizeof(k_expected_mode_heights)) != 0) {
+        return false;
+    }
+
+    const uint32_t forced_heights[3] = { target_height, target_height, target_height };
+    memcpy(mode_heights, forced_heights, sizeof(forced_heights));
+
+    if (target_height == 1080u) {
+        static const uint32_t k_table_1080[8] = {
+            1920u, 1080u, 1920u, 1080u, 1920u, 1080u, 1920u, 1080u
+        };
+        memcpy(neo_table, k_table_1080, sizeof(k_table_1080));
+    } else if (target_height == 1440u) {
+        static const uint32_t k_table_1440[8] = {
+            1920u, 1080u, 2560u, 1440u, 2560u, 1440u, 2560u, 1440u
+        };
+        memcpy(neo_table, k_table_1440, sizeof(k_table_1440));
+    }
+    return true;
+}
+
+bool runtime_clear_stuck_black_fade(uint8_t *fade_struct) {
+    return clear_stuck_black_fade_impl(fade_struct, "Enter", true);
+}
+
+static void clear_onramp_fade_rate_limited(uint8_t *fade, const char *phase) {
+    if (!fade) {
+        return;
+    }
+    volatile uint8_t *b = (volatile uint8_t *)fade;
+    if (b[0x03] == 0u && b[0x04] == 0u) {
+        return;
+    }
+    uint64_t n = atomic_fetch_add_explicit(&g_eboot_onramp_clear_count, 1ULL, memory_order_relaxed) + 1ULL;
+    bool should_log = (n <= 8ULL || (n & (n - 1ULL)) == 0ULL);
+    (void)clear_stuck_black_fade_impl(fade, phase, should_log);
+}
+
+typedef PS4_ABI void (*GameStateEnterFn)(void *self);
+typedef PS4_ABI void (*GameStateExitFn)(void *self);
+typedef PS4_ABI void (*GameStateUpdateFn)(void *self, float dt);
+
+static PS4_ABI void runtime_options_on_ramp_enter_hook(void *self) {
+    uint64_t base = atomic_load_explicit(&g_eboot_onramp_base, memory_order_acquire);
+    uint64_t orig = atomic_load_explicit(&g_eboot_onramp_orig_enter, memory_order_acquire);
+    atomic_store_explicit(&g_eboot_onramp_update_ticks, 0ULL, memory_order_relaxed);
+    atomic_store_explicit(&g_eboot_onramp_clear_count, 0ULL, memory_order_relaxed);
+
+    uint8_t *fade = NULL;
+    if (base != 0ULL) {
+        fade = (uint8_t *)(uintptr_t)(base + 0xa861fe4ULL);
+        volatile uint8_t *b = (volatile uint8_t *)fade;
+        int32_t hold = 0;
+        memcpy(&hold, (const void *)(fade + 0x20), sizeof(hold));
+        LOG_INFO_MSG(LOG_CAT_LOADER,
+                     "OptionsOnRamp::Enter (pre rgba=%02x,%02x,%02x,%02x active=%u dir=%u hold=%d)",
+                     (unsigned)b[0x00], (unsigned)b[0x01], (unsigned)b[0x02], (unsigned)b[0x03],
+                     (unsigned)b[0x04], (unsigned)b[0x0c], (int)hold);
+        clear_onramp_fade_rate_limited(fade, "Enter-pre");
+    }
+    if (orig != 0ULL) {
+        ((GameStateEnterFn)(uintptr_t)orig)(self);
+    }
+    if (fade != NULL) {
+        clear_onramp_fade_rate_limited(fade, "Enter-post");
+    }
+}
+
+static PS4_ABI void runtime_options_on_ramp_exit_hook(void *self) {
+    uint64_t base = atomic_load_explicit(&g_eboot_onramp_base, memory_order_acquire);
+    uint64_t orig = atomic_load_explicit(&g_eboot_onramp_orig_exit, memory_order_acquire);
+    uint64_t ticks = atomic_load_explicit(&g_eboot_onramp_update_ticks, memory_order_relaxed);
+    uint64_t clears = atomic_load_explicit(&g_eboot_onramp_clear_count, memory_order_relaxed);
+    if (base != 0ULL) {
+        const volatile uint8_t *b = (const volatile uint8_t *)(uintptr_t)(base + 0xa861fe4ULL);
+        LOG_INFO_MSG(LOG_CAT_LOADER,
+                     "OptionsOnRamp::Exit (ticks=%llu clears=%llu rgba=%02x,%02x,%02x,%02x active=%u)",
+                     (unsigned long long)ticks, (unsigned long long)clears,
+                     (unsigned)b[0x00], (unsigned)b[0x01], (unsigned)b[0x02], (unsigned)b[0x03],
+                     (unsigned)b[0x04]);
+    }
+    if (orig != 0ULL) {
+        ((GameStateExitFn)(uintptr_t)orig)(self);
+    }
+}
+
+static PS4_ABI void runtime_options_on_ramp_update_hook(void *self, float dt) {
+    uint64_t base = atomic_load_explicit(&g_eboot_onramp_base, memory_order_acquire);
+    uint64_t orig = atomic_load_explicit(&g_eboot_onramp_orig_update, memory_order_acquire);
+    uint64_t tick = atomic_fetch_add_explicit(&g_eboot_onramp_update_ticks, 1ULL, memory_order_relaxed) + 1ULL;
+
+    uint8_t *fade = NULL;
+    if (base != 0ULL) {
+        fade = (uint8_t *)(uintptr_t)(base + 0xa861fe4ULL);
+        if (tick == 1ULL) {
+            uint32_t substate = 0u;
+            if (self != NULL) {
+                memcpy(&substate, (const uint8_t *)self + 0x18, sizeof(substate));
+            }
+            const volatile uint8_t *b = (const volatile uint8_t *)fade;
+            LOG_INFO_MSG(LOG_CAT_LOADER,
+                         "OptionsOnRamp::Update first tick (substate=%u rgba=%02x,%02x,%02x,%02x active=%u)",
+                         (unsigned)substate,
+                         (unsigned)b[0x00], (unsigned)b[0x01], (unsigned)b[0x02], (unsigned)b[0x03],
+                         (unsigned)b[0x04]);
+        }
+        clear_onramp_fade_rate_limited(fade, "Update-pre");
+    }
+    if (orig != 0ULL) {
+        ((GameStateUpdateFn)(uintptr_t)orig)(self, dt);
+    }
+    if (fade != NULL) {
+        clear_onramp_fade_rate_limited(fade, "Update-post");
+    }
+}
+
+bool runtime_patch_eboot_options_on_ramp_fade(uint8_t *relro_data, uint64_t seg_vaddr,
+                                              uint64_t seg_filesz, uint64_t eboot_base) {
+    static const uint64_t k_vt_first_rva = 0x190f908ULL;
+    static const uint64_t k_vt_end_rva = 0x190f938ULL;
+    static const uint64_t k_expected_rvas[6] = {
+        0x0dc2190ULL, /* vtable[2] GetName -> "GAME_STATE_OPTIONS_ON_RAMP" */
+        0x0dc21a0ULL, /* vtable[3] */
+        0x0c05170ULL, /* vtable[4] */
+        0x0dc21c0ULL, /* vtable[5] Enter (no direct callers in eboot.bin) */
+        0x0dc2b70ULL, /* vtable[6] Exit */
+        0x0dc2da0ULL  /* vtable[7] Update */
+    };
+
+    if (!relro_data || eboot_base == 0ULL ||
+        seg_vaddr > k_vt_first_rva || seg_filesz < (k_vt_end_rva - seg_vaddr)) {
+        return false;
+    }
+
+    uint8_t *vt = relro_data + (k_vt_first_rva - seg_vaddr);
+    for (size_t i = 0; i < 6; ++i) {
+        uint64_t got = 0ULL;
+        memcpy(&got, vt + i * sizeof(uint64_t), sizeof(got));
+        if (got != eboot_base + k_expected_rvas[i]) {
+            return false;
+        }
+    }
+
+    atomic_store_explicit(&g_eboot_onramp_base, eboot_base, memory_order_release);
+    atomic_store_explicit(&g_eboot_onramp_orig_enter, eboot_base + k_expected_rvas[3], memory_order_release);
+    atomic_store_explicit(&g_eboot_onramp_orig_exit, eboot_base + k_expected_rvas[4], memory_order_release);
+    atomic_store_explicit(&g_eboot_onramp_orig_update, eboot_base + k_expected_rvas[5], memory_order_release);
+
+    uint64_t enter_hook = (uint64_t)(uintptr_t)&runtime_options_on_ramp_enter_hook;
+    uint64_t exit_hook = (uint64_t)(uintptr_t)&runtime_options_on_ramp_exit_hook;
+    uint64_t update_hook = (uint64_t)(uintptr_t)&runtime_options_on_ramp_update_hook;
+    memcpy(vt + 3u * sizeof(uint64_t), &enter_hook, sizeof(enter_hook));
+    memcpy(vt + 4u * sizeof(uint64_t), &exit_hook, sizeof(exit_hook));
+    memcpy(vt + 5u * sizeof(uint64_t), &update_hook, sizeof(update_hook));
+    return true;
+}
+
+static bool should_log_rate_limited(uint64_t n) {
+    return n <= 8ULL || (n & (n - 1ULL)) == 0ULL;
+}
+
+static bool should_log_16_or_pow2(uint64_t n) {
+    return n <= 16ULL || (n & (n - 1ULL)) == 0ULL;
+}
+
+bool runtime_sanitize_gameplay_black_fade(uint8_t *fade_struct, const char *phase, bool should_log) {
+    if (!fade_struct) {
+        return false;
+    }
+    volatile uint8_t *b = (volatile uint8_t *)fade_struct;
+    const uint8_t alpha = b[0x03];  /* 0xa861fe7 */
+    const uint8_t active = b[0x04]; /* 0xa861fe8 */
+    const uint8_t dir = b[0x0c];    /* 0xa861ff0 */
+    int32_t hold = 0;
+    memcpy(&hold, (const void *)(fade_struct + 0x20), sizeof(hold));
+
+    /* Case A: Bug 3 snap (alpha=0xff, active=1, dir=1, hold>0) never fades back out. */
+    if (active != 0u && dir != 0u && alpha == 0xffu && hold > 0) {
+        const uint8_t prev_r = b[0x00];
+        const uint8_t prev_g = b[0x01];
+        const uint8_t prev_b = b[0x02];
+        uint32_t prev_step = 0u;
+        memcpy(&prev_step, (const void *)(fade_struct + 0x08), sizeof(prev_step));
+        uint32_t new_step = (prev_step == 0u) ? 15u : ((prev_step < 5u) ? 5u : prev_step);
+        b[0x0c] = 0u; /* force fade-out direction */
+        if (new_step != prev_step) {
+            memcpy(fade_struct + 0x08, &new_step, sizeof(new_step));
+        }
+        if (should_log) {
+            LOG_INFO_MSG(LOG_CAT_LOADER,
+                         "GameplayFade[%s]: flipped stuck dir=1 hold snap to fade-out (prev rgba=%02x,%02x,%02x,%02x active=%u dir=%u step=%u->%u hold=%d)",
+                         phase ? phase : "Gameplay",
+                         (unsigned)prev_r, (unsigned)prev_g, (unsigned)prev_b, (unsigned)alpha,
+                         (unsigned)active, (unsigned)dir, (unsigned)prev_step, (unsigned)new_step,
+                         (int)hold);
+        }
+        return true;
+    }
+
+    /* Case B: Inactive fade with non-zero residual alpha leaves screen black/dim. */
+    if (active == 0u && alpha != 0u) {
+        return clear_stuck_black_fade_impl(fade_struct, phase ? phase : "Gameplay", should_log);
+    }
+    return false;
+}
+
+typedef PS4_ABI void (*PresFadeFn)(void *self);
+
+static void log_xfade_snapshot(const char *tag, uint64_t base, const uint8_t *fade, const void *self) {
+    const volatile uint8_t *fb = (const volatile uint8_t *)fade;
+    int32_t hold = 0;
+    memcpy(&hold, fade + 0x20, sizeof(hold));
+    const volatile uint8_t *xf = (const volatile uint8_t *)(uintptr_t)(base + 0xa861fd0ULL);
+    int32_t xf_alpha = 0;
+    memcpy(&xf_alpha, (const void *)(base + 0xa861fd8ULL), sizeof(xf_alpha));
+    LOG_INFO_MSG(LOG_CAT_LOADER,
+                 "%s (self=%p rgba=%02x,%02x,%02x,%02x active=%u dir=%u hold=%d xfade[active=%u cap=%u a=%d])",
+                 tag, self,
+                 (unsigned)fb[0x00], (unsigned)fb[0x01], (unsigned)fb[0x02], (unsigned)fb[0x03],
+                 (unsigned)fb[0x04], (unsigned)fb[0x0c], (int)hold,
+                 (unsigned)xf[0x00], (unsigned)xf[0x01], (int)xf_alpha);
+}
+
+static PS4_ABI void runtime_pres_fade_in_hook(void *self) {
+    uint64_t orig = atomic_load_explicit(&g_eboot_orig_pres_fade_in, memory_order_acquire);
+    uint64_t base = atomic_load_explicit(&g_eboot_fade_base, memory_order_acquire);
+    if (orig != 0ULL) {
+        ((PresFadeFn)(uintptr_t)orig)(self);
+    }
+    reset_all_gs_stuck_timers();
+    if (base != 0ULL) {
+        uint64_t n = atomic_fetch_add_explicit(&g_eboot_pres_fade_in_logs, 1ULL, memory_order_relaxed) + 1ULL;
+        if (should_log_16_or_pow2(n)) {
+            log_xfade_snapshot("PresFadeIn", base, (const uint8_t *)(uintptr_t)(base + 0xa861fe4ULL), self);
+        }
+    }
+}
+
+static PS4_ABI void runtime_pres_fade_out_hook(void *self) {
+    uint64_t orig = atomic_load_explicit(&g_eboot_orig_pres_fade_out, memory_order_acquire);
+    uint64_t base = atomic_load_explicit(&g_eboot_fade_base, memory_order_acquire);
+    uint8_t *fade = (base != 0ULL) ? (uint8_t *)(uintptr_t)(base + 0xa861fe4ULL) : NULL;
+    const char *pre_action = NULL;
+    const char *post_action = NULL;
+
+    if (fade != NULL) {
+        volatile uint8_t *b = (volatile uint8_t *)fade;
+        /* Bug 1: PresFadeOut skips cancelling an active fade-in (dir=1, active=1). */
+        if (b[0x04] != 0u && b[0x0c] != 0u) {
+            if (b[0x03] == 0u) {
+                /* Zombie fade-in hasn't darkened the screen yet; cancel it outright. */
+                b[0x04] = 0u;
+                b[0x0c] = 0u;
+                const uint64_t zero64 = 0ULL;
+                const uint32_t zero32 = 0u;
+                memcpy(fade + 0x14, &zero64, sizeof(zero64));
+                memcpy(fade + 0x1c, &zero32, sizeof(zero32));
+                memcpy(fade + 0x20, &zero32, sizeof(zero32));
+                pre_action = "cancel-zombie-in";
+            } else {
+                /* Clear active so original PresFadeOut emits a normal dir=0 fade-out. */
+                b[0x04] = 0u;
+                pre_action = "clear-active-in";
+            }
+        }
+    }
+
+    if (orig != 0ULL) {
+        ((PresFadeFn)(uintptr_t)orig)(self);
+    }
+    reset_all_gs_stuck_timers();
+
+    if (fade != NULL) {
+        volatile uint8_t *b = (volatile uint8_t *)fade;
+        if ((b[0x04] != 0u && b[0x0c] != 0u) || (b[0x04] == 0u && b[0x03] != 0u)) {
+            if (b[0x03] == 0u) {
+                b[0x04] = 0u;
+                b[0x0c] = 0u;
+                const uint64_t zero64 = 0ULL;
+                const uint32_t zero32 = 0u;
+                memcpy(fade + 0x14, &zero64, sizeof(zero64));
+                memcpy(fade + 0x1c, &zero32, sizeof(zero32));
+                memcpy(fade + 0x20, &zero32, sizeof(zero32));
+                post_action = "cancel-zero";
+            } else {
+                uint32_t step = 0u;
+                memcpy(&step, fade + 0x08, sizeof(step));
+                if (step < 15u) {
+                    step = 15u;
+                    memcpy(fade + 0x08, &step, sizeof(step));
+                }
+                const uint32_t zero32 = 0u;
+                memcpy(fade + 0x20, &zero32, sizeof(zero32)); /* hold = 0 */
+                b[0x0c] = 0u; /* dir = fade-out */
+                b[0x04] = 1u; /* active = 1 */
+                post_action = "force-out";
+            }
+        }
+
+        uint64_t n = atomic_fetch_add_explicit(&g_eboot_pres_fade_out_logs, 1ULL, memory_order_relaxed) + 1ULL;
+        if (pre_action != NULL || post_action != NULL || should_log_16_or_pow2(n)) {
+            if (n <= 16ULL || (n & (n - 1ULL)) == 0ULL || pre_action != NULL || post_action != NULL) {
+                char tag[96];
+                snprintf(tag, sizeof(tag), "PresFadeOut[pre=%s post=%s]",
+                         pre_action ? pre_action : "none",
+                         post_action ? post_action : "none");
+                log_xfade_snapshot(tag, base, fade, self);
+            }
+        }
+    }
+}
+
+static const char *const k_gameplay_gs_names[9] = {
+    "PRE_PLAY", "IN_PLAY", "BAT_PRACTICE", "WARMUP",
+    "GAME_INTRO", "LINEUP_INTRO", "BATTER_UP", "PLAY_OVER", "INNING_OVER"
+};
+
+static void gameplay_gs_enter_common(size_t idx, void *self) {
+    uint64_t base = atomic_load_explicit(&g_eboot_fade_base, memory_order_acquire);
+    uint64_t orig = atomic_load_explicit(&g_eboot_orig_gs_enter[idx], memory_order_acquire);
+    uint8_t *fade = (base != 0ULL) ? (uint8_t *)(uintptr_t)(base + 0xa861fe4ULL) : NULL;
+    atomic_store_explicit(&g_eboot_gs_stuck_since_ns[idx], 0ULL, memory_order_relaxed);
+
+    if (fade != NULL) {
+        const volatile uint8_t *fb = (const volatile uint8_t *)fade;
+        const volatile uint8_t *xf = (const volatile uint8_t *)(uintptr_t)(base + 0xa861fd0ULL);
+        if (fb[0x03] != 0u || fb[0x04] != 0u || xf[0x00] != 0u) {
+            uint64_t n = atomic_fetch_add_explicit(&g_eboot_gs_enter_logs[idx], 1ULL, memory_order_relaxed) + 1ULL;
+            if (should_log_rate_limited(n)) {
+                char tag[64];
+                snprintf(tag, sizeof(tag), "%s::Enter-pre", k_gameplay_gs_names[idx]);
+                log_xfade_snapshot(tag, base, fade, self);
+            }
+        }
+    }
+
+    if (orig != 0ULL) {
+        ((GameStateEnterFn)(uintptr_t)orig)(self);
+    }
+
+    if (fade != NULL) {
+        volatile uint8_t *b = (volatile uint8_t *)fade;
+        if (b[0x03] != 0u) {
+            int32_t hold = 0;
+            memcpy(&hold, (const void *)(fade + 0x20), sizeof(hold));
+            bool bug3_snap = (b[0x04] != 0u && b[0x0c] != 0u && b[0x03] == 0xffu && hold > 0);
+            if (bug3_snap) {
+                uint64_t f = atomic_fetch_add_explicit(&g_eboot_gameplay_fade_fixes, 1ULL, memory_order_relaxed) + 1ULL;
+                char phase[48];
+                snprintf(phase, sizeof(phase), "%s::Enter-post", k_gameplay_gs_names[idx]);
+                (void)runtime_sanitize_gameplay_black_fade(fade, phase, should_log_rate_limited(f));
+            }
+        }
+    }
+}
+
+static void gameplay_gs_update_common(size_t idx, void *self, float dt) {
+    uint64_t base = atomic_load_explicit(&g_eboot_fade_base, memory_order_acquire);
+    uint64_t orig = atomic_load_explicit(&g_eboot_orig_gs_update[idx], memory_order_acquire);
+    if (orig != 0ULL) {
+        ((GameStateUpdateFn)(uintptr_t)orig)(self, dt);
+    }
+    if (base != 0ULL) {
+        uint8_t *fade = (uint8_t *)(uintptr_t)(base + 0xa861fe4ULL);
+        volatile uint8_t *b = (volatile uint8_t *)fade;
+        if (b[0x03] == 0u) {
+            if (atomic_load_explicit(&g_eboot_gs_stuck_since_ns[idx], memory_order_relaxed) != 0ULL) {
+                atomic_store_explicit(&g_eboot_gs_stuck_since_ns[idx], 0ULL, memory_order_relaxed);
+            }
+            return;
+        }
+        int32_t hold = 0;
+        memcpy(&hold, (const void *)(fade + 0x20), sizeof(hold));
+        bool bug3_snap = (b[0x04] != 0u && b[0x0c] != 0u && b[0x03] == 0xffu && hold > 0);
+        if (bug3_snap) {
+            if (atomic_load_explicit(&g_eboot_gs_stuck_since_ns[idx], memory_order_relaxed) != 0ULL) {
+                atomic_store_explicit(&g_eboot_gs_stuck_since_ns[idx], 0ULL, memory_order_relaxed);
+            }
+            uint64_t f = atomic_fetch_add_explicit(&g_eboot_gameplay_fade_fixes, 1ULL, memory_order_relaxed) + 1ULL;
+            char phase[48];
+            snprintf(phase, sizeof(phase), "%s::Update-post", k_gameplay_gs_names[idx]);
+            (void)runtime_sanitize_gameplay_black_fade(fade, phase, should_log_rate_limited(f));
+        } else if (b[0x04] == 0u) {
+            uint64_t since = atomic_load_explicit(&g_eboot_gs_stuck_since_ns[idx], memory_order_relaxed);
+            uint64_t now_ns = plat_time_ns();
+            uint64_t elapsed_ms = (since != 0ULL && now_ns >= since) ? ((now_ns - since) / 1000000ULL) : 0ULL;
+            bool rescue = runtime_gameplay_fade_should_rescue(idx, &since, now_ns);
+            atomic_store_explicit(&g_eboot_gs_stuck_since_ns[idx], since, memory_order_relaxed);
+            if (rescue) {
+                if (idx < 4u) {
+                    uint64_t f = atomic_fetch_add_explicit(&g_eboot_gameplay_fade_fixes, 1ULL, memory_order_relaxed) + 1ULL;
+                    char phase[48];
+                    snprintf(phase, sizeof(phase), "%s::Update-post", k_gameplay_gs_names[idx]);
+                    (void)runtime_sanitize_gameplay_black_fade(fade, phase, should_log_rate_limited(f));
+                } else {
+                    const uint8_t prev_r = b[0x00];
+                    const uint8_t prev_g = b[0x01];
+                    const uint8_t prev_b = b[0x02];
+                    const uint8_t prev_a = b[0x03];
+                    const uint8_t prev_dir = b[0x0c];
+                    uint32_t step = 15u;
+                    const uint64_t zero64 = 0ULL;
+                    const uint32_t zero32 = 0u;
+                    memcpy(fade + 0x08, &step, sizeof(step));
+                    memcpy(fade + 0x14, &zero64, sizeof(zero64));
+                    memcpy(fade + 0x1c, &zero32, sizeof(zero32));
+                    memcpy(fade + 0x20, &zero32, sizeof(zero32));
+                    b[0x0c] = 0u;
+                    b[0x04] = 1u;
+                    uint64_t f = atomic_fetch_add_explicit(&g_eboot_gameplay_fade_fixes, 1ULL, memory_order_relaxed) + 1ULL;
+                    if (should_log_rate_limited(f)) {
+                        LOG_INFO_MSG(LOG_CAT_LOADER,
+                                     "GameplayFade[%s::Update-stuck]: triggered fade-out after %llu ms stuck opaque (rgba=%02x,%02x,%02x,%02x dir=%u)",
+                                     k_gameplay_gs_names[idx], (unsigned long long)elapsed_ms,
+                                     (unsigned)prev_r, (unsigned)prev_g, (unsigned)prev_b, (unsigned)prev_a,
+                                     (unsigned)prev_dir);
+                    }
+                }
+            }
+        } else if (atomic_load_explicit(&g_eboot_gs_stuck_since_ns[idx], memory_order_relaxed) != 0ULL) {
+            atomic_store_explicit(&g_eboot_gs_stuck_since_ns[idx], 0ULL, memory_order_relaxed);
+        }
+    }
+}
+
+static PS4_ABI void runtime_gs_enter_hook_0(void *self) { gameplay_gs_enter_common(0, self); }
+static PS4_ABI void runtime_gs_enter_hook_1(void *self) { gameplay_gs_enter_common(1, self); }
+static PS4_ABI void runtime_gs_enter_hook_2(void *self) { gameplay_gs_enter_common(2, self); }
+static PS4_ABI void runtime_gs_enter_hook_3(void *self) { gameplay_gs_enter_common(3, self); }
+static PS4_ABI void runtime_gs_enter_hook_4(void *self) { gameplay_gs_enter_common(4, self); }
+static PS4_ABI void runtime_gs_enter_hook_5(void *self) { gameplay_gs_enter_common(5, self); }
+static PS4_ABI void runtime_gs_enter_hook_6(void *self) { gameplay_gs_enter_common(6, self); }
+static PS4_ABI void runtime_gs_enter_hook_7(void *self) { gameplay_gs_enter_common(7, self); }
+static PS4_ABI void runtime_gs_enter_hook_8(void *self) { gameplay_gs_enter_common(8, self); }
+
+static PS4_ABI void runtime_gs_update_hook_0(void *self, float dt) { gameplay_gs_update_common(0, self, dt); }
+static PS4_ABI void runtime_gs_update_hook_1(void *self, float dt) { gameplay_gs_update_common(1, self, dt); }
+static PS4_ABI void runtime_gs_update_hook_2(void *self, float dt) { gameplay_gs_update_common(2, self, dt); }
+static PS4_ABI void runtime_gs_update_hook_3(void *self, float dt) { gameplay_gs_update_common(3, self, dt); }
+static PS4_ABI void runtime_gs_update_hook_4(void *self, float dt) { gameplay_gs_update_common(4, self, dt); }
+static PS4_ABI void runtime_gs_update_hook_5(void *self, float dt) { gameplay_gs_update_common(5, self, dt); }
+static PS4_ABI void runtime_gs_update_hook_6(void *self, float dt) { gameplay_gs_update_common(6, self, dt); }
+static PS4_ABI void runtime_gs_update_hook_7(void *self, float dt) { gameplay_gs_update_common(7, self, dt); }
+static PS4_ABI void runtime_gs_update_hook_8(void *self, float dt) { gameplay_gs_update_common(8, self, dt); }
+
+uint8_t runtime_eval_game_app_fade_gate(uint32_t *pending_req_ptr, uint8_t is_busy,
+                                        uint8_t *fade_struct, uint64_t eboot_base,
+                                        const void *game_app) {
+    if (!pending_req_ptr) {
+        return 0u;
+    }
+    const uint32_t req = *pending_req_ptr;
+    if (req == 0u) {
+        return 0u;
+    }
+
+    if (req == 1u) {
+        if (fade_struct != NULL) {
+            volatile uint8_t *b = (volatile uint8_t *)fade_struct;
+            const uint8_t alpha = b[0x03];
+            const uint8_t active = b[0x04];
+            const uint8_t dir = b[0x0c];
+
+            /* Subcase A: active Fade-IN racing Fade-OUT -> cancel or reverse instead of dropping. */
+            if (active != 0u && dir != 0u) {
+                const char *action;
+                if (alpha == 0u) {
+                    b[0x04] = 0u;
+                    b[0x0c] = 0u;
+                    const uint64_t zero64 = 0ULL;
+                    const uint32_t zero32 = 0u;
+                    memcpy(fade_struct + 0x14, &zero64, sizeof(zero64));
+                    memcpy(fade_struct + 0x1c, &zero32, sizeof(zero32));
+                    memcpy(fade_struct + 0x20, &zero32, sizeof(zero32));
+                    action = "cancel-zombie-in";
+                } else {
+                    uint32_t step = 0u;
+                    memcpy(&step, fade_struct + 0x08, sizeof(step));
+                    if (step < 15u) {
+                        step = 15u;
+                        memcpy(fade_struct + 0x08, &step, sizeof(step));
+                    }
+                    const uint32_t zero32 = 0u;
+                    memcpy(fade_struct + 0x20, &zero32, sizeof(zero32)); /* hold = 0 */
+                    b[0x0c] = 0u; /* dir = fade-out */
+                    b[0x04] = 1u; /* active = 1 */
+                    action = "reverse-to-out";
+                }
+                *pending_req_ptr = 0u;
+                uint64_t r = atomic_fetch_add_explicit(&g_eboot_fade_gate_rescues, 1ULL, memory_order_relaxed) + 1ULL;
+                if (should_log_16_or_pow2(r)) {
+                    LOG_INFO_MSG(LOG_CAT_LOADER,
+                                 "GameAppFadeGate: rescued Fade-OUT racing active Fade-IN (action=%s prev_a=%02x busy=%u)",
+                                 action, (unsigned)alpha, (unsigned)(is_busy != 0u));
+                }
+                return 0u;
+            }
+
+            /* Subcase B: already fading out. */
+            if (active != 0u && dir == 0u) {
+                *pending_req_ptr = 0u;
+                return 0u;
+            }
+
+            /* Subcase C: another fade/crossfade is busy -> preserve req=1 to retry next frame. */
+            if (is_busy != 0u) {
+                if (alpha == 0u) {
+                    *pending_req_ptr = 0u;
+                    return 0u;
+                }
+                uint64_t r = atomic_fetch_add_explicit(&g_eboot_fade_gate_rescues, 1ULL, memory_order_relaxed) + 1ULL;
+                if (should_log_16_or_pow2(r)) {
+                    LOG_INFO_MSG(LOG_CAT_LOADER,
+                                 "GameAppFadeGate: deferred Fade-OUT while busy=1 (alpha=%02x)",
+                                 (unsigned)alpha);
+                }
+                return 0u;
+            }
+
+            /* Subcase D: not busy -> drop if already clear, else proceed to original 0x961faa. */
+            if (alpha == 0u) {
+                *pending_req_ptr = 0u;
+                return 0u;
+            }
+            if (eboot_base != 0ULL) {
+                uint64_t n = atomic_fetch_add_explicit(&g_eboot_fade_gate_logs, 1ULL, memory_order_relaxed) + 1ULL;
+                if (should_log_16_or_pow2(n)) {
+                    log_xfade_snapshot("GameAppFadeGate[req=1 proceed]", eboot_base, fade_struct, game_app);
+                }
+            }
+            return 1u;
+        }
+        return (is_busy != 0u) ? 0u : 1u;
+    }
+
+    /* req != 1 (req=2 Fade-IN, req=3 Crossfade, etc.) */
+    if (eboot_base != 0ULL && fade_struct != NULL) {
+        uint64_t n = atomic_fetch_add_explicit(&g_eboot_fade_gate_logs, 1ULL, memory_order_relaxed) + 1ULL;
+        if (should_log_16_or_pow2(n)) {
+            char tag[64];
+            snprintf(tag, sizeof(tag), "GameAppFadeGate[req=%u busy=%u]",
+                     (unsigned)req, (unsigned)(is_busy != 0u));
+            log_xfade_snapshot(tag, eboot_base, fade_struct, game_app);
+        }
+    }
+    if (is_busy != 0u) {
+        *pending_req_ptr = 0u;
+        return 0u;
+    }
+    return 1u;
+}
+
+typedef PS4_ABI uint8_t (*GameAppIsFadeBusyFn)(void *self);
+
+static PS4_ABI uint8_t runtime_game_app_fade_gate_hook(void *game_app) {
+    if (!game_app) {
+        return 0u;
+    }
+    uint32_t *req_ptr = (uint32_t *)((uint8_t *)game_app + 0x3c);
+    uint8_t *vt = *(uint8_t **)game_app;
+    GameAppIsFadeBusyFn is_busy_fn = NULL;
+    if (vt) {
+        memcpy(&is_busy_fn, vt + 0x158, sizeof(is_busy_fn));
+    }
+    uint8_t busy = is_busy_fn ? is_busy_fn(game_app) : 0u;
+    uint64_t base = atomic_load_explicit(&g_eboot_fade_base, memory_order_acquire);
+    uint8_t *fade = (base != 0ULL) ? (uint8_t *)(uintptr_t)(base + 0xa861fe4ULL) : NULL;
+    return runtime_eval_game_app_fade_gate(req_ptr, busy, fade, base, game_app);
+}
+
+bool runtime_patch_eboot_game_app_fade_gate(uint8_t *seg_data, uint64_t seg_vaddr,
+                                            uint64_t seg_filesz, uint64_t eboot_base) {
+    static const uint64_t k_gate_rva = 0x961f8aULL;
+    static const uint64_t k_gate_end_rva = 0x961faaULL;
+    static const uint8_t k_sig[32] = {
+        0x41, 0x83, 0x7d, 0x3c, 0x00,
+        0x0f, 0x84, 0xd0, 0x03, 0x00, 0x00,
+        0x49, 0x8b, 0x45, 0x00,
+        0x4c, 0x89, 0xef,
+        0xff, 0x90, 0x58, 0x01, 0x00, 0x00,
+        0x84, 0xc0,
+        0x0f, 0x85, 0xb3, 0x03, 0x00, 0x00
+    };
+
+    if (!seg_data || eboot_base == 0ULL ||
+        seg_vaddr > k_gate_rva || seg_filesz < (k_gate_end_rva - seg_vaddr)) {
+        return false;
+    }
+
+    uint8_t *gate = seg_data + (k_gate_rva - seg_vaddr);
+    if (memcmp(gate, k_sig, sizeof(k_sig)) != 0) {
+        return false;
+    }
+
+    atomic_store_explicit(&g_eboot_fade_base, eboot_base, memory_order_release);
+
+    uint64_t hook_addr = (uint64_t)(uintptr_t)&runtime_game_app_fade_gate_hook;
+    gate[0]  = 0x41; gate[1] = 0x83; gate[2] = 0x7d; gate[3] = 0x3c; gate[4] = 0x00; /* cmp dword ptr [r13+0x3c], 0 */
+    gate[5]  = 0x74; gate[6] = 0x13;                                                 /* je +0x13 -> 0x961fa4 */
+    gate[7]  = 0x4c; gate[8] = 0x89; gate[9] = 0xef;                                 /* mov rdi, r13 */
+    gate[10] = 0x48; gate[11] = 0xb8;                                                /* movabs rax, hook_addr */
+    memcpy(gate + 12, &hook_addr, sizeof(hook_addr));
+    gate[20] = 0xff; gate[21] = 0xd0;                                                /* call rax */
+    gate[22] = 0x84; gate[23] = 0xc0;                                                /* test al, al */
+    gate[24] = 0x90; gate[25] = 0x90;                                                /* nop; nop */
+    gate[26] = 0x0f; gate[27] = 0x84; gate[28] = 0xbb; gate[29] = 0x03; gate[30] = 0x00; gate[31] = 0x00; /* je 0x962365 */
+    return true;
+}
+
+typedef PS4_ABI void (*GameAppInitBaseFn)(void *self);
+
+static PS4_ABI void runtime_game_app_init_base_hook(void *self) {
+    uint64_t orig = atomic_load_explicit(&g_eboot_orig_game_app_init_base, memory_order_acquire);
+    uint32_t prev_req = 0u;
+    if (self != NULL) {
+        memcpy(&prev_req, (const uint8_t *)self + 0x3c, sizeof(prev_req));
+    }
+    if (orig != 0ULL) {
+        ((GameAppInitBaseFn)(uintptr_t)orig)(self);
+    }
+    if (self != NULL) {
+        uint32_t post_req = 0u;
+        memcpy(&post_req, (const uint8_t *)self + 0x3c, sizeof(post_req));
+        if (post_req != 0u) {
+            const uint32_t zero32 = 0u;
+            memcpy((uint8_t *)self + 0x3c, &zero32, sizeof(zero32));
+            LOG_INFO_MSG(LOG_CAT_LOADER,
+                         "GameApp::InitBase: cleared stale uninitialized pending_fade at +0x3c (self=%p pre=%u post=%u -> 0)",
+                         self, (unsigned)prev_req, (unsigned)post_req);
+        }
+    }
+}
+
+uint32_t runtime_patch_eboot_global_fade_fixes(uint8_t *relro_data, uint64_t seg_vaddr,
+                                               uint64_t seg_filesz, uint64_t eboot_base) {
+    static const uint64_t k_pres_vt_rvas[5] = {
+        0x018dd448ULL, /* 0x018dd048 + 0x400 */
+        0x0190f128ULL, /* 0x0190ed28 + 0x400 (Gameplay: Exhibition / Retro Mode / Options Explorer) */
+        0x01917020ULL, /* 0x01916c20 + 0x400 (Home Run Derby) */
+        0x01926618ULL, /* 0x01926218 + 0x400 (Base) */
+        0x019318a0ULL  /* 0x019314a0 + 0x400 (Training / Practice) */
+    };
+    static const uint64_t k_pres_expected[3] = {
+        0x012c5d90ULL, /* +0x400 PresFadeUpdate */
+        0x012c5ea0ULL, /* +0x408 PresFadeIn */
+        0x012c6730ULL  /* +0x410 PresFadeOut */
+    };
+    typedef struct GameplayGsSpec {
+        uint64_t first_rva;
+        uint64_t expected[6];
+    } GameplayGsSpec;
+    static const GameplayGsSpec k_gs_specs[9] = {
+        { 0x0190fa40ULL, { 0x00dd3690ULL, 0x00dd36a0ULL, 0x00c05170ULL, 0x00dd3700ULL, 0x00dd37b0ULL, 0x00dd38e0ULL } }, /* PRE_PLAY */
+        { 0x0190e4f0ULL, { 0x00c797e0ULL, 0x00c797f0ULL, 0x00c05170ULL, 0x00c79810ULL, 0x00c798f0ULL, 0x00c79920ULL } }, /* IN_PLAY */
+        { 0x0190dda0ULL, { 0x00c0ed10ULL, 0x00c0ed20ULL, 0x00c05170ULL, 0x00c0ed30ULL, 0x00c0f530ULL, 0x00c0f580ULL } }, /* BAT_PRACTICE */
+        { 0x0190ec00ULL, { 0x00d2deb0ULL, 0x00d2dec0ULL, 0x00c05170ULL, 0x00d2dee0ULL, 0x00d2e4c0ULL, 0x00d2e6b0ULL } }, /* WARMUP */
+        { 0x0190e118ULL, { 0x00c55410ULL, 0x00c55420ULL, 0x00c05170ULL, 0x00c55430ULL, 0x00c554d0ULL, 0x00c554e0ULL } }, /* GAME_INTRO */
+        { 0x0190e5e8ULL, { 0x00ceae80ULL, 0x00ceae90ULL, 0x00c05170ULL, 0x00ceaeb0ULL, 0x00ceb330ULL, 0x00ceb350ULL } }, /* LINEUP_INTRO */
+        { 0x0190dee0ULL, { 0x00c1b950ULL, 0x00c1b960ULL, 0x00c05170ULL, 0x00c1b990ULL, 0x00c2c1d0ULL, 0x00c2c200ULL } }, /* BATTER_UP */
+        { 0x0190e980ULL, { 0x00cfc150ULL, 0x00cfc160ULL, 0x00c05170ULL, 0x00cfc190ULL, 0x00cfc750ULL, 0x00cfc990ULL } }, /* PLAY_OVER */
+        { 0x0190e3b8ULL, { 0x00c6ce30ULL, 0x00c05160ULL, 0x00c05170ULL, 0x00c6ce40ULL, 0x00c6d2b0ULL, 0x00c6d4a0ULL } }  /* INNING_OVER */
+    };
+    static const uint64_t k_enter_hooks[9] = {
+        (uint64_t)(uintptr_t)&runtime_gs_enter_hook_0,
+        (uint64_t)(uintptr_t)&runtime_gs_enter_hook_1,
+        (uint64_t)(uintptr_t)&runtime_gs_enter_hook_2,
+        (uint64_t)(uintptr_t)&runtime_gs_enter_hook_3,
+        (uint64_t)(uintptr_t)&runtime_gs_enter_hook_4,
+        (uint64_t)(uintptr_t)&runtime_gs_enter_hook_5,
+        (uint64_t)(uintptr_t)&runtime_gs_enter_hook_6,
+        (uint64_t)(uintptr_t)&runtime_gs_enter_hook_7,
+        (uint64_t)(uintptr_t)&runtime_gs_enter_hook_8
+    };
+    static const uint64_t k_update_hooks[9] = {
+        (uint64_t)(uintptr_t)&runtime_gs_update_hook_0,
+        (uint64_t)(uintptr_t)&runtime_gs_update_hook_1,
+        (uint64_t)(uintptr_t)&runtime_gs_update_hook_2,
+        (uint64_t)(uintptr_t)&runtime_gs_update_hook_3,
+        (uint64_t)(uintptr_t)&runtime_gs_update_hook_4,
+        (uint64_t)(uintptr_t)&runtime_gs_update_hook_5,
+        (uint64_t)(uintptr_t)&runtime_gs_update_hook_6,
+        (uint64_t)(uintptr_t)&runtime_gs_update_hook_7,
+        (uint64_t)(uintptr_t)&runtime_gs_update_hook_8
+    };
+
+    if (!relro_data || eboot_base == 0ULL) {
+        return 0u;
+    }
+
+    reset_all_gs_stuck_timers();
+    uint32_t patched = 0u;
+    const uint64_t fade_in_hook = (uint64_t)(uintptr_t)&runtime_pres_fade_in_hook;
+    const uint64_t fade_out_hook = (uint64_t)(uintptr_t)&runtime_pres_fade_out_hook;
+
+    for (size_t i = 0; i < 5; ++i) {
+        const uint64_t first_rva = k_pres_vt_rvas[i];
+        const uint64_t end_rva = first_rva + 3u * sizeof(uint64_t);
+        if (seg_vaddr > first_rva || seg_filesz < (end_rva - seg_vaddr)) {
+            continue;
+        }
+        uint8_t *vt = relro_data + (first_rva - seg_vaddr);
+        bool match = true;
+        for (size_t j = 0; j < 3; ++j) {
+            uint64_t got = 0ULL;
+            memcpy(&got, vt + j * sizeof(uint64_t), sizeof(got));
+            if (got != eboot_base + k_pres_expected[j]) {
+                match = false;
+                break;
+            }
+        }
+        if (!match) {
+            continue;
+        }
+        atomic_store_explicit(&g_eboot_fade_base, eboot_base, memory_order_release);
+        atomic_store_explicit(&g_eboot_orig_pres_fade_in, eboot_base + k_pres_expected[1], memory_order_release);
+        atomic_store_explicit(&g_eboot_orig_pres_fade_out, eboot_base + k_pres_expected[2], memory_order_release);
+        memcpy(vt + 1u * sizeof(uint64_t), &fade_in_hook, sizeof(fade_in_hook));
+        memcpy(vt + 2u * sizeof(uint64_t), &fade_out_hook, sizeof(fade_out_hook));
+        patched++;
+    }
+
+    for (size_t i = 0; i < 9; ++i) {
+        const uint64_t first_rva = k_gs_specs[i].first_rva;
+        const uint64_t end_rva = first_rva + 6u * sizeof(uint64_t);
+        if (seg_vaddr > first_rva || seg_filesz < (end_rva - seg_vaddr)) {
+            continue;
+        }
+        uint8_t *vt = relro_data + (first_rva - seg_vaddr);
+        bool match = true;
+        for (size_t j = 0; j < 6; ++j) {
+            uint64_t got = 0ULL;
+            memcpy(&got, vt + j * sizeof(uint64_t), sizeof(got));
+            if (got != eboot_base + k_gs_specs[i].expected[j]) {
+                match = false;
+                break;
+            }
+        }
+        if (!match) {
+            continue;
+        }
+        atomic_store_explicit(&g_eboot_fade_base, eboot_base, memory_order_release);
+        atomic_store_explicit(&g_eboot_orig_gs_enter[i], eboot_base + k_gs_specs[i].expected[3], memory_order_release);
+        atomic_store_explicit(&g_eboot_orig_gs_update[i], eboot_base + k_gs_specs[i].expected[5], memory_order_release);
+        memcpy(vt + 3u * sizeof(uint64_t), &k_enter_hooks[i], sizeof(k_enter_hooks[i]));
+        memcpy(vt + 5u * sizeof(uint64_t), &k_update_hooks[i], sizeof(k_update_hooks[i]));
+        patched++;
+    }
+
+    typedef struct GameAppInitSpec {
+        uint64_t first_rva;   /* vtable + 0x70 */
+        uint64_t expected[4]; /* +0x70, +0x78, +0x80 (InitBase), +0x88 */
+    } GameAppInitSpec;
+    static const GameAppInitSpec k_app_init_specs[4] = {
+        { 0x01909248ULL, { 0x00959fd0ULL, 0x009cdc60ULL, 0x0095b1c0ULL, 0x0095b240ULL } }, /* GAME */
+        { 0x019151b0ULL, { 0x00959fd0ULL, 0x00ed7880ULL, 0x0095b1c0ULL, 0x0095b240ULL } }, /* HRDerby */
+        { 0x01920550ULL, { 0x00959fd0ULL, 0x011c06f0ULL, 0x0095b1c0ULL, 0x0095b240ULL } }, /* Oz / Practice */
+        { 0x0192e380ULL, { 0x00959fd0ULL, 0x013a5e60ULL, 0x0095b1c0ULL, 0x0095b240ULL } }  /* Training */
+    };
+    const uint64_t init_base_hook = (uint64_t)(uintptr_t)&runtime_game_app_init_base_hook;
+
+    for (size_t i = 0; i < 4; ++i) {
+        const uint64_t first_rva = k_app_init_specs[i].first_rva;
+        const uint64_t end_rva = first_rva + 4u * sizeof(uint64_t);
+        if (seg_vaddr > first_rva || seg_filesz < (end_rva - seg_vaddr)) {
+            continue;
+        }
+        uint8_t *vt = relro_data + (first_rva - seg_vaddr);
+        bool match = true;
+        for (size_t j = 0; j < 4; ++j) {
+            uint64_t got = 0ULL;
+            memcpy(&got, vt + j * sizeof(uint64_t), sizeof(got));
+            if (got != eboot_base + k_app_init_specs[i].expected[j]) {
+                match = false;
+                break;
+            }
+        }
+        if (!match) {
+            continue;
+        }
+        atomic_store_explicit(&g_eboot_orig_game_app_init_base, eboot_base + 0x0095b1c0ULL, memory_order_release);
+        memcpy(vt + 2u * sizeof(uint64_t), &init_base_hook, sizeof(init_base_hook));
+        patched++;
+    }
+
+    return patched;
 }
 
 static void track_current_thread(RuntimeContext *rt) {
@@ -1356,6 +2242,24 @@ bool runtime_prepare_modules(RuntimeContext *ctx) {
                                  "UnlockFPS eboot: signature mismatch in frame pacer (0x5296ef/0x5298b3/0x5298e9/0x16751fc); skipping guest patch");
                 }
             }
+
+            if (strcmp(mod->name, "eboot") == 0 &&
+                seg->vaddr <= 0x1773ad0ULL && seg->filesz >= (0x177e26cULL - seg->vaddr)) {
+                const char *neo_h_env = getenv("BB_NEO_DISPLAY_HEIGHT");
+                unsigned long neo_h = neo_h_env ? strtoul(neo_h_env, NULL, 10) : 0UL;
+                if (neo_h == 1080UL || neo_h == 1440UL || neo_h == 2160UL) {
+                    if (runtime_patch_eboot_neo_display_height(code, seg->vaddr, seg->filesz,
+                                                               (uint32_t)neo_h)) {
+                        ctx->stats.eboot_neo_display_height = (uint32_t)neo_h;
+                        LOG_INFO_MSG(LOG_CAT_LOADER,
+                                     "NeoDisplay eboot: locked PS4 Pro display mode to %up (tables 0x1773ad0/0x177e260)",
+                                     (unsigned)neo_h);
+                    } else {
+                        LOG_WARN_MSG(LOG_CAT_LOADER,
+                                     "NeoDisplay eboot: signature mismatch in resolution tables (0x1773ad0/0x177e260); skipping guest patch");
+                    }
+                }
+            }
         }
 
         if (ctx->config.patch_red_zone) {
@@ -1387,6 +2291,61 @@ bool runtime_prepare_modules(RuntimeContext *ctx) {
                 ctx->stats.red_zone_total.skipped_indirect += rz_st.skipped_indirect;
                 ctx->stats.red_zone_total.skipped_lsda += rz_st.skipped_lsda;
                 ctx->stats.red_zone_total.skipped_undecodable += rz_st.skipped_undecodable;
+            }
+        }
+
+        if (strcmp(mod->name, "eboot") == 0) {
+            const char *disable_fade = getenv("MLB17_DISABLE_FADE_HOOKS");
+            if (disable_fade && disable_fade[0] != '\0' && disable_fade[0] != '0') {
+                LOG_INFO_MSG(LOG_CAT_LOADER,
+                             "FadeHooks eboot: disabled via MLB17_DISABLE_FADE_HOOKS=1");
+            } else {
+                bool patched = false;
+                bool gate_patched = false;
+                uint32_t global_patched = 0u;
+                if (mod->mapped_size > 0xa862008ULL) {
+                    for (size_t s = 0; s < mod->segment_count; ++s) {
+                        const LoadedSegment *seg = &mod->segments[s];
+                        if (seg->type == PT_LOAD && (seg->elf_flags & 1u) != 0u && seg->filesz > 0) {
+                            uint8_t *text = (uint8_t *)(uintptr_t)(mod->base_addr + seg->vaddr);
+                            if (!gate_patched) {
+                                gate_patched = runtime_patch_eboot_game_app_fade_gate(
+                                    text, seg->vaddr, seg->filesz, mod->base_addr);
+                            }
+                        } else if (seg->type == PT_SCE_RELRO && seg->filesz > 0) {
+                            uint8_t *relro = (uint8_t *)(uintptr_t)(mod->base_addr + seg->vaddr);
+                            patched = runtime_patch_eboot_options_on_ramp_fade(
+                                relro, seg->vaddr, seg->filesz, mod->base_addr);
+                            global_patched = runtime_patch_eboot_global_fade_fixes(
+                                relro, seg->vaddr, seg->filesz, mod->base_addr);
+                        }
+                    }
+                }
+                if (patched) {
+                    ctx->stats.eboot_onramp_fade_patched = true;
+                    LOG_INFO_MSG(LOG_CAT_LOADER,
+                                 "OptionsOnRamp eboot: hooked GAME_STATE_OPTIONS_ON_RAMP Enter/Exit/Update (vtable 0x190f920..0x190f930) to clear stuck Black Fade");
+                } else {
+                    LOG_WARN_MSG(LOG_CAT_LOADER,
+                                 "OptionsOnRamp eboot: vtable signature mismatch at 0x190f908..0x190f930; skipping Black Fade hook");
+                }
+                ctx->stats.eboot_game_app_fade_gate_patched = gate_patched;
+                if (gate_patched) {
+                    LOG_INFO_MSG(LOG_CAT_LOADER,
+                                 "GameAppFadeGate eboot: hooked ProcessPendingFade gate (0x961f8a..0x961faa) to prevent dropped Fade-OUT");
+                } else {
+                    LOG_WARN_MSG(LOG_CAT_LOADER,
+                                 "GameAppFadeGate eboot: signature mismatch at 0x961f8a..0x961faa; skipping fade gate hook");
+                }
+                ctx->stats.eboot_fade_hooks_patched = global_patched;
+                if (global_patched > 0u) {
+                    LOG_INFO_MSG(LOG_CAT_LOADER,
+                                 "GlobalFade eboot: hooked %u vtables (5 PresentationDirector + 9 Gameplay/Intro GAME_STATE + 4 GameApp::InitBase) to fix stuck Black Fade",
+                                 (unsigned)global_patched);
+                } else {
+                    LOG_WARN_MSG(LOG_CAT_LOADER,
+                                 "GlobalFade eboot: no PresentationDirector/Gameplay GAME_STATE vtables matched; skipping global fade hooks");
+                }
             }
         }
 
@@ -1676,6 +2635,7 @@ void runtime_destroy(RuntimeContext *ctx) {
 
     if (g_active_rt == ctx) g_active_rt = NULL;
     atomic_store_explicit(&g_eboot_fps_base, 0ULL, memory_order_release);
+    atomic_store_explicit(&g_eboot_fade_base, 0ULL, memory_order_release);
     ctx->initialized = false;
     ctx->modules_prepared = false;
 }

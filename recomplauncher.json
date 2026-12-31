@@ -1,0 +1,364 @@
+{
+  "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
+  "format": 1,
+  "name": "MLB The Show 17",
+  "repo": "kelvin-quida/mlb-17-pc",
+  "inputs": [
+    {
+      "id": "game",
+      "label": "Your copy of MLB The Show 17 (CUSA06387): its extracted PS4 game folder.",
+      "help": "Select the extracted PS4 game folder containing eboot.bin, sce_sys/param.sfo, sce_module/libc.prx, sce_module/libSceFios2.prx, and PS4/ffmpeg.prx.",
+      "formats": [
+        {
+          "type": "folder"
+        }
+      ],
+      "check": {
+        "file": "eboot.bin",
+        "ids": [
+          "CUSA06387"
+        ]
+      }
+    }
+  ],
+  "start": {
+    "program": [
+      "mlb17-run.exe"
+    ],
+    "args": [
+      "{input:game}",
+      "--user-dir",
+      "{data}",
+      "--stage",
+      "eboot",
+      "--window",
+      "--timeout-ms",
+      "0"
+    ],
+    "env": {
+      "BB_CONFIG": "{data}/bbport.ini"
+    },
+    "opens": "game"
+  },
+  "saves": [
+    "{data}/savedata0",
+    "{data}/bbport.ini"
+  ],
+  "folders": {
+    "saves": [
+      {
+        "path": "{data}/savedata0"
+      }
+    ],
+    "cache": [
+      {
+        "path": "{data}/bbgpu/cache"
+      },
+      {
+        "path": "{data}/temp0"
+      }
+    ],
+    "logs": [
+      {
+        "path": "{data}/bbgpu/log"
+      }
+    ]
+  },
+  "actions": [
+    {
+      "id": "saves",
+      "label": "Open Saves Folder",
+      "open": "saves"
+    },
+    {
+      "id": "clear-cache",
+      "label": "Clear Shader Cache",
+      "help": "Clears cached Vulkan pipelines and temporary runtime files.",
+      "clear": "cache"
+    }
+  ],
+  "exit_codes": {
+    "1": "MLB 17 PC failed to start. Make sure your GPU driver supports Vulkan 1.3 and that your extracted CUSA06387 folder contains eboot.bin, sce_module/libc.prx, sce_module/libSceFios2.prx, and PS4/ffmpeg.prx.",
+    "2": "Invalid launch arguments or game folder not found. Select your extracted MLB The Show 17 (CUSA06387) folder again on the game's page."
+  },
+  "settings": [
+    {
+      "id": "window",
+      "label": "Window Mode",
+      "group": "Display",
+      "in": "args",
+      "help": "Choose windowed or fullscreen display mode. Default keeps the setting saved in the in-game menu.",
+      "choices": [
+        {
+          "label": "Default (In-Game Setting)",
+          "args": []
+        },
+        {
+          "label": "Windowed",
+          "args": [
+            "--windowed"
+          ]
+        },
+        {
+          "label": "Fullscreen",
+          "args": [
+            "--fullscreen"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "resolution",
+      "label": "Output Resolution",
+      "group": "Display",
+      "in": "args",
+      "help": "Output and window resolution. 1440p and 4K look sharpest when paired with PS4 Pro (Neo) Mode or an upscaler.",
+      "choices": [
+        {
+          "label": "Default (In-Game Setting)",
+          "args": []
+        },
+        {
+          "label": "720p (1280x720)",
+          "args": [
+            "--resolution=1280x720"
+          ]
+        },
+        {
+          "label": "1080p (1920x1080)",
+          "args": [
+            "--resolution=1920x1080"
+          ]
+        },
+        {
+          "label": "1440p (2560x1440)",
+          "args": [
+            "--resolution=2560x1440"
+          ]
+        },
+        {
+          "label": "4K (3840x2160)",
+          "args": [
+            "--resolution=3840x2160"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "vsync",
+      "label": "VSync",
+      "group": "Graphics",
+      "in": "args",
+      "help": "Synchronize frames with your monitor refresh rate to prevent screen tearing.",
+      "choices": [
+        {
+          "label": "On (Default)",
+          "args": []
+        },
+        {
+          "label": "Off",
+          "args": [
+            "--vsync=off"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "unlock_fps",
+      "label": "Unlock Gameplay FPS",
+      "group": "Graphics",
+      "in": "args",
+      "help": "Unlocks gameplay framerate using an 8192 Hz simulation grid while keeping menus, loading screens, and movies at 60 FPS.",
+      "choices": [
+        {
+          "label": "Off (60 FPS)",
+          "args": []
+        },
+        {
+          "label": "On (Unlocked)",
+          "args": [
+            "--unlock-fps"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "upscaler",
+      "label": "Upscaler / Anti-Aliasing",
+      "group": "Graphics",
+      "in": "args",
+      "help": "Select the upscaler or anti-aliasing method for the bbgpu renderer. FSR 4 and FSR 4.1.2 Lite fall back to FSR 3.1 if optional shaders are not installed.",
+      "choices": [
+        {
+          "label": "Default (In-Game Menu)",
+          "args": []
+        },
+        {
+          "label": "Off (Original 4x MSAA)",
+          "args": [
+            "--upscaler=off"
+          ]
+        },
+        {
+          "label": "FSR 3.1",
+          "args": [
+            "--upscaler=fsr3"
+          ]
+        },
+        {
+          "label": "FSR 4",
+          "args": [
+            "--upscaler=fsr4"
+          ]
+        },
+        {
+          "label": "FSR 4.1.2 Lite",
+          "args": [
+            "--upscaler=fsr4_lite"
+          ]
+        },
+        {
+          "label": "FSR 1 Spatial",
+          "args": [
+            "--upscaler=fsr1"
+          ]
+        },
+        {
+          "label": "TAA",
+          "args": [
+            "--upscaler=taa"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "upscale_preset",
+      "label": "Upscale Quality",
+      "group": "Graphics",
+      "in": "args",
+      "help": "Internal rendering scale when using FSR 3.1, FSR 4, FSR 4.1.2 Lite, or FSR 1 Spatial.",
+      "choices": [
+        {
+          "label": "Default (In-Game Menu)",
+          "args": []
+        },
+        {
+          "label": "Native AA",
+          "args": [
+            "--upscale-preset=0"
+          ]
+        },
+        {
+          "label": "Quality",
+          "args": [
+            "--upscale-preset=1"
+          ]
+        },
+        {
+          "label": "Balanced",
+          "args": [
+            "--upscale-preset=2"
+          ]
+        },
+        {
+          "label": "Performance",
+          "args": [
+            "--upscale-preset=3"
+          ]
+        },
+        {
+          "label": "Ultra Performance",
+          "args": [
+            "--upscale-preset=4"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "frame_gen",
+      "label": "Frame Generation",
+      "group": "Graphics",
+      "in": "args",
+      "help": "Enable or disable AMD FSR 3.1 Frame Generation in the bbgpu renderer.",
+      "choices": [
+        {
+          "label": "Default (In-Game Menu)",
+          "args": []
+        },
+        {
+          "label": "Off",
+          "args": [
+            "--frame-gen=off"
+          ]
+        },
+        {
+          "label": "FSR 3.1 Frame Gen",
+          "args": [
+            "--frame-gen=fsr3"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "neo_mode",
+      "label": "PS4 Pro (Neo) Mode",
+      "group": "Advanced",
+      "advanced": true,
+      "in": "args",
+      "help": "Enables PS4 Pro hardware mode (5.0 GiB direct memory and native 1440p/4K display support). Leave Default to follow the in-game setting.",
+      "choices": [
+        {
+          "label": "Default (In-Game Setting)",
+          "args": []
+        },
+        {
+          "label": "Off (Base PS4)",
+          "args": [
+            "--no-neo"
+          ]
+        },
+        {
+          "label": "On (PS4 Pro 4K / 5 GB)",
+          "args": [
+            "--ps4-pro"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "renderer",
+      "label": "Graphics Renderer",
+      "group": "Advanced",
+      "advanced": true,
+      "in": "args",
+      "help": "Use the default bbgpu Vulkan renderer, or switch to the built-in VideoCore renderer for troubleshooting.",
+      "choices": [
+        {
+          "label": "bbgpu (Default)",
+          "args": []
+        },
+        {
+          "label": "Native VideoCore (Fallback)",
+          "args": [
+            "--renderer",
+            "native"
+          ]
+        }
+      ]
+    }
+  ],
+  "groups": [
+    {
+      "id": "Advanced",
+      "advanced": true
+    }
+  ],
+  "system": {
+    "windows": {
+      "version": "10",
+      "graphics": {
+        "vulkan": "1.3"
+      }
+    }
+  }
+}

@@ -72,6 +72,10 @@ typedef struct RuntimeStats {
     bool ffmpeg_initialized;
     bool eboot_entered;
     bool eboot_fps_unlocked;
+    bool eboot_onramp_fade_patched;
+    uint32_t eboot_fade_hooks_patched;
+    bool eboot_game_app_fade_gate_patched;
+    uint32_t eboot_neo_display_height;
 } RuntimeStats;
 
 typedef void (*RuntimeWatchdogCallback)(void *udata, FILE *fp);
@@ -139,6 +143,20 @@ bool runtime_is_guest_mapped(void *ctx, uintptr_t guest_addr, uint64_t size);
 bool runtime_fps_pacer_caller_is_gameplay(uint64_t caller_rva);
 bool runtime_patch_eboot_fps_pacer(uint8_t *seg_data, uint64_t seg_vaddr,
                                    uint64_t seg_filesz, uint64_t eboot_base);
+bool runtime_patch_eboot_neo_display_height(uint8_t *seg_data, uint64_t seg_vaddr,
+                                            uint64_t seg_filesz, uint32_t target_height);
+bool runtime_clear_stuck_black_fade(uint8_t *fade_struct);
+bool runtime_sanitize_gameplay_black_fade(uint8_t *fade_struct, const char *phase, bool should_log);
+bool runtime_gameplay_fade_should_rescue(size_t gs_idx, uint64_t *stuck_since_ns, uint64_t now_ns);
+bool runtime_patch_eboot_options_on_ramp_fade(uint8_t *relro_data, uint64_t seg_vaddr,
+                                              uint64_t seg_filesz, uint64_t eboot_base);
+uint32_t runtime_patch_eboot_global_fade_fixes(uint8_t *relro_data, uint64_t seg_vaddr,
+                                               uint64_t seg_filesz, uint64_t eboot_base);
+uint8_t runtime_eval_game_app_fade_gate(uint32_t *pending_req_ptr, uint8_t is_busy,
+                                        uint8_t *fade_struct, uint64_t eboot_base,
+                                        const void *game_app);
+bool runtime_patch_eboot_game_app_fade_gate(uint8_t *seg_data, uint64_t seg_vaddr,
+                                            uint64_t seg_filesz, uint64_t eboot_base);
 PS4_ABI void runtime_unresolved_import_trap(void);
 
 #ifdef __cplusplus

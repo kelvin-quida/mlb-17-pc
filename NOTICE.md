@@ -46,6 +46,8 @@ were audited from the following open-source projects:
 - **LibAtrac9** (`third_party/LibAtrac9`, ATRAC9 audio decoder) — MIT License.
 - **minimp3** (`third_party/minimp3`, MP3 audio decoder) — CC0 / Public Domain.
 - **stb_image** (`third_party/stb/stb_image.h`, PNG/JPEG decoding) — Public Domain / MIT License.
+- **UniversalScalers-Vulkan (`usvk_fsr4`)** (`FireBurn/UniversalScalers-Vulkan`, included in `third_party/bbgpu_src/gpu/third_party/usvk_fsr4`) — MIT License. Source-only FSR 4.1.2 Lite Vulkan backend; no proprietary vendor DLLs or converted model weights are redistributed.
+- **RecompLauncher** (`https://recomplauncher.com`) — community launcher manifest (`recomplauncher.json`) integration.
 
 ## Planned Future Integrations
 

@@ -273,6 +273,16 @@ static void cb_restart(void *udata) {
     DWORD n = GetModuleFileNameA(NULL, exe, MAX_PATH);
     const char *raw_cmd = GetCommandLineA();
     if (n > 0 && n < MAX_PATH && raw_cmd && raw_cmd[0]) {
+        /* Clear startup env overrides so restarted process honors saved bbport.ini. */
+        static const char *const kClearVars[] = {
+            "BB_INTERNAL_RES", "BB_OUTPUT_RES", "BB_WINDOW_SIZE", "BB_UPSCALER", "BB_UPSCALE_PRESET",
+            "BB_FULLSCREEN", "BB_NEO_MODE", "BB_NEO_DISPLAY_HEIGHT", "BB_INTERNAL_WIDTH",
+            "BB_INTERNAL_HEIGHT"
+        };
+        for (size_t i = 0; i < sizeof(kClearVars) / sizeof(kClearVars[0]); ++i) {
+            (void)_putenv_s(kClearVars[i], "");
+            (void)SetEnvironmentVariableA(kClearVars[i], NULL);
+        }
         size_t len = strlen(raw_cmd) + 1u;
         char *cmd_buf = (char *)malloc(len);
         if (cmd_buf) {
@@ -481,7 +491,10 @@ bool bbgpu_bridge_init(BbGpuBridge *br,
     cfg.serial = serial ? serial : "CUSA06387";
     cfg.user_dir = user_dir ? user_dir : "mlb17_userdata";
     cfg.sdk_version = sdk_ver;
-    cfg.psf_attributes = 0u;
+    const char *neo_env = getenv("BB_NEO_MODE");
+    cfg.psf_attributes = (neo_env && (neo_env[0] == '1' || neo_env[0] == 'y' || neo_env[0] == 't'))
+                             ? (1u << 23) /* support_neo_mode */
+                             : 0u;
     cfg.width = (width > 0) ? width : 1280;
     cfg.height = (height > 0) ? height : 720;
 

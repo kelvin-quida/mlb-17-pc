@@ -3,8 +3,10 @@
 #include "core/log.h"
 #include "core/orbis_error.h"
 
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -45,6 +47,125 @@ struct VfsDirListing {
     uint8_t *types;
     size_t count;
 };
+
+static bool vfs_audio_diag_enabled(void) {
+    static _Atomic int cached = -1;
+    int v = atomic_load_explicit(&cached, memory_order_relaxed);
+    if (v < 0) {
+        const char *e = getenv("MLB17_AUDIO_DIAG");
+        v = (e && e[0] != '\0' && e[0] != '0') ? 1 : 0;
+        atomic_store_explicit(&cached, v, memory_order_relaxed);
+    }
+    return v != 0;
+}
+
+static bool vfs_str_contains_ci(const char *haystack, const char *needle) {
+    if (!haystack || !needle || !*needle) return false;
+    size_t nlen = strlen(needle);
+    for (const char *p = haystack; *p; ++p) {
+        size_t i = 0u;
+        while (i < nlen && p[i] &&
+               tolower((unsigned char)p[i]) == tolower((unsigned char)needle[i])) {
+            ++i;
+        }
+        if (i == nlen) return true;
+    }
+    return false;
+}
+
+static bool vfs_is_audio_path(const char *p) {
+    if (!p) return false;
+    return vfs_str_contains_ci(p, "SNDPS4") ||
+           vfs_str_contains_ci(p, "CROWD") ||
+           vfs_str_contains_ci(p, "PXP") ||
+           vfs_str_contains_ci(p, ".SKX") ||
+           vfs_str_contains_ci(p, ".BNK") ||
+           vfs_str_contains_ci(p, ".BUS") ||
+           vfs_str_contains_ci(p, ".KEY") ||
+           vfs_str_contains_ci(p, ".TBL");
+}
+
+static _Atomic int g_vfs_diag_lock = 0;
+static bool g_vfs_diag_pxp_gt2g = false;
+static bool g_vfs_diag_pxp_short = false;
+static char g_vfs_diag_crowd_seen[16][128];
+static size_t g_vfs_diag_crowd_count = 0u;
+static char g_vfs_diag_crowd_short[16][128];
+static size_t g_vfs_diag_crowd_short_count = 0u;
+
+static void vfs_audio_diag_note_io(const char *op, const char *gpath,
+                                   uint64_t req_size, int64_t offset, int64_t res, int err) {
+    if (!vfs_audio_diag_enabled() || !vfs_is_audio_path(gpath)) return;
+    if (res < 0) {
+        LOG_WARN_MSG(LOG_CAT_VFS, "AUDIO_DIAG %s_err(%s req=%llu off=%lld) -> %lld errno=%d",
+                     op, gpath, (unsigned long long)req_size, (long long)offset, (long long)res, err);
+        return;
+    }
+    bool is_pxp_skx = vfs_str_contains_ci(gpath, "PXP.SKX");
+    bool is_crowd = vfs_str_contains_ci(gpath, "CROWD") &&
+                    (vfs_str_contains_ci(gpath, ".SKX") || vfs_str_contains_ci(gpath, ".BNK"));
+    if (!is_pxp_skx && !is_crowd) return;
+
+    bool is_short = (res == 0) || ((uint64_t)res < req_size);
+    bool log_pxp_gt2g = false;
+    bool log_pxp_short = false;
+    bool log_crowd_first = false;
+    bool log_crowd_short = false;
+
+    while (atomic_exchange_explicit(&g_vfs_diag_lock, 1, memory_order_acquire) != 0) {
+        plat_thread_yield();
+    }
+    if (is_pxp_skx && offset >= 0x80000000LL && !g_vfs_diag_pxp_gt2g) {
+        g_vfs_diag_pxp_gt2g = true;
+        log_pxp_gt2g = true;
+    }
+    if (is_pxp_skx && is_short && !g_vfs_diag_pxp_short) {
+        g_vfs_diag_pxp_short = true;
+        log_pxp_short = true;
+    }
+    if (is_crowd) {
+        bool found = false;
+        for (size_t i = 0u; i < g_vfs_diag_crowd_count; ++i) {
+            if (strcmp(g_vfs_diag_crowd_seen[i], gpath) == 0) { found = true; break; }
+        }
+        if (!found && g_vfs_diag_crowd_count < 16u) {
+            strncpy(g_vfs_diag_crowd_seen[g_vfs_diag_crowd_count], gpath, 127u);
+            g_vfs_diag_crowd_seen[g_vfs_diag_crowd_count][127u] = '\0';
+            g_vfs_diag_crowd_count++;
+            log_crowd_first = true;
+        }
+        if (is_short) {
+            bool sfound = false;
+            for (size_t i = 0u; i < g_vfs_diag_crowd_short_count; ++i) {
+                if (strcmp(g_vfs_diag_crowd_short[i], gpath) == 0) { sfound = true; break; }
+            }
+            if (!sfound && g_vfs_diag_crowd_short_count < 16u) {
+                strncpy(g_vfs_diag_crowd_short[g_vfs_diag_crowd_short_count], gpath, 127u);
+                g_vfs_diag_crowd_short[g_vfs_diag_crowd_short_count][127u] = '\0';
+                g_vfs_diag_crowd_short_count++;
+                log_crowd_short = true;
+            }
+        }
+    }
+    atomic_store_explicit(&g_vfs_diag_lock, 0, memory_order_release);
+
+    if (log_pxp_gt2g) {
+        LOG_INFO_MSG(LOG_CAT_VFS, "AUDIO_DIAG %s PXP.SKX >2GiB ok off=0x%llx req=%llu got=%lld",
+                     op, (unsigned long long)offset, (unsigned long long)req_size, (long long)res);
+    }
+    if (log_pxp_short) {
+        LOG_WARN_MSG(LOG_CAT_VFS, "AUDIO_DIAG %s PXP.SKX short/eof off=0x%llx req=%llu got=%lld",
+                     op, (unsigned long long)offset, (unsigned long long)req_size, (long long)res);
+    }
+    if (log_crowd_first) {
+        LOG_INFO_MSG(LOG_CAT_VFS, "AUDIO_DIAG %s crowd_first(%s off=0x%llx req=%llu got=%lld)",
+                     op, gpath, (unsigned long long)offset, (unsigned long long)req_size, (long long)res);
+    }
+    if (log_crowd_short) {
+        LOG_WARN_MSG(LOG_CAT_VFS, "AUDIO_DIAG %s crowd_short(%s off=0x%llx req=%llu got=%lld)",
+                     op, gpath, (unsigned long long)offset, (unsigned long long)req_size, (long long)res);
+    }
+}
 
 static void vfs_free_listing(VfsDirListing *l) {
     if (!l) return;
@@ -348,11 +469,17 @@ int32_t hle_vfs_open(VfsContext *vfs, const char *guest_path, int32_t flags, int
     if (stat_rc == 0 && (st.st_mode & S_IFDIR) != 0) {
         if (acc != ORBIS_O_RDONLY) {
             diag_io_record_vfs(DIAG_VFS_OPEN, guest_path, 0u, 0u, true, false);
+            if (vfs_audio_diag_enabled() && vfs_is_audio_path(guest_path)) {
+                LOG_INFO_MSG(LOG_CAT_VFS, "AUDIO_DIAG open(%s) -> %d", guest_path, ORBIS_KERNEL_ERROR_EISDIR);
+            }
             return ORBIS_KERNEL_ERROR_EISDIR;
         }
         VfsDirListing *dir = vfs_list_directory(host_path);
         if (!dir) {
             diag_io_record_vfs(DIAG_VFS_OPEN, guest_path, 0u, 0u, true, false);
+            if (vfs_audio_diag_enabled() && vfs_is_audio_path(guest_path)) {
+                LOG_INFO_MSG(LOG_CAT_VFS, "AUDIO_DIAG open(%s) -> %d", guest_path, ORBIS_KERNEL_ERROR_EACCES);
+            }
             return ORBIS_KERNEL_ERROR_EACCES;
         }
         plat_mutex_lock(&vfs->lock);
@@ -369,6 +496,9 @@ int32_t hle_vfs_open(VfsContext *vfs, const char *guest_path, int32_t flags, int
                 vfs->stats.opens++;
                 plat_mutex_unlock(&vfs->lock);
                 diag_io_record_vfs(DIAG_VFS_OPEN, guest_path, 0u, 0u, false, false);
+                if (vfs_audio_diag_enabled() && vfs_is_audio_path(guest_path)) {
+                    LOG_INFO_MSG(LOG_CAT_VFS, "AUDIO_DIAG open(%s) -> %d", guest_path, i);
+                }
                 return i;
             }
         }
@@ -379,10 +509,12 @@ int32_t hle_vfs_open(VfsContext *vfs, const char *guest_path, int32_t flags, int
 
     if (flags & ORBIS_O_DIRECTORY) {
         diag_io_record_vfs(DIAG_VFS_OPEN, guest_path, 0u, 0u, true, false);
-        if (stat_rc != 0) {
-            return orbis_kernel_err_from_host(stat_err ? stat_err : ENOENT);
+        int32_t drc = (stat_rc != 0) ? orbis_kernel_err_from_host(stat_err ? stat_err : ENOENT)
+                                     : ORBIS_KERNEL_ERROR_ENOTDIR;
+        if (vfs_audio_diag_enabled() && vfs_is_audio_path(guest_path)) {
+            LOG_INFO_MSG(LOG_CAT_VFS, "AUDIO_DIAG open(%s) -> %d", guest_path, drc);
         }
-        return ORBIS_KERNEL_ERROR_ENOTDIR;
+        return drc;
     }
 
     int hflags = 0;
@@ -399,8 +531,12 @@ int32_t hle_vfs_open(VfsContext *vfs, const char *guest_path, int32_t flags, int
 
     int hfd = vfs_open_raw(host_path, hflags, 0644);
     if (hfd < 0) {
+        int32_t orc = orbis_kernel_err_from_host(errno);
         diag_io_record_vfs(DIAG_VFS_OPEN, guest_path, 0u, 0u, true, false);
-        return orbis_kernel_err_from_host(errno);
+        if (vfs_audio_diag_enabled() && vfs_is_audio_path(guest_path)) {
+            LOG_INFO_MSG(LOG_CAT_VFS, "AUDIO_DIAG open(%s) -> %d", guest_path, orc);
+        }
+        return orc;
     }
 
     plat_mutex_lock(&vfs->lock);
@@ -417,6 +553,9 @@ int32_t hle_vfs_open(VfsContext *vfs, const char *guest_path, int32_t flags, int
             vfs->stats.opens++;
             plat_mutex_unlock(&vfs->lock);
             diag_io_record_vfs(DIAG_VFS_OPEN, guest_path, 0u, 0u, false, false);
+            if (vfs_audio_diag_enabled() && vfs_is_audio_path(guest_path)) {
+                LOG_INFO_MSG(LOG_CAT_VFS, "AUDIO_DIAG open(%s) -> %d", guest_path, i);
+            }
             return i;
         }
     }
@@ -481,6 +620,7 @@ int64_t hle_vfs_read(VfsContext *vfs, int32_t fd, void *buf, uint64_t size) {
         vfs->stats.read_errors++;
         plat_mutex_unlock(&vfs->lock);
         diag_io_record_vfs(DIAG_VFS_READ, gpath, 0u, io_ns, true, false);
+        vfs_audio_diag_note_io("read", gpath, size, 0, -1, err);
         LOG_WARN_MSG(LOG_CAT_VFS,
                      "hle_vfs_read(fd=%d buf=%p size=%llu) failed: errno=%d",
                      fd, buf, (unsigned long long)size, err);
@@ -491,6 +631,7 @@ int64_t hle_vfs_read(VfsContext *vfs, int32_t fd, void *buf, uint64_t size) {
     vfs->stats.read_bytes += (uint64_t)n;
     plat_mutex_unlock(&vfs->lock);
     diag_io_record_vfs(DIAG_VFS_READ, gpath, (uint64_t)n, io_ns, false, false);
+    vfs_audio_diag_note_io("read", gpath, size, 0, (int64_t)n, 0);
     return (int64_t)n;
 }
 
@@ -531,6 +672,7 @@ int64_t hle_vfs_pread(VfsContext *vfs, int32_t fd, void *buf, uint64_t size, int
     plat_mutex_unlock(&vfs->lock);
     uint64_t io_ns = dt0 ? (plat_time_ns() - dt0) : 0u;
     diag_io_record_vfs(DIAG_VFS_PREAD, gpath, res >= 0 ? (uint64_t)res : 0u, io_ns, res < 0, false);
+    vfs_audio_diag_note_io("pread", gpath, size, offset, res, err);
     if (res < 0) {
         LOG_WARN_MSG(LOG_CAT_VFS,
                      "hle_vfs_pread(fd=%d buf=%p size=%llu off=%lld) failed: errno=%d",

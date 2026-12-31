@@ -1,5 +1,5 @@
 param(
-    [string]$Version = "0.5.0",
+    [string]$Version = "0.6.0",
     [string]$Preset = "windows-prod",
     [switch]$Build,
     [switch]$IncludeBbGpu = $true,
@@ -52,6 +52,16 @@ try {
 
     foreach ($f in $ReqFiles) {
         Copy-Item -Force (Join-Path $BuildDir $f) (Join-Path $StageDir $f)
+    }
+    $LauncherExe = Join-Path $BuildDir "MLB17Launcher.exe"
+    if (Test-Path $LauncherExe) {
+        Copy-Item -Force $LauncherExe (Join-Path $StageDir "MLB17Launcher.exe")
+        Write-Host "==> Bundled MLB17Launcher.exe"
+    }
+    $RecompManifest = Join-Path $RepoRoot "recomplauncher.json"
+    if (Test-Path $RecompManifest) {
+        Copy-Item -Force $RecompManifest (Join-Path $StageDir "recomplauncher.json")
+        Write-Host "==> Bundled recomplauncher.json"
     }
     Copy-Item -Force (Join-Path $RepoRoot "LICENSE") (Join-Path $StageDir "LICENSE")
     Copy-Item -Force (Join-Path $RepoRoot "NOTICE.md") (Join-Path $StageDir "NOTICE.md")

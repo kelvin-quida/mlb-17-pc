@@ -78,8 +78,13 @@ int main(void) {
     TEST_CHECK(port >= 1);
     TEST_CHECK(ao_out(port, NULL) == 256);
     OrbisAudioOutPortState st;
-    TEST_CHECK(ao_st(port, &st) == ORBIS_OK && st.channel == 2);
+    TEST_CHECK(ao_st(port, &st) == ORBIS_OK && st.output == 0x01 && st.channel == 2 && st.volume == 127);
     TEST_CHECK(ao_close(port) == ORBIS_OK);
+
+    int32_t pad_port = ao_open(0x10000001, 4, 0, 256, 48000, 3);
+    TEST_CHECK(pad_port >= 1);
+    TEST_CHECK(ao_st(pad_port, &st) == ORBIS_OK && st.output == 0x04 && st.channel == 1 && st.volume == 127);
+    TEST_CHECK(ao_close(pad_port) == ORBIS_OK);
 
     /* Open 16 concurrent AudioOut ports and close them all */
     int32_t ports[16];
@@ -162,13 +167,14 @@ int main(void) {
         TEST_CHECK(h1 >= 1 && h2 >= 1 && h3 >= 1);
         TEST_CHECK(ms.open_count == 3u);
 
-        /* Sparse flag 0x05 updates ch0 and ch2 sequentially */
-        int32_t sparse_vols[2] = { 16384, 0 }; /* ch0=0.5, ch2=0.0 */
+        /* Sparse flag 0x05 updates ch0 (vol[0]) and ch2 (vol[2]), leaving ch1 untouched */
+        int32_t sparse_vols[8] = { 16384, 9999, 0, 0, 0, 0, 0, 0 }; /* ch0=0.5, ch2=0.0 */
         TEST_CHECK(ao_vol(h1, 0x05u, sparse_vols) == ORBIS_OK);
 
         float buf1[4 * 8];
         memset(buf1, 0, sizeof(buf1));
         buf1[0] = 0.8f; /* FL * 0.5 = 0.4 */
+        buf1[1] = 0.5f; /* FR * 1.0 = 0.5 (ch1 unchanged) */
         buf1[2] = 0.8f; /* C * 0.0 = 0.0 */
 
         float buf2[4 * 2] = { 0.1f, -0.1f, 0, 0, 0, 0, 0, 0 };
@@ -184,9 +190,9 @@ int main(void) {
         TEST_CHECK(ms.pace_count == 1u);
         TEST_CHECK(ms.frames_total == 12u);
 
-        /* Verify sparse volume took effect on h1 */
+        /* Verify sparse volume took effect on h1 without touching ch1 */
         TEST_CHECK(ao_out(h1, buf1) == 4);
-        TEST_CHECK(approx_eq(ms.last_l, 0.4f, 1e-4f) && approx_eq(ms.last_r, 0.0f, 1e-4f));
+        TEST_CHECK(approx_eq(ms.last_l, 0.4f, 1e-4f) && approx_eq(ms.last_r, 0.5f, 1e-4f));
         TEST_CHECK(ms.pace_count == 2u);
 
         HleAudioStats st_out;
@@ -215,8 +221,10 @@ int main(void) {
         typedef int32_t (PS4_ABI *A3dPushFn)(uint32_t, uint32_t);
         typedef int32_t (PS4_ABI *A3dCloseFn)(uint32_t);
 
+        typedef int32_t (PS4_ABI *A3dCapsFn)(uint32_t, uint32_t *, uint32_t *);
         A3dDefFn a3d_def = (A3dDefFn)must_get(&reg, "libSceAudio3d", "Im+jOoa5WAI");
         A3dOpenFn a3d_open = (A3dOpenFn)must_get(&reg, "libSceAudio3d", "XeDDK0xJWQA");
+        A3dCapsFn a3d_caps = (A3dCapsFn)must_get(&reg, "libSceAudio3d", "9ZA23Ia46Po");
         A3dResFn a3d_res = (A3dResFn)must_get(&reg, "libSceAudio3d", "jO2tec4dJ2M");
         A3dUnresFn a3d_unres = (A3dUnresFn)must_get(&reg, "libSceAudio3d", "1HXxo-+1qCw");
         A3dSetAttrsFn a3d_set = (A3dSetAttrsFn)must_get(&reg, "libSceAudio3d", "4uyHN9q4ZeU");
@@ -239,6 +247,23 @@ int main(void) {
         TEST_CHECK(a3d_def(&op) == ORBIS_OK && op.rate == 48000);
         uint32_t p3d = 0, obj = 0;
         TEST_CHECK(a3d_open(0x10000001, &op, &p3d) == ORBIS_OK && p3d >= 1);
+        /* Verify supported attributes omit POSITION (3), SPREAD (4), and AMBISONICS (9). */
+        uint32_t caps[16] = { 0 };
+        uint32_t caps_count = 0u;
+        TEST_CHECK(a3d_caps(p3d, caps, &caps_count) == ORBIS_OK && caps_count == 6u);
+        bool has_1 = false, has_2 = false, has_5 = false, has_6 = false, has_7 = false, has_10 = false;
+        bool has_3 = false, has_9 = false;
+        for (uint32_t i = 0u; i < caps_count; ++i) {
+            if (caps[i] == 1u) has_1 = true;
+            if (caps[i] == 2u) has_2 = true;
+            if (caps[i] == 3u) has_3 = true;
+            if (caps[i] == 5u) has_5 = true;
+            if (caps[i] == 6u) has_6 = true;
+            if (caps[i] == 7u) has_7 = true;
+            if (caps[i] == 9u) has_9 = true;
+            if (caps[i] == 10u) has_10 = true;
+        }
+        TEST_CHECK(has_1 && has_2 && has_5 && has_6 && has_7 && has_10 && !has_3 && !has_9);
         TEST_CHECK(a3d_res(p3d, &obj) == ORBIS_OK && obj >= 1);
         TEST_CHECK(a3d_unres(p3d, obj) == ORBIS_OK);
 
@@ -281,6 +306,84 @@ int main(void) {
         TEST_CHECK(ms3d.open_count == 1u && ms3d.submit_count == 1u && ms3d.pace_count == 1u);
         TEST_CHECK(approx_eq(ms3d.last_l, 0.5f, 1e-4f) && approx_eq(ms3d.last_r, 0.25f, 1e-4f));
 
+        /* Regression: RESET_STATE (7) at end of attr list (Pump3D order) must run BEFORE gain (5) / passthrough (6). */
+        uint32_t reset_payload[4] = { 0, 0, 0, 0 };
+        A3dAttr attrs_reset_last[4] = {
+            { 5u, 0u, &gain_l, sizeof(gain_l) },
+            { 6u, 0u, &pt_l, sizeof(pt_l) },
+            { 1u, 0u, &pcm, sizeof(pcm) },
+            { 7u, 0u, reset_payload, sizeof(reset_payload) }
+        };
+        TEST_CHECK(a3d_set(p3d, obj_r, 4u, attrs_reset_last) == ORBIS_OK);
+        TEST_CHECK(a3d_adv(p3d) == ORBIS_OK);
+        TEST_CHECK(a3d_push(p3d, 1u) == ORBIS_OK);
+        TEST_CHECK(approx_eq(ms3d.last_l, 0.5f, 1e-4f) && approx_eq(ms3d.last_r, 0.0f, 1e-4f));
+
+        /* FuMa Ambisonics (attr id = 9) decoding regression tests. */
+        uint32_t obj_w = 0, obj_x = 0, obj_y = 0;
+        TEST_CHECK(a3d_res(p3d, &obj_w) == ORBIS_OK &&
+                   a3d_res(p3d, &obj_x) == ORBIS_OK &&
+                   a3d_res(p3d, &obj_y) == ORBIS_OK);
+        float neg_ones[256];
+        for (int i = 0; i < 256; ++i) neg_ones[i] = -1.0f;
+        A3dPcm pcm_neg = { 1u, 0u, neg_ones, 256u };
+        uint32_t ch_w = 0u, ch_x = 1u, ch_y = 2u;
+        float gain_1 = 1.0f, gain_half = 0.5f;
+
+        /* Rear sound: W=+1.0 (ch 0), X=-1.0 (ch 1) must NOT cancel out. */
+        A3dAttr attrs_w[3] = {
+            { 5u, 0u, &gain_1, sizeof(gain_1) },
+            { 9u, 0u, &ch_w, sizeof(ch_w) },
+            { 1u, 0u, &pcm, sizeof(pcm) }
+        };
+        A3dAttr attrs_x[3] = {
+            { 5u, 0u, &gain_1, sizeof(gain_1) },
+            { 9u, 0u, &ch_x, sizeof(ch_x) },
+            { 1u, 0u, &pcm_neg, sizeof(pcm_neg) }
+        };
+        TEST_CHECK(a3d_set(p3d, obj_w, 3u, attrs_w) == ORBIS_OK);
+        TEST_CHECK(a3d_set(p3d, obj_x, 3u, attrs_x) == ORBIS_OK);
+        TEST_CHECK(a3d_adv(p3d) == ORBIS_OK);
+        TEST_CHECK(a3d_push(p3d, 1u) == ORBIS_OK);
+        TEST_CHECK(approx_eq(ms3d.last_l, 0.70710678f, 1e-4f) &&
+                   approx_eq(ms3d.last_r, 0.70710678f, 1e-4f));
+
+        /* Right-panned sound: W=+1.0 (ch 0), Y=-1.0 (ch 2), gain=0.5 must pan right without cancellation. */
+        A3dAttr attrs_w_half[3] = {
+            { 5u, 0u, &gain_half, sizeof(gain_half) },
+            { 9u, 0u, &ch_w, sizeof(ch_w) },
+            { 1u, 0u, &pcm, sizeof(pcm) }
+        };
+        A3dAttr attrs_y_half[3] = {
+            { 5u, 0u, &gain_half, sizeof(gain_half) },
+            { 9u, 0u, &ch_y, sizeof(ch_y) },
+            { 1u, 0u, &pcm_neg, sizeof(pcm_neg) }
+        };
+        TEST_CHECK(a3d_set(p3d, obj_w, 3u, attrs_w_half) == ORBIS_OK);
+        TEST_CHECK(a3d_set(p3d, obj_y, 3u, attrs_y_half) == ORBIS_OK);
+        TEST_CHECK(a3d_adv(p3d) == ORBIS_OK);
+        TEST_CHECK(a3d_push(p3d, 1u) == ORBIS_OK);
+        TEST_CHECK(approx_eq(ms3d.last_l, 0.5f * (0.70710678f - 0.5f), 1e-4f) &&
+                   approx_eq(ms3d.last_r, 0.5f * (0.70710678f + 0.5f), 1e-4f) &&
+                   ms3d.last_r > ms3d.last_l);
+
+        /* RESET_STATE (7) clears is_ambisonics so subsequent mono PCM mixes equally to both channels. */
+        A3dAttr attrs_reset_ambi[2] = {
+            { 7u, 0u, reset_payload, sizeof(reset_payload) },
+            { 1u, 0u, &pcm, sizeof(pcm) }
+        };
+        TEST_CHECK(a3d_set(p3d, obj_x, 2u, attrs_reset_ambi) == ORBIS_OK);
+        TEST_CHECK(a3d_adv(p3d) == ORBIS_OK);
+        TEST_CHECK(a3d_push(p3d, 1u) == ORBIS_OK);
+        TEST_CHECK(approx_eq(ms3d.last_l, 0.70710678f, 1e-4f) &&
+                   approx_eq(ms3d.last_r, 0.70710678f, 1e-4f));
+
+        TEST_CHECK(a3d_unres(p3d, obj_w) == ORBIS_OK);
+        TEST_CHECK(a3d_unres(p3d, obj_x) == ORBIS_OK);
+        TEST_CHECK(a3d_unres(p3d, obj_y) == ORBIS_OK);
+        TEST_CHECK(a3d_unres(p3d, obj_l) == ORBIS_OK);
+        TEST_CHECK(a3d_unres(p3d, obj_r) == ORBIS_OK);
+
         TEST_CHECK(a3d_close(p3d) == ORBIS_OK);
         TEST_CHECK(ms3d.close_count == 1u);
         hle_audio_set_backend(NULL);
@@ -316,6 +419,7 @@ int main(void) {
         typedef void *(PS4_ABI *AjmInlineFn)(void *, const void *, uint64_t, const void **);
         typedef void *(PS4_ABI *AjmCtrlFn)(void *, uint32_t, uint64_t, const void *, uint64_t, void *, uint64_t, void *);
         typedef void *(PS4_ABI *AjmRunFn)(void *, uint32_t, uint64_t, const void *, uint64_t, void *, uint64_t, void *, uint64_t, void *);
+        typedef void *(PS4_ABI *AjmRunSplitFn)(void *, uint32_t, uint64_t, const OrbisAjmBuffer *, uint64_t, const OrbisAjmBuffer *, uint64_t, void *, uint64_t, void *);
         typedef int32_t (PS4_ABI *AjmStartFn)(uint32_t, const void *, uint32_t, int32_t, void *, uint32_t *);
         typedef int32_t (PS4_ABI *AjmWaitFn)(uint32_t, uint32_t, uint32_t, void *);
         typedef int32_t (PS4_ABI *AjmCancelFn)(uint32_t, uint32_t);
@@ -330,6 +434,7 @@ int main(void) {
         AjmInlineFn ajm_inline = (AjmInlineFn)must_get(&reg, "libSceAjm", "stlghnic3Jc");
         AjmCtrlFn ajm_ctrl = (AjmCtrlFn)must_get(&reg, "libSceAjm", "dmDybN--Fn8");
         AjmRunFn ajm_run = (AjmRunFn)must_get(&reg, "libSceAjm", run_nid);
+        AjmRunSplitFn ajm_run_split = (AjmRunSplitFn)must_get(&reg, "libSceAjm", "7jdAXK+2fMo");
         AjmStartFn ajm_start = (AjmStartFn)must_get(&reg, "libSceAjm", "fFFkk0xfGWs");
         AjmWaitFn ajm_wait = (AjmWaitFn)must_get(&reg, "libSceAjm", "-qLsfDAywIY");
         AjmCancelFn ajm_cancel = (AjmCancelFn)must_get(&reg, "libSceAjm", cancel_nid);
@@ -416,6 +521,119 @@ int main(void) {
         memcpy(&mp3_in_used, sb_mp3 + 8, 4);
         memcpy(&mp3_sr, sb_mp3 + 8 + 16 + 8, 4);
         TEST_CHECK(mp3_in_used == 417u && mp3_sr == 44100u);
+
+        /* Regression: 417-byte MP3 frame + 1 trailing byte via RunSplitBufferRa must decode cleanly */
+        uint8_t mp3_in_trail[418];
+        memset(mp3_in_trail, 0, sizeof(mp3_in_trail));
+        memcpy(mp3_in_trail, frame_ok, 4);
+        mp3_in_trail[417] = 0x55;
+        OrbisAjmBuffer split_in = { mp3_in_trail, sizeof(mp3_in_trail) };
+        OrbisAjmBuffer split_out = { mp3_pcm, sizeof(mp3_pcm) };
+        uint8_t sb_split[8 + 16 + 8];
+        memset(sb_split, 0xAA, sizeof(sb_split));
+        uint64_t split_flags = UINT64_C(0x800000001001); /* SIDEBAND_STREAM | RUN_MULTIPLE_FRAMES | 1 */
+        uint8_t *end_split = (uint8_t *)ajm_run_split(batch_buf, mp3_inst, split_flags,
+                                                      &split_in, 1u, &split_out, 1u,
+                                                      sb_split, sizeof(sb_split), NULL);
+        TEST_CHECK(end_split > batch_buf);
+        TEST_CHECK(ajm_start(ctx, batch_buf, (uint32_t)(end_split - batch_buf), 0, batch_err, &batch_id) == ORBIS_OK);
+        TEST_CHECK(ajm_wait(ctx, batch_id, 0, batch_err) == ORBIS_OK);
+        uint32_t split_res = 0, split_in_used = 0, split_out_written = 0;
+        memcpy(&split_res, sb_split, 4);
+        memcpy(&split_in_used, sb_split + 8, 4);
+        memcpy(&split_out_written, sb_split + 12, 4);
+        TEST_CHECK(split_res == 0x08u);
+        TEST_CHECK(split_in_used == 417u && split_out_written == 1152u * 2u * 2u);
+
+        /* Regression: MP3 instance reuse across clips (gapless_end + CONTROL_RESET / SIDEBAND_GAPLESS). */
+        {
+            struct { uint32_t total; uint16_t skip; uint16_t skipped; } gl;
+            const void *gl_in = NULL;
+            uint8_t sb_gl_ctrl[16];
+            uint8_t sb_gl_run[8 + 16];
+            uint32_t gl_res = 0, gl_out = 0;
+
+            /* Clip 1: total=1152, skip=0 with CONTROL_RESET | SIDEBAND_GAPLESS */
+            gl.total = 1152u; gl.skip = 0u; gl.skipped = 0u;
+            cur = (uint8_t *)ajm_inline(batch_buf, &gl, sizeof(gl), &gl_in);
+            cur = (uint8_t *)ajm_ctrl(cur, mp3_inst, (1ULL << 13) | (1ULL << 45),
+                                      gl_in, sizeof(gl), sb_gl_ctrl, sizeof(sb_gl_ctrl), NULL);
+            TEST_CHECK(ajm_start(ctx, batch_buf, (uint32_t)(cur - batch_buf), 0, batch_err, &batch_id) == ORBIS_OK);
+            TEST_CHECK(ajm_wait(ctx, batch_id, 0, batch_err) == ORBIS_OK);
+            memcpy(&gl_res, sb_gl_ctrl, 4);
+            TEST_CHECK(gl_res == 0u);
+
+            end_mp3 = (uint8_t *)ajm_run(batch_buf, mp3_inst, (1ULL << 47),
+                                         mp3_in, sizeof(mp3_in), mp3_pcm, sizeof(mp3_pcm),
+                                         sb_gl_run, sizeof(sb_gl_run), NULL);
+            TEST_CHECK(ajm_start(ctx, batch_buf, (uint32_t)(end_mp3 - batch_buf), 0, batch_err, &batch_id) == ORBIS_OK);
+            TEST_CHECK(ajm_wait(ctx, batch_id, 0, batch_err) == ORBIS_OK);
+            memcpy(&gl_out, sb_gl_run + 12, 4);
+            TEST_CHECK(gl_out == 1152u * 2u * 2u);
+
+            /* Subcase A: CONTROL_RESET clears old total=1152, then SIDEBAND_GAPLESS(total=0, skip=100) runs 2 frames */
+            cur = (uint8_t *)ajm_ctrl(batch_buf, mp3_inst, (1ULL << 13),
+                                      NULL, 0u, sb_gl_ctrl, sizeof(sb_gl_ctrl), NULL);
+            TEST_CHECK(ajm_start(ctx, batch_buf, (uint32_t)(cur - batch_buf), 0, batch_err, &batch_id) == ORBIS_OK);
+            TEST_CHECK(ajm_wait(ctx, batch_id, 0, batch_err) == ORBIS_OK);
+            memcpy(&gl_res, sb_gl_ctrl, 4);
+            TEST_CHECK(gl_res == 0u);
+
+            gl.total = 0u; gl.skip = 100u; gl.skipped = 0u;
+            cur = (uint8_t *)ajm_inline(batch_buf, &gl, sizeof(gl), &gl_in);
+            cur = (uint8_t *)ajm_ctrl(cur, mp3_inst, (1ULL << 45),
+                                      gl_in, sizeof(gl), sb_gl_ctrl, sizeof(sb_gl_ctrl), NULL);
+            TEST_CHECK(ajm_start(ctx, batch_buf, (uint32_t)(cur - batch_buf), 0, batch_err, &batch_id) == ORBIS_OK);
+            TEST_CHECK(ajm_wait(ctx, batch_id, 0, batch_err) == ORBIS_OK);
+            memcpy(&gl_res, sb_gl_ctrl, 4);
+            TEST_CHECK(gl_res == 0u);
+
+            uint8_t mp3_in_2[417 * 2];
+            uint8_t mp3_pcm_2[1152 * 2 * 2 * 2];
+            memcpy(mp3_in_2, mp3_in, sizeof(mp3_in));
+            memcpy(mp3_in_2 + sizeof(mp3_in), mp3_in, sizeof(mp3_in));
+            memset(mp3_pcm_2, 0, sizeof(mp3_pcm_2));
+            end_mp3 = (uint8_t *)ajm_run(batch_buf, mp3_inst, (1ULL << 12) | (1ULL << 47),
+                                         mp3_in_2, sizeof(mp3_in_2), mp3_pcm_2, sizeof(mp3_pcm_2),
+                                         sb_gl_run, sizeof(sb_gl_run), NULL);
+            TEST_CHECK(ajm_start(ctx, batch_buf, (uint32_t)(end_mp3 - batch_buf), 0, batch_err, &batch_id) == ORBIS_OK);
+            TEST_CHECK(ajm_wait(ctx, batch_id, 0, batch_err) == ORBIS_OK);
+            memcpy(&gl_out, sb_gl_run + 12, 4);
+            TEST_CHECK(gl_out == ((1152u - 100u) + 1152u) * 2u * 2u);
+
+            /* Subcase B: Finish clip (total=1152), then SIDEBAND_GAPLESS(total=500) WITHOUT CONTROL_RESET */
+            gl.total = 1152u; gl.skip = 0u; gl.skipped = 0u;
+            cur = (uint8_t *)ajm_inline(batch_buf, &gl, sizeof(gl), &gl_in);
+            cur = (uint8_t *)ajm_ctrl(cur, mp3_inst, (1ULL << 13) | (1ULL << 45),
+                                      gl_in, sizeof(gl), sb_gl_ctrl, sizeof(sb_gl_ctrl), NULL);
+            TEST_CHECK(ajm_start(ctx, batch_buf, (uint32_t)(cur - batch_buf), 0, batch_err, &batch_id) == ORBIS_OK);
+            TEST_CHECK(ajm_wait(ctx, batch_id, 0, batch_err) == ORBIS_OK);
+
+            end_mp3 = (uint8_t *)ajm_run(batch_buf, mp3_inst, (1ULL << 47),
+                                         mp3_in, sizeof(mp3_in), mp3_pcm, sizeof(mp3_pcm),
+                                         sb_gl_run, sizeof(sb_gl_run), NULL);
+            TEST_CHECK(ajm_start(ctx, batch_buf, (uint32_t)(end_mp3 - batch_buf), 0, batch_err, &batch_id) == ORBIS_OK);
+            TEST_CHECK(ajm_wait(ctx, batch_id, 0, batch_err) == ORBIS_OK);
+            memcpy(&gl_out, sb_gl_run + 12, 4);
+            TEST_CHECK(gl_out == 1152u * 2u * 2u);
+
+            gl.total = 500u; gl.skip = 0u; gl.skipped = 0u;
+            cur = (uint8_t *)ajm_inline(batch_buf, &gl, sizeof(gl), &gl_in);
+            cur = (uint8_t *)ajm_ctrl(cur, mp3_inst, (1ULL << 45),
+                                      gl_in, sizeof(gl), sb_gl_ctrl, sizeof(sb_gl_ctrl), NULL);
+            TEST_CHECK(ajm_start(ctx, batch_buf, (uint32_t)(cur - batch_buf), 0, batch_err, &batch_id) == ORBIS_OK);
+            TEST_CHECK(ajm_wait(ctx, batch_id, 0, batch_err) == ORBIS_OK);
+            memcpy(&gl_res, sb_gl_ctrl, 4);
+            TEST_CHECK(gl_res == 0u);
+
+            end_mp3 = (uint8_t *)ajm_run(batch_buf, mp3_inst, (1ULL << 47),
+                                         mp3_in, sizeof(mp3_in), mp3_pcm, sizeof(mp3_pcm),
+                                         sb_gl_run, sizeof(sb_gl_run), NULL);
+            TEST_CHECK(ajm_start(ctx, batch_buf, (uint32_t)(end_mp3 - batch_buf), 0, batch_err, &batch_id) == ORBIS_OK);
+            TEST_CHECK(ajm_wait(ctx, batch_id, 0, batch_err) == ORBIS_OK);
+            memcpy(&gl_out, sb_gl_run + 12, 4);
+            TEST_CHECK(gl_out == 500u * 2u * 2u);
+        }
 
         TEST_CHECK(ajm_destroy(ctx, mp3_inst) == ORBIS_OK);
         TEST_CHECK(ajm_destroy(ctx, inst) == ORBIS_OK);

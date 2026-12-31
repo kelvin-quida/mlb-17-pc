@@ -326,6 +326,16 @@ bool vk_ctx_init_ex(VkContext *ctx, bool headless, const char *window_title, int
             vk_ctx_destroy(ctx);
             return false;
         }
+#if SDL_VERSION_ATLEAST(3, 4, 0)
+        const char *env_icon = getenv("MLB17_WINDOW_ICON");
+        if (env_icon && env_icon[0] != '\0') {
+            SDL_Surface *icon = SDL_LoadPNG(env_icon);
+            if (icon) {
+                (void)SDL_SetWindowIcon((SDL_Window *)ctx->sdl_window, icon);
+                SDL_DestroySurface(icon);
+            }
+        }
+#endif
         int gp_count = 0;
         SDL_JoystickID *gp_ids = SDL_GetGamepads(&gp_count);
         if (gp_ids && gp_count > 0) {
@@ -1015,6 +1025,7 @@ void vk_ctx_poll_pad_state(VkContext *ctx, VkPadState *out) {
         if (KEY_DOWN(SDL_SCANCODE_TAB) || KEY_DOWN(SDL_SCANCODE_P)) {
             out->buttons |= 0x00000008u; /* Options */
         }
+        if (KEY_DOWN(SDL_SCANCODE_T)) out->buttons |= 0x00100000u; /* Touchpad */
         if (KEY_DOWN(SDL_SCANCODE_UP))    out->buttons |= 0x00000010u; /* D-Up */
         if (KEY_DOWN(SDL_SCANCODE_RIGHT)) out->buttons |= 0x00000020u; /* D-Right */
         if (KEY_DOWN(SDL_SCANCODE_DOWN))  out->buttons |= 0x00000040u; /* D-Down */
@@ -1045,7 +1056,7 @@ void vk_ctx_poll_pad_state(VkContext *ctx, VkPadState *out) {
         if (SDL_GetGamepadButton(gp, SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER)) out->buttons |= 0x00000800u;
         if (SDL_GetGamepadButton(gp, SDL_GAMEPAD_BUTTON_LEFT_STICK))     out->buttons |= 0x00000002u;
         if (SDL_GetGamepadButton(gp, SDL_GAMEPAD_BUTTON_RIGHT_STICK))    out->buttons |= 0x00000004u;
-        if (SDL_GetGamepadButton(gp, SDL_GAMEPAD_BUTTON_TOUCHPAD))       out->buttons |= 0x00100000u;
+        if (SDL_GetGamepadButton(gp, SDL_GAMEPAD_BUTTON_TOUCHPAD) || SDL_GetGamepadButton(gp, SDL_GAMEPAD_BUTTON_BACK)) out->buttons |= 0x00100000u;
 
         uint8_t glx = map_sdl_axis_u8(SDL_GetGamepadAxis(gp, SDL_GAMEPAD_AXIS_LEFTX));
         uint8_t gly = map_sdl_axis_u8(SDL_GetGamepadAxis(gp, SDL_GAMEPAD_AXIS_LEFTY));

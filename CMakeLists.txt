@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(mlb17_compat VERSION 0.5.0 LANGUAGES C CXX)
+project(mlb17_compat VERSION 0.6.0 LANGUAGES C CXX)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -10,6 +10,7 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 option(MLB17_ENABLE_DIAGNOSTICS "Enable granular profiling and verbose diagnostic logs" ON)
 option(MLB17_BUILD_TESTS "Build automated unit and integration tests" ON)
 option(MLB17_ENABLE_TRACY "Enable Tracy Profiler client integration" OFF)
+option(MLB17_BUILD_LAUNCHER "Build standalone Windows GUI launcher (MLB17Launcher.exe)" ON)
 set(MLB17_TRACY_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/tracy" CACHE PATH "Path to Tracy source tree")
 
 if(MLB17_ENABLE_DIAGNOSTICS)
@@ -292,6 +293,24 @@ endif()
 # Instrumented boot bring-up runner (Phase 3.2+)
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/mlb17_run.c" AND TARGET mlb17_runtime)
     add_executable(mlb17-run tools/mlb17_run.c)
+    if(WIN32 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/resources/mlb17.rc" AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/resources/mlb17.ico")
+        find_program(MLB17_LLVM_RC NAMES llvm-rc)
+        if(MLB17_LLVM_RC)
+            set(MLB17_RC_TOOL "${MLB17_LLVM_RC}")
+        else()
+            set(MLB17_RC_TOOL "${CMAKE_RC_COMPILER}")
+        endif()
+        set(MLB17_ICON_RES "${CMAKE_CURRENT_BINARY_DIR}/mlb17_icon.res")
+        add_custom_command(
+            OUTPUT "${MLB17_ICON_RES}"
+            COMMAND "${MLB17_RC_TOOL}" /I "${CMAKE_CURRENT_SOURCE_DIR}/resources" /FO "${MLB17_ICON_RES}" "${CMAKE_CURRENT_SOURCE_DIR}/resources/mlb17.rc"
+            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/resources/mlb17.rc" "${CMAKE_CURRENT_SOURCE_DIR}/resources/mlb17.ico"
+            COMMENT "Compiling Windows icon resource (mlb17.rc)"
+            VERBATIM
+        )
+        set_source_files_properties("${MLB17_ICON_RES}" PROPERTIES GENERATED TRUE EXTERNAL_OBJECT TRUE)
+        target_sources(mlb17-run PRIVATE "${MLB17_ICON_RES}")
+    endif()
     target_link_libraries(mlb17-run PRIVATE mlb17_runtime mlb17_gpu mlb17_audio mlb17_hle mlb17_cpu mlb17_loader mlb17_core)
     if(WIN32)
         target_link_options(mlb17-run PRIVATE "SHELL:-Xlinker /STACK:4194304,4194304")
@@ -305,6 +324,10 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/mlb17_run.c" AND TARGET mlb17_runti
             VERBATIM
         )
     endif()
+endif()
+
+if(WIN32 AND MLB17_BUILD_LAUNCHER AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/launcher/CMakeLists.txt")
+    add_subdirectory(launcher)
 endif()
 
 # Automated tests

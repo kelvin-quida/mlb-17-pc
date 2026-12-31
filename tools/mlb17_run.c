@@ -43,6 +43,80 @@ static bool parse_renderer(const char *s, RuntimeRendererBackend *out) {
     return false;
 }
 
+static bool parse_resolution(const char *s, const char **out_wxh, uint32_t *out_height) {
+    if (strcmp(s, "720p") == 0 || strcmp(s, "1280x720") == 0) {
+        *out_wxh = "1280x720";
+        *out_height = 720u;
+        return true;
+    }
+    if (strcmp(s, "1080p") == 0 || strcmp(s, "1920x1080") == 0) {
+        *out_wxh = "1920x1080";
+        *out_height = 1080u;
+        return true;
+    }
+    if (strcmp(s, "1440p") == 0 || strcmp(s, "2560x1440") == 0) {
+        *out_wxh = "2560x1440";
+        *out_height = 1440u;
+        return true;
+    }
+    if (strcmp(s, "4k") == 0 || strcmp(s, "4K") == 0 ||
+        strcmp(s, "2160p") == 0 || strcmp(s, "3840x2160") == 0) {
+        *out_wxh = "3840x2160";
+        *out_height = 2160u;
+        return true;
+    }
+    return false;
+}
+
+static bool parse_vsync(const char *s, int *out_on) {
+    if (strcmp(s, "on") == 0 || strcmp(s, "1") == 0)  { *out_on = 1; return true; }
+    if (strcmp(s, "off") == 0 || strcmp(s, "0") == 0) { *out_on = 0; return true; }
+    return false;
+}
+
+static bool parse_upscaler(const char *s, const char **out_val) {
+    if (strcmp(s, "off") == 0)       { *out_val = "off"; return true; }
+    if (strcmp(s, "fsr3") == 0)      { *out_val = "fsr3"; return true; }
+    if (strcmp(s, "fsr4") == 0)      { *out_val = "fsr4"; return true; }
+    if (strcmp(s, "fsr4_lite") == 0) { *out_val = "fsr4_lite"; return true; }
+    if (strcmp(s, "fsr1") == 0)      { *out_val = "fsr1"; return true; }
+    if (strcmp(s, "taa") == 0)       { *out_val = "taa"; return true; }
+    return false;
+}
+
+static bool parse_upscale_preset(const char *s, const char **out_val) {
+    if (strcmp(s, "0") == 0 || strcmp(s, "native") == 0)      { *out_val = "0"; return true; }
+    if (strcmp(s, "1") == 0 || strcmp(s, "quality") == 0)     { *out_val = "1"; return true; }
+    if (strcmp(s, "2") == 0 || strcmp(s, "balanced") == 0)    { *out_val = "2"; return true; }
+    if (strcmp(s, "3") == 0 || strcmp(s, "performance") == 0) { *out_val = "3"; return true; }
+    if (strcmp(s, "4") == 0 || strcmp(s, "ultraperf") == 0)   { *out_val = "4"; return true; }
+    return false;
+}
+
+static bool parse_frame_gen(const char *s, const char **out_val) {
+    if (strcmp(s, "off") == 0)  { *out_val = "off"; return true; }
+    if (strcmp(s, "fsr3") == 0) { *out_val = "fsr3"; return true; }
+    return false;
+}
+
+static const char *match_opt_value(int argc, char **argv, int *idx, const char *opt_name, bool *out_matched) {
+    size_t n = strlen(opt_name);
+    const char *arg = argv[*idx];
+    if (strcmp(arg, opt_name) == 0) {
+        *out_matched = true;
+        if (*idx + 1 < argc) {
+            return argv[++(*idx)];
+        }
+        return NULL;
+    }
+    if (strncmp(arg, opt_name, n) == 0 && arg[n] == '=') {
+        *out_matched = true;
+        return arg + n + 1;
+    }
+    *out_matched = false;
+    return NULL;
+}
+
 static void set_env_if_unset(const char *name, const char *val) {
     if (!name || !val || getenv(name) != NULL) return;
 #ifdef _WIN32
@@ -51,6 +125,36 @@ static void set_env_if_unset(const char *name, const char *val) {
 #else
     (void)setenv(name, val, 0);
 #endif
+}
+
+static void set_env_force(const char *name, const char *val) {
+    if (!name || !val) return;
+#ifdef _WIN32
+    (void)_putenv_s(name, val);
+    (void)SetEnvironmentVariableA(name, val);
+#else
+    (void)setenv(name, val, 1);
+#endif
+}
+
+static bool env_flag_on(const char *v) {
+    return v && (v[0] == '1' || v[0] == 'y' || v[0] == 't');
+}
+
+static bool detect_neo_mode_from_ini(void) {
+    const char *path = getenv("BB_CONFIG");
+    if (!path || !path[0]) path = "bbport.ini";
+    FILE *fp = fopen(path, "r");
+    if (!fp) return false;
+    bool on = false;
+    char line[256];
+    while (fgets(line, sizeof(line), fp)) {
+        if (strncmp(line, "neo_mode=", 9) == 0) {
+            on = env_flag_on(line + 9);
+        }
+    }
+    fclose(fp);
+    return on;
 }
 
 typedef struct FlipCtx {
@@ -353,7 +457,11 @@ int main(int argc, char **argv) {
                 "Usage: %s <ps4_game_dir> [--user-dir <dir>] "
                 "[--stage link|libc|prx|eboot] [--log debug|info|warn|error] "
                 "[--timeout-ms <ms>] [--dump-pm4 <path>] [--dump-frame <path.ppm>] "
-                "[--dump-frame-index <N>] [--auto-press-flip <N>] [--gpu] [--window] [--unlock-fps] [--no-fs-patch] [--no-red-zone-patch]\n"
+                "[--dump-frame-index <N>] [--auto-press-flip <N>] [--gpu] [--window] [--unlock-fps] "
+                "[--fullscreen|--windowed] [--resolution <720p|1080p|1440p|4k|WxH>] [--vsync on|off] "
+                "[--upscaler off|fsr3|fsr4|fsr4_lite|fsr1|taa] [--upscale-preset 0..4] "
+                "[--frame-gen off|fsr3] [--neo|--ps4-pro|--no-neo|--ps4-base] "
+                "[--no-fs-patch] [--no-red-zone-patch]\n"
                 "Renderer   : [--renderer bbgpu|native] [--bbgpu-dll <path>] (default: bbgpu; env MLB17_RENDERER)\n"
                 "             (env MLB17_UNLOCK_FPS=1 enables --unlock-fps: Immediate present, no VBlank/FPS cap)\n"
                 "Diagnostics: [--profile off|light|full] [--diag-dir <dir>] [--trace-out <path.json>] "
@@ -376,6 +484,15 @@ int main(int argc, char **argv) {
     if (env_unlock && strcmp(env_unlock, "1") == 0) {
         unlock_fps = true;
     }
+    bool neo_mode = false;
+    bool neo_explicit = false;
+    int cli_fullscreen = -1;
+    const char *cli_resolution = NULL;
+    uint32_t cli_res_height = 0u;
+    int cli_vsync = -1;
+    const char *cli_upscaler = NULL;
+    const char *cli_upscale_preset = NULL;
+    const char *cli_frame_gen = NULL;
     RuntimeRendererBackend renderer = RUNTIME_RENDERER_BBGPU;
     bool renderer_explicit = false;
     const char *bbgpu_dll_path = NULL;
@@ -461,6 +578,16 @@ int main(int argc, char **argv) {
             use_gpu = true;
         } else if (strcmp(argv[i], "--unlock-fps") == 0) {
             unlock_fps = true;
+        } else if (strcmp(argv[i], "--fullscreen") == 0) {
+            cli_fullscreen = 1;
+        } else if (strcmp(argv[i], "--windowed") == 0) {
+            cli_fullscreen = 0;
+        } else if (strcmp(argv[i], "--neo") == 0 || strcmp(argv[i], "--ps4-pro") == 0) {
+            neo_mode = true;
+            neo_explicit = true;
+        } else if (strcmp(argv[i], "--no-neo") == 0 || strcmp(argv[i], "--ps4-base") == 0) {
+            neo_mode = false;
+            neo_explicit = true;
         } else if (strcmp(argv[i], "--renderer") == 0 && i + 1 < argc) {
             if (!parse_renderer(argv[++i], &renderer)) {
                 fprintf(stderr, "Invalid --renderer value: %s (expected bbgpu|native)\n", argv[i]);
@@ -474,6 +601,52 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[i], "--no-red-zone-patch") == 0) {
             cfg.patch_red_zone = false;
         } else {
+            bool matched = false;
+            const char *val = match_opt_value(argc, argv, &i, "--resolution", &matched);
+            if (matched) {
+                if (!val || !parse_resolution(val, &cli_resolution, &cli_res_height)) {
+                    fprintf(stderr, "Invalid --resolution value: %s (expected 720p|1080p|1440p|4k|1280x720|1920x1080|2560x1440|3840x2160)\n",
+                            val ? val : "<missing>");
+                    return 2;
+                }
+                continue;
+            }
+            val = match_opt_value(argc, argv, &i, "--vsync", &matched);
+            if (matched) {
+                if (!val || !parse_vsync(val, &cli_vsync)) {
+                    fprintf(stderr, "Invalid --vsync value: %s (expected on|off)\n",
+                            val ? val : "<missing>");
+                    return 2;
+                }
+                continue;
+            }
+            val = match_opt_value(argc, argv, &i, "--upscaler", &matched);
+            if (matched) {
+                if (!val || !parse_upscaler(val, &cli_upscaler)) {
+                    fprintf(stderr, "Invalid --upscaler value: %s (expected off|fsr3|fsr4|fsr4_lite|fsr1|taa)\n",
+                            val ? val : "<missing>");
+                    return 2;
+                }
+                continue;
+            }
+            val = match_opt_value(argc, argv, &i, "--upscale-preset", &matched);
+            if (matched) {
+                if (!val || !parse_upscale_preset(val, &cli_upscale_preset)) {
+                    fprintf(stderr, "Invalid --upscale-preset value: %s (expected 0..4|native|quality|balanced|performance|ultraperf)\n",
+                            val ? val : "<missing>");
+                    return 2;
+                }
+                continue;
+            }
+            val = match_opt_value(argc, argv, &i, "--frame-gen", &matched);
+            if (matched) {
+                if (!val || !parse_frame_gen(val, &cli_frame_gen)) {
+                    fprintf(stderr, "Invalid --frame-gen value: %s (expected off|fsr3)\n",
+                            val ? val : "<missing>");
+                    return 2;
+                }
+                continue;
+            }
             fprintf(stderr, "Unknown argument: %s\n", argv[i]);
             return 2;
         }
@@ -501,6 +674,26 @@ int main(int argc, char **argv) {
         rdoc_set_capture_template(rdoc_tmpl);
     }
 
+    if (cli_fullscreen >= 0) {
+        set_env_force("BB_FULLSCREEN", cli_fullscreen ? "1" : "0");
+    }
+    if (cli_resolution) {
+        set_env_force("BB_OUTPUT_RES", cli_resolution);
+        set_env_force("BB_WINDOW_SIZE", cli_resolution);
+    }
+    if (cli_vsync >= 0 && !unlock_fps) {
+        set_env_force("BB_PRESENT_MODE", cli_vsync ? "Mailbox" : "Immediate");
+    }
+    if (cli_upscaler) {
+        set_env_force("BB_UPSCALER", cli_upscaler);
+    }
+    if (cli_upscale_preset) {
+        set_env_force("BB_UPSCALE_PRESET", cli_upscale_preset);
+    }
+    if (cli_frame_gen) {
+        set_env_force("BB_FRAME_GEN", cli_frame_gen);
+    }
+
     if (unlock_fps) {
         cfg.unlock_fps = true;
         vk_opts.unlock_fps = true;
@@ -510,6 +703,16 @@ int main(int argc, char **argv) {
         set_env_if_unset("BB_FPS_LIMIT", "0");
         set_env_if_unset("BB_SHOW_FPS", "1");
         set_env_if_unset("BB_FPS_LOG", "1");
+    }
+
+    if (use_window && cfg.game_dir && cfg.game_dir[0] != '\0') {
+        char icon_path[768];
+        snprintf(icon_path, sizeof(icon_path), "%s/sce_sys/icon0.png", cfg.game_dir);
+        FILE *icon_fp = fopen(icon_path, "rb");
+        if (icon_fp) {
+            fclose(icon_fp);
+            set_env_if_unset("MLB17_WINDOW_ICON", icon_path);
+        }
     }
 
     if (use_gpu && dump_frame_path && !renderer_explicit) {
@@ -570,6 +773,30 @@ int main(int argc, char **argv) {
             sdl_audio_fill_hle_backend(&sdl_audio, &audio_be);
             hle_audio_set_backend(&audio_be);
         }
+    }
+
+    if (neo_explicit) {
+        set_env_force("BB_NEO_MODE", neo_mode ? "1" : "0");
+    } else {
+        const char *env_neo = getenv("BB_NEO_MODE");
+        if (env_neo && env_neo[0]) {
+            neo_mode = env_flag_on(env_neo);
+        } else {
+            neo_mode = detect_neo_mode_from_ini();
+        }
+    }
+    if (neo_mode) {
+        set_env_if_unset("BB_NEO_MODE", "1");
+        if (cli_res_height == 1080u) {
+            set_env_if_unset("BB_NEO_DISPLAY_HEIGHT", "1080");
+        } else if (cli_res_height == 1440u) {
+            set_env_if_unset("BB_NEO_DISPLAY_HEIGHT", "1440");
+        } else if (cli_res_height == 2160u) {
+            set_env_if_unset("BB_NEO_DISPLAY_HEIGHT", "2160");
+        }
+        set_env_if_unset("BB_INTERNAL_WIDTH", "3840");
+        set_env_if_unset("BB_INTERNAL_HEIGHT", "2160");
+        cfg.vmem_direct_bytes = 0x140000000ULL; /* 5.0 GiB PS4 Pro direct memory */
     }
 
     RuntimeContext rt;
@@ -671,6 +898,9 @@ int main(int argc, char **argv) {
     printf("FPS Limit  : %s\n",
            unlock_fps ? "UNLOCKED (gameplay 8192 Hz dt grid, menus/loading/FMV 60 FPS, Immediate present)"
                       : "default (60 Hz / VSync)");
+    printf("Console    : %s\n",
+           neo_mode ? "PS4 Pro (Neo, 5.0 GiB direct mem)"
+                    : "Base PS4 (4.5 GiB direct mem)");
     printf("Diag       : mode=%s dir=%s tracy=%d vvl=%d rdoc=%d\n",
            diag_mode_name(diag_get_mode()),
            diag_cfg.output_dir,
@@ -698,6 +928,26 @@ int main(int argc, char **argv) {
            rt.stats.fs_patch_total.tcb_sites_patched,
            rt.stats.fs_patch_total.canary_sites_patched,
            rt.stats.fs_patch_total.other_fs_sites);
+    if (cli_fullscreen >= 0) {
+        set_env_force("BB_FULLSCREEN", cli_fullscreen ? "1" : "0");
+    }
+    if (cli_resolution) {
+        set_env_force("BB_OUTPUT_RES", cli_resolution);
+        set_env_force("BB_WINDOW_SIZE", cli_resolution);
+    }
+    if (cli_vsync >= 0 && !unlock_fps) {
+        set_env_force("BB_PRESENT_MODE", cli_vsync ? "Mailbox" : "Immediate");
+    }
+    if (cli_upscaler) {
+        set_env_force("BB_UPSCALER", cli_upscaler);
+    }
+    if (cli_upscale_preset) {
+        set_env_force("BB_UPSCALE_PRESET", cli_upscale_preset);
+    }
+    if (cli_frame_gen) {
+        set_env_force("BB_FRAME_GEN", cli_frame_gen);
+    }
+
     if (unlock_fps) {
         printf("UnlockFPS  : eboot_patched=%d (%s)\n",
                rt.stats.eboot_fps_unlocked ? 1 : 0,

@@ -179,6 +179,17 @@ typedef struct AjmInstance {
     uint32_t mp3_rate;
     uint32_t mp3_bitrate;
     uint32_t mp3_frame_samples;
+
+    /* Opt-in MLB17_AUDIO_DIAG=1 counters */
+    uint64_t diag_jobs;
+    uint64_t diag_resets;
+    uint64_t diag_gapless_sets;
+    uint64_t diag_in_bytes;
+    uint64_t diag_out_bytes;
+    uint64_t diag_zero_out_runs;
+    uint32_t diag_err_mask;
+    uint32_t diag_last_gl_total;
+    uint16_t diag_last_gl_skip;
 } AjmInstance;
 
 typedef struct AjmContext {
@@ -195,6 +206,105 @@ typedef struct AjmBatch {
 static _Atomic int g_ajm_lock = 0;
 static AjmContext *g_contexts[AJM_MAX_CONTEXTS + 1u];
 static AjmBatch g_batches[AJM_MAX_BATCHES];
+static uint64_t g_ajm_diag_last_ns = 0u;
+
+static bool ajm_diag_enabled(void) {
+    static _Atomic int cached = -1;
+    int v = atomic_load_explicit(&cached, memory_order_relaxed);
+    if (v < 0) {
+        const char *e = getenv("MLB17_AUDIO_DIAG");
+        v = (e && e[0] != '\0' && e[0] != '0') ? 1 : 0;
+        atomic_store_explicit(&cached, v, memory_order_relaxed);
+    }
+    return v != 0;
+}
+
+typedef struct AjmDiagRow {
+    uint32_t ctx;
+    uint32_t inst;
+    int codec;
+    int format;
+    uint64_t jobs;
+    uint64_t resets;
+    uint64_t gapless_sets;
+    uint64_t in_bytes;
+    uint64_t out_bytes;
+    uint64_t zero_out_runs;
+    uint32_t err_mask;
+    uint32_t last_gl_total;
+    uint16_t last_gl_skip;
+} AjmDiagRow;
+
+static void ajm_lock(void);
+static void ajm_unlock(void);
+
+static void ajm_diag_maybe_dump(void) {
+    if (!ajm_diag_enabled()) return;
+    uint64_t now = plat_time_ns();
+    AjmDiagRow rows[32];
+    size_t row_count = 0u;
+
+    ajm_lock();
+    if (g_ajm_diag_last_ns == 0u) {
+        g_ajm_diag_last_ns = now;
+        ajm_unlock();
+        return;
+    }
+    if (now - g_ajm_diag_last_ns < 5000000000ULL) {
+        ajm_unlock();
+        return;
+    }
+    g_ajm_diag_last_ns = now;
+
+    for (uint32_t ci = 1u; ci <= AJM_MAX_CONTEXTS; ++ci) {
+        AjmContext *c = g_contexts[ci];
+        if (!c) continue;
+        for (uint32_t i = 1u; i <= AJM_MAX_INSTANCES; ++i) {
+            AjmInstance *in = &c->instances[i];
+            if (!in->used || in->diag_jobs == 0u) continue;
+            if (row_count < sizeof(rows) / sizeof(rows[0])) {
+                AjmDiagRow *r = &rows[row_count++];
+                r->ctx = ci;
+                r->inst = i | ((uint32_t)in->codec << 14);
+                r->codec = in->codec;
+                r->format = in->format;
+                r->jobs = in->diag_jobs;
+                r->resets = in->diag_resets;
+                r->gapless_sets = in->diag_gapless_sets;
+                r->in_bytes = in->diag_in_bytes;
+                r->out_bytes = in->diag_out_bytes;
+                r->zero_out_runs = in->diag_zero_out_runs;
+                r->err_mask = in->diag_err_mask;
+                r->last_gl_total = in->diag_last_gl_total;
+                r->last_gl_skip = in->diag_last_gl_skip;
+            }
+            in->diag_jobs = 0u;
+            in->diag_resets = 0u;
+            in->diag_gapless_sets = 0u;
+            in->diag_in_bytes = 0u;
+            in->diag_out_bytes = 0u;
+            in->diag_zero_out_runs = 0u;
+            in->diag_err_mask = 0u;
+        }
+    }
+    ajm_unlock();
+
+    for (size_t i = 0u; i < row_count; ++i) {
+        const AjmDiagRow *r = &rows[i];
+        LOG_INFO_MSG(LOG_CAT_HLE,
+                     "AUDIO_DIAG ajm ctx=%u inst=0x%x codec=%d fmt=%d jobs=%llu resets=%llu gl_sets=%llu in=%lluB out=%lluB zero_runs=%llu err=0x%x last_gl=(tot=%u skip=%u)",
+                     r->ctx, r->inst, r->codec, r->format,
+                     (unsigned long long)r->jobs,
+                     (unsigned long long)r->resets,
+                     (unsigned long long)r->gapless_sets,
+                     (unsigned long long)r->in_bytes,
+                     (unsigned long long)r->out_bytes,
+                     (unsigned long long)r->zero_out_runs,
+                     r->err_mask,
+                     r->last_gl_total,
+                     (unsigned)r->last_gl_skip);
+    }
+}
 
 static void ajm_lock(void) {
     while (atomic_exchange_explicit(&g_ajm_lock, 1, memory_order_acquire) != 0) {
@@ -657,7 +767,10 @@ static bool mp3_ensure_open(AjmInstance *in) {
 }
 
 static void mp3_reset(AjmInstance *in) {
-    if (in->mp3) mp3dec_init(in->mp3);
+    if (in->mp3) {
+        memset(in->mp3, 0, sizeof(*in->mp3));
+        mp3dec_init(in->mp3);
+    }
 }
 
 static uint32_t mp3_next_frame_bytes(const AjmInstance *in, const OrbisAjmMp3FrameInfo *fr) {
@@ -681,10 +794,12 @@ static uint32_t mp3_decode_frame(AjmInstance *in, const OrbisAjmMp3FrameInfo *fr
     float pcm[MINIMP3_MAX_SAMPLES_PER_FRAME];
     mp3dec_frame_info_t minfo;
     memset(&minfo, 0, sizeof(minfo));
-    int dec_bytes = (*input_size < (uint64_t)0x7fffffffu) ? (int)*input_size : 0x7fffffff;
+    int dec_bytes = (fr->frame_size < (uint64_t)0x7fffffffu) ? (int)fr->frame_size : 0x7fffffff;
+    if ((uint64_t)dec_bytes > *input_size) dec_bytes = (int)*input_size;
     int got_samples = mp3dec_decode_frame(in->mp3, *input, dec_bytes, pcm, &minfo);
 
     uint64_t consumed = (minfo.frame_bytes > 0) ? (uint64_t)minfo.frame_bytes : fr->frame_size;
+    if (consumed > fr->frame_size) consumed = fr->frame_size;
     if (consumed > *input_size) consumed = *input_size;
     *input += consumed;
     *input_size -= consumed;
@@ -837,9 +952,11 @@ static void run_job(AjmContext *ctx, uint32_t id, AjmJob *job) {
 
     if (CONTROL_RESET(f)) {
         in->total_samples = 0u;
-        gapless_reset(in);
+        memset(&in->gapless_init, 0, sizeof(in->gapless_init));
+        memset(&in->gapless, 0, sizeof(in->gapless));
         if (is_mp3) mp3_reset(in);
         else if (in->at9_initialized) at9_reset(in);
+        if (ajm_diag_enabled()) in->diag_resets++;
     }
     if (control && SIDEBAND_FORMAT(f) && control + 24u <= control_end) {
         control += 24u;
@@ -848,25 +965,38 @@ static void run_job(AjmContext *ctx, uint32_t id, AjmJob *job) {
         AjmSidebandGapless g;
         memcpy(&g, control, 8u);
         control += 8u;
-        uint32_t processed = in->gapless_init.total_samples - in->gapless.total_samples;
-        if (g.total_samples != 0u || g.skip_samples == 0u) {
-            if (g.total_samples >= processed) {
-                int64_t diff = (int64_t)in->gapless_init.total_samples - (int64_t)g.total_samples;
-                in->gapless_init.total_samples = g.total_samples;
-                in->gapless.total_samples = (uint32_t)((int64_t)in->gapless.total_samples - diff);
-            } else {
-                flags_result |= AJM_RESULT_INVALID_PARAM;
+        if (gapless_end(in)) {
+            in->total_samples = 0u;
+            in->gapless_init.total_samples = g.total_samples;
+            in->gapless_init.skip_samples = g.skip_samples;
+            in->gapless_init.skipped_samples = 0u;
+            gapless_reset(in);
+        } else {
+            uint32_t processed = in->gapless_init.total_samples - in->gapless.total_samples;
+            if (g.total_samples != 0u || g.skip_samples == 0u) {
+                if (g.total_samples >= processed) {
+                    int64_t diff = (int64_t)in->gapless_init.total_samples - (int64_t)g.total_samples;
+                    in->gapless_init.total_samples = g.total_samples;
+                    in->gapless.total_samples = (uint32_t)((int64_t)in->gapless.total_samples - diff);
+                } else {
+                    flags_result |= AJM_RESULT_INVALID_PARAM;
+                }
+            }
+            uint32_t skipped = (uint32_t)in->gapless_init.skip_samples - in->gapless.skip_samples;
+            if (g.skip_samples != 0u || g.total_samples == 0u) {
+                if (g.skip_samples >= skipped) {
+                    int32_t diff = (int32_t)in->gapless_init.skip_samples - (int32_t)g.skip_samples;
+                    in->gapless_init.skip_samples = g.skip_samples;
+                    in->gapless.skip_samples = (uint16_t)((int32_t)in->gapless.skip_samples - diff);
+                } else {
+                    flags_result |= AJM_RESULT_INVALID_PARAM;
+                }
             }
         }
-        uint32_t skipped = (uint32_t)in->gapless_init.skip_samples - in->gapless.skip_samples;
-        if (g.skip_samples != 0u || g.total_samples == 0u) {
-            if (g.skip_samples >= skipped) {
-                int32_t diff = (int32_t)in->gapless_init.skip_samples - (int32_t)g.skip_samples;
-                in->gapless_init.skip_samples = g.skip_samples;
-                in->gapless.skip_samples = (uint16_t)((int32_t)in->gapless.skip_samples - diff);
-            } else {
-                flags_result |= AJM_RESULT_INVALID_PARAM;
-            }
+        if (ajm_diag_enabled()) {
+            in->diag_gapless_sets++;
+            in->diag_last_gl_total = g.total_samples;
+            in->diag_last_gl_skip = g.skip_samples;
         }
     }
     if (control && CONTROL_RESAMPLE(f) && control + 8u <= control_end) {
@@ -918,6 +1048,10 @@ static void run_job(AjmContext *ctx, uint32_t id, AjmJob *job) {
                 flags_result |= AJM_RESULT_NOT_INITIALIZED;
                 break;
             }
+            if (in_size < 4u) {
+                flags_result |= AJM_RESULT_PARTIAL_INPUT;
+                break;
+            }
             OrbisAjmMp3FrameInfo fr;
             uint32_t parse_sz = (in_size < UINT32_MAX) ? (uint32_t)in_size : UINT32_MAX;
             if (ajm_mp3_parse_frame(input, parse_sz, 0, &fr) != ORBIS_OK) {
@@ -926,8 +1060,9 @@ static void run_job(AjmContext *ctx, uint32_t id, AjmJob *job) {
                     skip++;
                 }
                 if (skip + 1u >= in_size) {
-                    input += in_size;
-                    in_size = 0u;
+                    uint64_t advance = (input[in_size - 1u] == 0xffu) ? (in_size - 1u) : in_size;
+                    input += advance;
+                    in_size -= advance;
                     if (frames == 0u) flags_result |= AJM_RESULT_PARTIAL_INPUT;
                     break;
                 }
@@ -984,6 +1119,18 @@ static void run_job(AjmContext *ctx, uint32_t id, AjmJob *job) {
     }
 
     free(joined);
+
+    if (ajm_diag_enabled()) {
+        uint64_t consumed = in_start - in_size;
+        uint64_t written_b = out_start - ajm_output_room(&out);
+        in->diag_jobs++;
+        in->diag_in_bytes += consumed;
+        in->diag_out_bytes += written_b;
+        in->diag_err_mask |= flags_result;
+        if (job->input_count > 0 && in_start > 0u && written_b == 0u) {
+            in->diag_zero_out_runs++;
+        }
+    }
 
     if (result) {
         result->result = (int32_t)flags_result;
@@ -1168,6 +1315,12 @@ static PS4_ABI int32_t ajm_inst_create(uint32_t ctx, uint32_t codec, uint64_t fl
         }
     }
     ajm_unlock();
+    if (rc == ORBIS_OK && ajm_diag_enabled()) {
+        LOG_INFO_MSG(LOG_CAT_HLE,
+                     "AUDIO_DIAG ajm_create ctx=%u codec=%u flags=0x%llx inst=0x%x fmt=%u ch_hint=%u",
+                     ctx, codec, (unsigned long long)flags, *out_inst,
+                     (unsigned)((flags >> 7) & 7u), (unsigned)((flags >> 3) & 15u));
+    }
     return rc;
 }
 
@@ -1184,6 +1337,9 @@ static PS4_ABI int32_t ajm_inst_destroy(uint32_t ctx, uint32_t inst) {
         memset(in, 0, sizeof(*in));
     }
     ajm_unlock();
+    if (rc == ORBIS_OK && ajm_diag_enabled()) {
+        LOG_INFO_MSG(LOG_CAT_HLE, "AUDIO_DIAG ajm_destroy ctx=%u inst=0x%x", ctx, inst);
+    }
     return rc;
 }
 
@@ -1263,6 +1419,7 @@ static PS4_ABI int32_t ajm_batch_start(uint32_t ctx, const void *pBatch, uint32_
     *pBatchId = (uint32_t)slot + 1u;
     ajm_unlock();
     diag_io_record_ajm(szBatchSize, 0u, false);
+    ajm_diag_maybe_dump();
     return ORBIS_OK;
 }
 

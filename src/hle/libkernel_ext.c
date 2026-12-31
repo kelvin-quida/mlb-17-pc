@@ -57,7 +57,14 @@ static PS4_ABI void k_stack_chk_fail(void) {
 }
 static PS4_ABI void *k_get_proc_param(void) { return g_procparam; }
 static PS4_ABI void k_set_app_heap_api(void **api) { g_app_heap_api = api; (void)g_app_heap_api; }
-static PS4_ABI int32_t k_is_neo_mode(void) { return 0; }
+static PS4_ABI int32_t k_is_neo_mode(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        const char *v = getenv("BB_NEO_MODE");
+        cached = (v && (v[0] == '1' || v[0] == 'y' || v[0] == 't')) ? 1 : 0;
+    }
+    return cached;
+}
 static PS4_ABI void k_pthread_cxa_finalize(void *dso) { (void)dso; }
 static PS4_ABI int32_t k_elf_phdr_match_addr(void *info, void *addr) {
     (void)info; (void)addr; return 0;
