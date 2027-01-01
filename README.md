@@ -84,15 +84,22 @@
 
 ## System Requirements
 
-| Component | Requirement |
-| --- | --- |
-| OS | Windows 10 or Windows 11 (64-bit) |
-| CPU | Windows x64 processor |
-| GPU | Vulkan 1.3 support with up-to-date drivers |
-| Runtime | Microsoft Visual C++ Redistributable 2015–2022 (x64). [Download from Microsoft](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist). |
-| Game files | A legally obtained, extracted copy of *MLB The Show 17* (`CUSA06387`) |
+- Windows 10 or 11 (64-bit).
+- Your own legally obtained, extracted copy of *MLB The Show 17* for PS4 (`CUSA06387`). Select the folder containing `eboot.bin`.
+- A Vulkan 1.3-capable graphics card with up-to-date drivers.
+- Microsoft Visual C++ Redistributable 2015–2022 (x64). [Download from Microsoft](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist).
 
-The performance reference system uses an AMD Ryzen 5 5600G and an AMD Radeon RX 6650 XT.
+| | Minimum | Recommended |
+| --- | --- | --- |
+| Gameplay target | 720p output, 60 FPS, Base PS4 mode | 1080p–1440p output, 60 FPS |
+| Processor | AMD Ryzen 3 3100 or Intel Core i3-10100 (4 cores, 8 threads) | AMD Ryzen 5 5600G or Intel Core i5-11400 (6 cores, 12 threads) |
+| Graphics card | NVIDIA GeForce GTX 1650 (4 GB) or AMD Radeon RX 5500 XT (4 GB) | NVIDIA GeForce RTX 4060 (8 GB) or AMD Radeon RX 6650 XT (8 GB) |
+| Memory | 8 GB RAM | 16 GB RAM |
+| Free space | 75 GB, SSD recommended | 85 GB on an SSD |
+
+The free-space estimates include the extracted game, runtime, saves, and shader cache. The reference `CUSA06387` folder takes up about 70 GB.
+
+The hardware tiers are estimates. Actual performance varies by stadium, graphics settings, and driver. The Ryzen 5 5600G and Radeon RX 6650 XT were used for the project’s [performance measurements](#graphics--performance).
 
 ---
 
